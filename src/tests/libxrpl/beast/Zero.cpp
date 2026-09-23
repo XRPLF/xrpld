@@ -45,6 +45,63 @@ struct IntegerWrapper
     }
 };
 
+// A signum that cannot report a negative value is not a signum.
+struct BoolSignum
+{
+    [[nodiscard]] bool
+    signum() const
+    {
+        return false;
+    }
+};
+
+struct UnsignedSignum
+{
+    [[nodiscard]] unsigned int
+    signum() const
+    {
+        return 0;
+    }
+};
+
+struct AdlBoolSignum
+{
+};
+
+[[maybe_unused]] bool
+signum(AdlBoolSignum)
+{
+    return false;
+}
+
+template <class T>
+concept EqualityComparableWithZero = requires(T const& t) {
+    t == kZero;
+    kZero == t;
+};
+
+template <class T>
+concept OrderedAgainstZero = requires(T const& t) {
+    t <=> kZero;
+    kZero <=> t;
+    t < kZero;
+    kZero < t;
+};
+
+static_assert(EqualityComparableWithZero<IntegerWrapper>);
+static_assert(OrderedAgainstZero<IntegerWrapper>);
+static_assert(EqualityComparableWithZero<AdlTester>);
+static_assert(OrderedAgainstZero<AdlTester>);
+
+// These used to support `==` while failing to compile for `<=>`: the
+// operators must be consistently absent instead.
+static_assert(!EqualityComparableWithZero<BoolSignum>);
+static_assert(!OrderedAgainstZero<BoolSignum>);
+static_assert(!EqualityComparableWithZero<UnsignedSignum>);
+static_assert(!OrderedAgainstZero<UnsignedSignum>);
+static_assert(!EqualityComparableWithZero<AdlBoolSignum>);
+static_assert(!OrderedAgainstZero<AdlBoolSignum>);
+
 void
 testLhsZero(IntegerWrapper x)
 {
