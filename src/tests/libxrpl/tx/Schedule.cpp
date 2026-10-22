@@ -196,4 +196,12 @@ TEST(Schedule, groups_are_pairwise_independent)
     }
 }
 
+TEST(Schedule, parallel_apply_is_on_unless_disabled)
+{
+    EXPECT_TRUE(parallelApplyEnabledFrom(nullptr));
+    EXPECT_TRUE(parallelApplyEnabledFrom(""));
+    EXPECT_TRUE(parallelApplyEnabledFrom("1"));
+    EXPECT_FALSE(parallelApplyEnabledFrom("0"));
+}
+
 }  // namespace xrpl::test

@@ -105,15 +105,11 @@ buildLedgerImpl(
 
 namespace {
 
-// Opt-in parallel apply, gated by the XRPL_PARALLEL_APPLY environment variable
-// (any value but empty or "0"); off by default.
+// Parallel apply, gated by the XRPL_PARALLEL_APPLY environment variable.
 bool
 parallelApplyEnabled()
 {
-    static bool const kEnabled = [] {
-        auto const* v = std::getenv("XRPL_PARALLEL_APPLY");
-        return v != nullptr && !std::string_view{v}.empty() && std::string_view{v} != "0";
-    }();
+    static bool const kEnabled = parallelApplyEnabledFrom(std::getenv("XRPL_PARALLEL_APPLY"));
     return kEnabled;
 }
 

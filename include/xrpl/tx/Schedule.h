@@ -177,4 +177,13 @@ applyScheduled(
     beast::Journal j,
     unsigned workers = 1);
 
+/**
+ * Whether parallel apply is on for an XRPL_PARALLEL_APPLY value.
+ *
+ * @param value the variable's value, or nullptr when it is unset.
+ * @return true unless the value is "0".
+ */
+bool
+parallelApplyEnabledFrom(char const* value);
+
 }  // namespace xrpl

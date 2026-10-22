@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -443,6 +444,12 @@ applyScheduled(
     unsigned workers)
 {
     return applySchedule(registry, closed, to, scheduleApply(txns, closed), false, j, workers);
+}
+
+bool
+parallelApplyEnabledFrom(char const* value)
+{
+    return value == nullptr || std::string_view{value} != "0";
 }
 
 }  // namespace xrpl
