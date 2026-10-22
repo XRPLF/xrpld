@@ -20,6 +20,7 @@
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/Transactor.h>
 
 #include <cstdint>
@@ -154,6 +155,42 @@ DepositPreauth::preclaim(PreclaimContext const& ctx)
             return tecNO_ENTRY;
     }
     return tesSUCCESS;
+}
+
+AccessSet
+DepositPreauth::accessSetOf(STTx const& tx, ReadView const& base)
+{
+    // Touches the actor's AccountRoot and the single DepositPreauth object it
+    // creates or removes. The object key is fully derivable from the tx body
+    // (by authorized account, or by the sorted credential set). Authorizing
+    // also reads the authorized account or each credential issuer's account.
+    AccessSet acc = commonAccountFootprint(tx);
+    auto const owner = tx.getAccountID(sfAccount);
+    if (tx.isFieldPresent(sfAuthorize))
+    {
+        acc.accounts.insert(keylet::account(tx[sfAuthorize]).key);
+        acc.miscObjects.insert(keylet::depositPreauth(owner, tx[sfAuthorize]).key);
+    }
+    else if (tx.isFieldPresent(sfUnauthorize))
+    {
+        acc.miscObjects.insert(keylet::depositPreauth(owner, tx[sfUnauthorize]).key);
+    }
+    else if (tx.isFieldPresent(sfAuthorizeCredentials))
+    {
+        auto const& authorizeCredentials = tx.getFieldArray(sfAuthorizeCredentials);
+        for (auto const& credential : authorizeCredentials)
+            acc.accounts.insert(keylet::account(credential[sfIssuer]).key);
+        acc.miscObjects.insert(
+            keylet::depositPreauth(owner, credentials::makeSorted(authorizeCredentials)).key);
+    }
+    else if (tx.isFieldPresent(sfUnauthorizeCredentials))
+    {
+        acc.miscObjects.insert(
+            keylet::depositPreauth(
+                owner, credentials::makeSorted(tx.getFieldArray(sfUnauthorizeCredentials)))
+                .key);
+    }
+    return acc;
 }
 
 TER

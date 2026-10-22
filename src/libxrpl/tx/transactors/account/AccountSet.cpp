@@ -20,6 +20,7 @@
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/Transactor.h>
 #include <xrpl/tx/applySteps.h>
 
@@ -219,6 +220,17 @@ AccountSet::preclaim(PreclaimContext const& ctx)
     }
 
     return tesSUCCESS;
+}
+
+AccessSet
+AccountSet::accessSetOf(STTx const& tx, ReadView const& base)
+{
+    // Mutates the actor's AccountRoot; disabling the master key also reads its
+    // SignerList.
+    AccessSet acc = commonAccountFootprint(tx);
+    if (tx[~sfSetFlag] == asfDisableMaster)
+        acc.miscObjects.insert(keylet::signerList(tx.getAccountID(sfAccount)).key);
+    return acc;
 }
 
 TER

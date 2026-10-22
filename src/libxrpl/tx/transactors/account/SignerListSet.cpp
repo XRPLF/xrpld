@@ -22,6 +22,7 @@
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/SignerEntries.h>
 #include <xrpl/tx/Transactor.h>
 
@@ -106,6 +107,15 @@ SignerListSet::preflight(PreflightContext const& ctx)
     }
 
     return tesSUCCESS;
+}
+
+AccessSet
+SignerListSet::accessSetOf(STTx const& tx, ReadView const& base)
+{
+    // Touches the actor's AccountRoot and its SignerList object.
+    AccessSet acc = commonAccountFootprint(tx);
+    acc.miscObjects.insert(keylet::signerList(tx.getAccountID(sfAccount)).key);
+    return acc;
 }
 
 TER

@@ -11,6 +11,7 @@
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/Transactor.h>
 
 namespace xrpl {
@@ -48,6 +49,16 @@ SetRegularKey::preflight(PreflightContext const& ctx)
     }
 
     return tesSUCCESS;
+}
+
+AccessSet
+SetRegularKey::accessSetOf(STTx const& tx, ReadView const& base)
+{
+    // Mutates the actor's AccountRoot; removing the regular key of an account
+    // with the master key disabled also reads its SignerList.
+    AccessSet acc = commonAccountFootprint(tx);
+    acc.miscObjects.insert(keylet::signerList(tx.getAccountID(sfAccount)).key);
+    return acc;
 }
 
 TER

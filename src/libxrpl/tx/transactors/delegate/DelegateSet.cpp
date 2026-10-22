@@ -13,6 +13,7 @@
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/Transactor.h>
 
 #include <cstdint>
@@ -67,6 +68,18 @@ DelegateSet::preclaim(PreclaimContext const& ctx)
     }
 
     return tesSUCCESS;
+}
+
+AccessSet
+DelegateSet::accessSetOf(STTx const& tx, ReadView const& base)
+{
+    // Touches the actor's AccountRoot, the Delegate object it owns for the
+    // authorized account, and the authorized account, whose owner directory
+    // also links the Delegate object.
+    AccessSet acc = commonAccountFootprint(tx);
+    acc.accounts.insert(keylet::account(tx[sfAuthorize]).key);
+    acc.miscObjects.insert(keylet::delegate(tx.getAccountID(sfAccount), tx[sfAuthorize]).key);
+    return acc;
 }
 
 TER

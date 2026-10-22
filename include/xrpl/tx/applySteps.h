@@ -10,6 +10,7 @@
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/TxMeta.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/tx/AccessSet.h>
 
 #include <cstdint>
 #include <expected>
@@ -427,6 +428,20 @@ invokeCheckPermission(ReadView const& view, STTx const& tx);
  */
 [[nodiscard]] std::expected<XRPAmount, TER>
 calculateBaseFee(ReadView const& view, STTx const& tx);
+
+/**
+ * Compute the static ledger footprint of a transaction.
+ *
+ * Dispatches to the concrete transactor's `accessSetOf`. Un-migrated
+ * transactors return `touchesGlobal`. Used by the parallel-apply scheduler
+ * (and the DEBUG access-set assertion) to reason about which transactions can
+ * apply concurrently. No validation is implied.
+ *
+ * @param tx   the transaction.
+ * @param base a read-only snapshot of the ledger the tx applies to.
+ */
+AccessSet
+accessSetOf(STTx const& tx, ReadView const& base);
 
 /**
  * Return the minimum fee that an "ordinary" transaction would pay.

@@ -9,6 +9,7 @@
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/RawView.h>
 #include <xrpl/protocol/Book.h>
+#include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/STAmount.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
@@ -17,6 +18,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <optional>
 
 namespace xrpl {
@@ -146,6 +148,30 @@ public:
             "xrpl::ApplyContext::getApplyViewContext : view_ emplaced in constructor");
         return {.view = *view_, .tx = tx};
     }
+
+#ifndef NDEBUG
+    /**
+     * The read-only base (closed-ledger) snapshot this tx applies against.
+     */
+    [[nodiscard]] ReadView const&
+    baseView() const
+    {
+        return base_;
+    }
+
+    /**
+     * Every ledger entry touched during apply, with type. Backs the access-set
+     * assertion in Transactor::operator().
+     */
+    [[nodiscard]] std::map<uint256, LedgerEntryType> const&
+    touchedEntries() const
+    {
+        XRPL_ASSERT(
+            view_.has_value(),
+            "xrpl::ApplyContext::touchedEntries : view_ emplaced in constructor");
+        return view_->touchedEntries();
+    }
+#endif
 
 private:
     OpenView& base_;

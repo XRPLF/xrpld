@@ -7,11 +7,18 @@
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/ledger/ReadView.h>
+#include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/Keylet.h>
+#include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/SeqProxy.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/ApplyContext.h>
 #include <xrpl/tx/Transactor.h>
 
@@ -21,6 +28,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 #pragma push_macro("TRANSACTION")
 #undef TRANSACTION
 
@@ -483,6 +491,68 @@ std::expected<XRPAmount, TER>
 calculateBaseFee(ReadView const& view, STTx const& tx)
 {
     return invokeCalculateBaseFee(view, tx);
+}
+
+namespace {
+
+// Add what changing a declared object may also touch: the AccountRoot of the
+// owner or reserve sponsor it names, whose owner count changes with it, and the
+// Sponsorship object between that sponsor and each declared account.
+void
+addReferencedAccounts(AccessSet& acc, ReadView const& base)
+{
+    std::vector<uint256> objects;
+    for (auto const* set : {&acc.trustlines, &acc.ammPools, &acc.nftPages, &acc.miscObjects})
+        objects.insert(objects.end(), set->begin(), set->end());
+
+    std::vector<AccountID> sponsors;
+    for (auto const& key : objects)
+    {
+        auto const sle = base.read(Keylet(ltANY, key));
+        if (!sle)
+            continue;
+        if (sle->isFieldPresent(sfOwner))
+            acc.accounts.insert(keylet::account(sle->getAccountID(sfOwner)).key);
+        for (auto const* field : {&sfSponsor, &sfHighSponsor, &sfLowSponsor})
+        {
+            if (sle->isFieldPresent(*field))
+                sponsors.push_back(sle->getAccountID(*field));
+        }
+    }
+
+    auto const declared = acc.accounts;
+    for (auto const& sponsor : sponsors)
+    {
+        acc.accounts.insert(keylet::account(sponsor).key);
+        for (auto const& accountKey : declared)
+        {
+            if (auto const root = base.read(Keylet(ltACCOUNT_ROOT, accountKey)))
+            {
+                acc.miscObjects.insert(
+                    keylet::sponsorship(sponsor, root->getAccountID(sfAccount)).key);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+AccessSet
+accessSetOf(STTx const& tx, ReadView const& base)
+{
+    try
+    {
+        auto acc = withTxnType(
+            base.rules(), tx.getTxnType(), [&]<typename T>() { return T::accessSetOf(tx, base); });
+        if (!acc.touchesGlobal)
+            addReferencedAccounts(acc, base);
+        return acc;
+    }
+    catch (UnknownTxnType const&)
+    {
+        // Unknown type — fail safe to global so a scheduler serializes it.
+        return AccessSet::global();
+    }
 }
 
 XRPAmount

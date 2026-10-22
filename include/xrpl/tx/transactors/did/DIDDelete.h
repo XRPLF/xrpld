@@ -32,6 +32,9 @@ public:
     static TER
     deleteSLE(ApplyView& view, SLE::pointer sle, AccountID const owner, beast::Journal j);
 
+    static AccessSet
+    accessSetOf(STTx const& tx, ReadView const& base);
+
     TER
     doApply() override;
 

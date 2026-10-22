@@ -38,6 +38,7 @@
 #include <xrpl/protocol/TxMeta.h>
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/server/LoadFeeTrack.h>
+#include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/ApplyContext.h>
 #include <xrpl/tx/SignerEntries.h>
 #include <xrpl/tx/apply.h>
@@ -47,10 +48,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <unordered_set>
 #include <utility>
@@ -358,6 +361,35 @@ Transactor::Transactor(ApplyContext& ctx)
 {
 }
 
+AccessSet
+Transactor::commonAccountFootprint(STTx const& tx)
+{
+    // A sponsor may pay the fee from a Sponsorship object and take on the
+    // reserve of created objects; that footprint is not declared, so serialize.
+    if (tx.isFieldPresent(sfSponsor))
+        return AccessSet::global();
+
+    AccessSet acc;
+    // The actor and the initiator (sfDelegate when present, else sfAccount).
+    acc.accounts.insert(keylet::account(tx.getAccountID(sfAccount)).key);
+    acc.accounts.insert(keylet::account(tx.getInitiator()).key);
+    // Multi-signature checking reads every signer's AccountRoot.
+    if (tx.isFieldPresent(sfSigners))
+    {
+        for (auto const& signer : tx.getFieldArray(sfSigners))
+            acc.accounts.insert(keylet::account(signer.getAccountID(sfAccount)).key);
+    }
+    // A ticket-sequenced transaction consumes (erases) its Ticket object and any
+    // TransactionProposal keyed to that Ticket (see ticketDelete).
+    if (auto const seqProxy = tx.getSeqProxy(); seqProxy.isTicket())
+    {
+        auto const account = tx.getAccountID(sfAccount);
+        acc.miscObjects.insert(keylet::ticket(account, seqProxy).key);
+        acc.miscObjects.insert(keylet::txProposal(account, seqProxy.value()).key);
+    }
+    return acc;
+}
+
 bool
 Transactor::validDataLength(std::optional<Slice> const& slice, std::size_t maxLength)
 {
@@ -365,6 +397,58 @@ Transactor::validDataLength(std::optional<Slice> const& slice, std::size_t maxLe
         return true;
     return !slice->empty() && slice->length() <= maxLength;
 }
+
+#ifndef NDEBUG
+namespace {
+// Opt-in via the XRPL_ACCESS_AUDIT env var: log the measured footprint of
+// touchesGlobal transactors.
+bool
+accessSetAuditEnabled()
+{
+    static bool const kEnabled = [] {
+        auto const* v = std::getenv("XRPL_ACCESS_AUDIT");
+        return v != nullptr && !std::string_view{v}.empty() && std::string_view{v} != "0";
+    }();
+    return kEnabled;
+}
+}  // namespace
+
+void
+Transactor::verifyAccessSet() const
+{
+    // Qualify: the unqualified name would bind to the static member
+    // Transactor::accessSetOf (the global default), not the free dispatcher.
+    auto const declared = xrpl::accessSetOf(ctx_.tx, ctx_.baseView());
+
+    if (declared.touchesGlobal)
+    {
+        if (accessSetAuditEnabled())
+        {
+            std::size_t nonDir = 0;
+            for (auto const& [key, type] : ctx_.touchedEntries())
+            {
+                if (type != ltDIR_NODE)
+                    ++nonDir;
+            }
+            JLOG(j_.warn()) << "ACCESS_AUDIT txType=" << static_cast<int>(ctx_.tx.getTxnType())
+                            << " touched=" << ctx_.touchedEntries().size() << " nonDir=" << nonDir;
+        }
+        return;
+    }
+
+    auto const allowed = declared.keys();
+    for (auto const& [key, type] : ctx_.touchedEntries())
+    {
+        // Directory bookkeeping is out of scope for the access set (see
+        // AccessSet); a directory conflict is subsumed by its owner's account.
+        if (type == ltDIR_NODE)
+            continue;
+        XRPL_ASSERT(
+            allowed.contains(key),
+            "xrpl::Transactor::verifyAccessSet : touched entry within declared access set");
+    }
+}
+#endif
 
 std::uint32_t
 Transactor::getFlagsMask(PreflightContext const& ctx)
@@ -1628,6 +1712,15 @@ Transactor::operator()()
     auto result = ctx_.preclaimResult;
     if (isTesSuccess(result))
         result = apply();
+
+#ifndef NDEBUG
+    // Validate (or audit) the declared access set against the actual footprint,
+    // but only on a clean success — tec/reset paths below intentionally touch
+    // extra state (removeUnfundedOffers, etc.) that the access set does not
+    // model.
+    if (isTesSuccess(result))
+        verifyAccessSet();
+#endif
 
     // No transaction can return temUNKNOWN from apply,
     // and it can't be passed in from a preclaim.

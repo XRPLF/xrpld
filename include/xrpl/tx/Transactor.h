@@ -18,6 +18,7 @@
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/Units.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/ApplyContext.h>
 #include <xrpl/tx/applySteps.h>
 #include <xrpl/tx/invariants/InvariantRunner.h>
@@ -312,6 +313,27 @@ public:
     }
 
     /**
+     * The static ledger footprint this transaction may read or write.
+     *
+     * Consumed by the parallel-apply scheduler to decide which transactions
+     * can apply concurrently. The base implementation is fail-safe: it
+     * declares `touchesGlobal`, so an un-migrated transactor is serialized
+     * against everything. A transactor opts into concurrency by hiding this
+     * with its own static `accessSetOf` that enumerates exactly what it
+     * touches. Like preclaim/calculateBaseFee, this is dispatched by
+     * compile-time name hiding, not virtual dispatch.
+     *
+     * @param tx   the signed transaction.
+     * @param base a read-only snapshot of the ledger the tx applies to, for
+     *             the few transactors whose footprint needs a state lookup.
+     */
+    static AccessSet
+    accessSetOf(STTx const& tx, ReadView const& base)
+    {
+        return AccessSet::global();
+    }
+
+    /**
      * This function can be overridden to introduce additional semantic constraints beyond the
      * granular template validation for granular permissions. It is called by the base
      * invokeCheckPermission method only after the transaction has successfully passed
@@ -373,6 +395,18 @@ public:
     checkSponsor(ReadView const& view, STTx const& tx);
 
     /////////////////////////////////////////////////////
+
+    /**
+     * The ledger footprint every transaction incurs, regardless of type: the
+     * actor's AccountRoot, the initiator's AccountRoot (when delegated), each
+     * multi-signer's AccountRoot, and the consumed Ticket and any
+     * TransactionProposal keyed to it (when ticket-sequenced). A sponsored
+     * transaction is `touchesGlobal`. Directory pages are excluded by design;
+     * see AccessSet. A migrated `accessSetOf` seeds its result with this and
+     * adds its type-specific entries.
+     */
+    static AccessSet
+    commonAccountFootprint(STTx const& tx);
 
     // Interface used by AccountDelete
     /**
@@ -552,6 +586,17 @@ private:
         ReadView const& view,
         STTx const& tx,
         std::unordered_set<GranularPermissionType>& heldGranularPermissions);
+
+#ifndef NDEBUG
+    /**
+     * DEBUG: assert the transaction's actual ledger footprint is a subset of
+     * the access set declared by `accessSetOf`, or, for `touchesGlobal`
+     * transactors, optionally record the measured footprint for the
+     * hard-transactor audit. Called only on a clean tesSUCCESS apply.
+     */
+    void
+    verifyAccessSet() const;
+#endif
 
     std::pair<TER, XRPAmount>
     reset(XRPAmount fee);

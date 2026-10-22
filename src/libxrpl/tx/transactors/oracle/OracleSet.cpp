@@ -18,6 +18,7 @@
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/ApplyContext.h>
 #include <xrpl/tx/Transactor.h>
 
@@ -211,6 +212,15 @@ setPriceDataInnerObjTemplate(STObject& obj)
     if (SOTemplate const* elements =
             InnerObjectFormats::getInstance().findSOTemplateBySField(sfPriceData))
         obj.set(*elements);
+}
+
+AccessSet
+OracleSet::accessSetOf(STTx const& tx, ReadView const& base)
+{
+    // Touches the actor's AccountRoot and its own Oracle object.
+    AccessSet acc = commonAccountFootprint(tx);
+    acc.miscObjects.insert(keylet::oracle(tx.getAccountID(sfAccount), tx[sfOracleDocumentID]).key);
+    return acc;
 }
 
 TER

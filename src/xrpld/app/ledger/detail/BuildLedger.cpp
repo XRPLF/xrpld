@@ -20,12 +20,21 @@
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/SystemParameters.h>  // IWYU pragma: keep
 #include <xrpl/protocol/TxFlags.h>
+#include <xrpl/tx/Schedule.h>
 #include <xrpl/tx/apply.h>
 
+#include <algorithm>
+#include <charconv>
 #include <cstddef>
+#include <cstdlib>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <set>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <vector>
 
 namespace xrpl {
 
@@ -94,6 +103,113 @@ buildLedgerImpl(
     return built;
 }
 
+namespace {
+
+// Opt-in parallel apply, gated by the XRPL_PARALLEL_APPLY environment variable
+// (any value but empty or "0"); off by default.
+bool
+parallelApplyEnabled()
+{
+    static bool const kEnabled = [] {
+        auto const* v = std::getenv("XRPL_PARALLEL_APPLY");
+        return v != nullptr && !std::string_view{v}.empty() && std::string_view{v} != "0";
+    }();
+    return kEnabled;
+}
+
+// Worker threads for parallel apply: XRPL_PARALLEL_APPLY_WORKERS, else
+// clamp(cores - 2, 2, 8).
+unsigned
+parallelApplyWorkers()
+{
+    static unsigned const kWorkers = [] {
+        if (auto const* v = std::getenv("XRPL_PARALLEL_APPLY_WORKERS"))
+        {
+            std::string_view const text{v};
+            unsigned n = 0;
+            auto const [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
+            if (ec == std::errc{} && end == text.data() + text.size() && n > 0)
+                return n;
+        }
+        unsigned const hw = std::thread::hardware_concurrency();
+        return std::clamp<unsigned>(hw > 2 ? hw - 2 : 2, 2u, 8u);
+    }();
+    return kWorkers;
+}
+
+/**
+ * The first apply pass of applyTransactions, run through the access-set
+ * scheduler.
+ *
+ * Independent groups apply concurrently over `built`; each transaction gets the
+ * outcome the serial first pass would give it, and is erased from `txns`
+ * (applied or failed) or left there (retry) exactly as that pass would.
+ *
+ * @return the number of transactions applied, or std::nullopt when the set has
+ *         to apply serially; `txns` then holds every transaction not already
+ *         in `built`.
+ */
+std::optional<int>
+applyFirstPassScheduled(
+    Application& app,
+    std::shared_ptr<Ledger const> const& built,
+    CanonicalTXSet& txns,
+    std::set<TxID>& failed,
+    OpenView& view,
+    beast::Journal j)
+{
+    // The scheduled pass reads `built` directly, so `view` must hold nothing yet.
+    if (view.txCount() != 0)
+        return std::nullopt;
+
+    std::vector<std::shared_ptr<STTx const>> ordered;
+    ordered.reserve(txns.size());
+    for (auto it = txns.begin(); it != txns.end();)
+    {
+        if (built->txExists(it->first.getTXID()))
+        {
+            it = txns.erase(it);
+            continue;
+        }
+        ordered.push_back(it->second);
+        ++it;
+    }
+
+    auto const sched = scheduleApply(ordered, *built);
+    if (sched.fullySerial)
+    {
+        JLOG(j.debug()) << "Parallel apply: serial pass, a transaction touches global state";
+        return std::nullopt;
+    }
+
+    auto const res = applySchedule(app, *built, view, sched, true, j, parallelApplyWorkers());
+
+    std::size_t pos = 0;
+    for (auto it = txns.begin(); it != txns.end(); ++pos)
+    {
+        switch (res.outcomes[pos])
+        {
+            case ApplyTransactionResult::Success:
+                it = txns.erase(it);
+                break;
+
+            case ApplyTransactionResult::Fail:
+                failed.insert(it->first.getTXID());
+                it = txns.erase(it);
+                break;
+
+            case ApplyTransactionResult::Retry:
+                ++it;
+        }
+    }
+
+    JLOG(j.debug()) << "Parallel apply: " << res.applied << " applied across " << res.groupCount
+                    << " group(s)";
+    return static_cast<int>(res.applied);
+}
+
+}  // namespace
+
 /**
  * Apply a set of consensus transactions to a ledger.
  *
@@ -104,7 +220,6 @@ buildLedgerImpl(
  * @param j Journal for logging
  * @return number of transactions applied; transactions to retry left in txns
  */
-
 std::size_t
 applyTransactions(
     Application& app,
@@ -124,7 +239,14 @@ applyTransactions(
                         << txns.size() << " transactions)";
         int changes = 0;
 
-        auto it = txns.begin();
+        std::optional<int> scheduled;
+        if (pass == 0 && parallelApplyEnabled())
+            scheduled = applyFirstPassScheduled(app, built, txns, failed, view, j);
+        if (scheduled)
+            changes = *scheduled;
+
+        // A scheduled first pass has already applied every transaction it could.
+        auto it = scheduled ? txns.end() : txns.begin();
 
         while (it != txns.end())
         {

@@ -12,6 +12,7 @@
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/Transactor.h>
 
 #include <cstdint>
@@ -76,6 +77,15 @@ OracleDelete::deleteOracle(
     view.erase(sle);
 
     return tesSUCCESS;
+}
+
+AccessSet
+OracleDelete::accessSetOf(STTx const& tx, ReadView const& base)
+{
+    // Touches the actor's AccountRoot and its own Oracle object.
+    AccessSet acc = commonAccountFootprint(tx);
+    acc.miscObjects.insert(keylet::oracle(tx.getAccountID(sfAccount), tx[sfOracleDocumentID]).key);
+    return acc;
 }
 
 TER
