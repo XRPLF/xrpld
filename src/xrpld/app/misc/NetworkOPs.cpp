@@ -546,6 +546,9 @@ public:
     std::size_t
     getBookSubscribersCount() override;
 
+    bool
+    hasPublishListeners() override;
+
     //
     // Monitoring: publisher side.
     //
@@ -789,6 +792,14 @@ private:
         std::shared_ptr<ReadView const> const& ledger,
         std::shared_ptr<STTx const> const& transaction,
         TER result);
+
+    /**
+     * Whether a transactions, real-time transactions, book, account,
+     * account-history or MPT subscription exists. Takes streamLock_,
+     * bookLock_, accountLock_ and mptLock_ in turn.
+     */
+    bool
+    hasTxListeners();
 
     /**
      * Send the ledgerClosed and book-changes stream updates for a ledger.
@@ -3534,6 +3545,39 @@ NetworkOPsImp::getBookSubscribersCount()
     for (auto const& [_, subs] : subBook_)
         total += subs.size();
     return total;
+}
+
+bool
+NetworkOPsImp::hasTxListeners()
+{
+    {
+        std::scoped_lock const sl(streamLock_);
+        if (!streamMaps_[STransactions].empty() || !streamMaps_[SRtTransactions].empty())
+            return true;
+    }
+    {
+        std::scoped_lock const sl(bookLock_);
+        if (!subBook_.empty())
+            return true;
+    }
+    {
+        std::scoped_lock const sl(accountLock_);
+        if (!subAccount_.empty() || !subRTAccount_.empty() || !subAccountHistory_.empty())
+            return true;
+    }
+    std::scoped_lock const sl(mptLock_);
+    return !subMPT_.empty();
+}
+
+bool
+NetworkOPsImp::hasPublishListeners()
+{
+    {
+        std::scoped_lock const sl(streamLock_);
+        if (!streamMaps_[SLedger].empty() || !streamMaps_[SBookChanges].empty())
+            return true;
+    }
+    return hasTxListeners();
 }
 
 // This routine should only be used to publish accepted or validated
