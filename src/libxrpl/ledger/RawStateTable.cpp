@@ -12,7 +12,6 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 
 namespace xrpl::detail {
@@ -244,10 +243,7 @@ void
 RawStateTable::erase(SLE::Ref sle)
 {
     // The base invariant is checked during apply
-    auto const result = items_.emplace(
-        std::piecewise_construct,
-        std::forward_as_tuple(sle->key()),
-        std::forward_as_tuple(Action::Erase, sle));
+    auto const result = items_.try_emplace(sle->key(), Action::Erase, sle);
     if (result.second)
         return;
     auto& item = result.first->second;
@@ -269,10 +265,7 @@ RawStateTable::erase(SLE::Ref sle)
 void
 RawStateTable::insert(SLE::Ref sle)
 {
-    auto const result = items_.emplace(
-        std::piecewise_construct,
-        std::forward_as_tuple(sle->key()),
-        std::forward_as_tuple(Action::Insert, sle));
+    auto const result = items_.try_emplace(sle->key(), Action::Insert, sle);
     if (result.second)
         return;
     auto& item = result.first->second;
@@ -294,10 +287,7 @@ RawStateTable::insert(SLE::Ref sle)
 void
 RawStateTable::replace(SLE::Ref sle)
 {
-    auto const result = items_.emplace(
-        std::piecewise_construct,
-        std::forward_as_tuple(sle->key()),
-        std::forward_as_tuple(Action::Replace, sle));
+    auto const result = items_.try_emplace(sle->key(), Action::Replace, sle);
     if (result.second)
         return;
     auto& item = result.first->second;

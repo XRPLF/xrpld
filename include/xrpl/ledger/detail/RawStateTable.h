@@ -1,18 +1,12 @@
 #pragma once
 
-#include <xrpl/basics/ByteUtilities.h>
+#include <xrpl/basics/ShardedCowMap.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/ledger/RawView.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/Keylet.h>
 #include <xrpl/protocol/STLedgerEntry.h>
 
-#include <boost/container/pmr/monotonic_buffer_resource.hpp>
-#include <boost/container/pmr/polymorphic_allocator.hpp>
-
-#include <cstddef>
-#include <functional>
-#include <map>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -24,25 +18,10 @@ class RawStateTable
 {
 public:
     using key_type = ReadView::key_type;
-    // Initial size for the monotonic_buffer_resource used for allocations
-    // The size was chosen from the old `qalloc` code (which this replaces).
-    // It is unclear how the size initially chosen in qalloc.
-    static constexpr size_t kInitialBufferSize = kilobytes(256);
 
-    RawStateTable()
-        : monotonicResource_{
-              std::make_unique<boost::container::pmr::monotonic_buffer_resource>(
-                  kInitialBufferSize),
-          }
-        , items_{monotonicResource_.get()} {};
+    RawStateTable() = default;
 
-    RawStateTable(RawStateTable const& rhs)
-        : monotonicResource_{
-              std::make_unique<boost::container::pmr::monotonic_buffer_resource>(
-                  kInitialBufferSize),
-          }
-        , items_{rhs.items_, monotonicResource_.get()}
-        , dropsDestroyed_{rhs.dropsDestroyed_} {};
+    RawStateTable(RawStateTable const&) = default;
 
     RawStateTable(RawStateTable&&) = default;
 
@@ -98,22 +77,14 @@ private:
         Action action;
         SLE::pointer sle;
 
-        // Constructor needed for emplacement in std::map
+        // Constructor needed for emplacement in the map
         SleAction(Action action, SLE::pointer sle) : action(action), sle(std::move(sle))
         {
         }
     };
 
-    // Use boost::pmr functionality instead of the std::pmr
-    // functions b/c clang does not support pmr yet (as-of 9/2020)
-    using ItemsT = std::map<
-        key_type,
-        SleAction,
-        std::less<>,
-        boost::container::pmr::polymorphic_allocator<std::pair<key_type const, SleAction>>>;
-    // monotonic_resource_ must outlive `items_`. Make a pointer so it may be
-    // easily moved.
-    std::unique_ptr<boost::container::pmr::monotonic_buffer_resource> monotonicResource_;
+    // Copies share unchanged shards, so copying a view costs one pointer.
+    using ItemsT = ShardedCowMap<key_type, SleAction>;
     ItemsT items_;
 
     XRPAmount dropsDestroyed_{0};
