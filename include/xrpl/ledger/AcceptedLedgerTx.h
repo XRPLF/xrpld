@@ -27,7 +27,7 @@ namespace xrpl {
  *
  * An accepted ledger transaction contains additional information that the
  * server needs to tell clients about the transaction. For example,
- *     - The transaction in JSON form
+ *     - The transaction in JSON form, built on request
  *     - Which accounts are affected
  *       * This is used by InfoSub to report to clients
  *     - Cached stuff
@@ -80,18 +80,22 @@ public:
     [[nodiscard]] std::string
     getEscMeta() const;
 
-    [[nodiscard]] json::Value const&
-    getJson() const
-    {
-        return json_;
-    }
+    /**
+     * Build the JSON form of the transaction: the transaction, its metadata,
+     * the raw metadata, the result and the affected accounts.
+     *
+     * @param ledger The closed ledger that holds the transaction. A non-self
+     *        funded OfferCreate reads the owner's funds from it.
+     * @return A new JSON object; nothing is cached.
+     */
+    [[nodiscard]] json::Value
+    getJson(ReadView const& ledger) const;
 
 private:
     std::shared_ptr<STTx const> txn_;
     TxMeta meta_;
     boost::container::flat_set<AccountID> affected_;
     Blob rawMeta_;
-    json::Value json_;
 };
 
 }  // namespace xrpl
