@@ -22,6 +22,7 @@
 #include <xrpl/shamap/SHAMapItem.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -209,6 +210,12 @@ public:
 
     TxType
     txRead(key_type const& key) const override;
+
+    /**
+     * Parse only the transaction half of each tx map item.
+     */
+    void
+    forEachTx(std::function<void(STTx const&)> const& f) const override;
 
     //
     // DigestAwareReadView

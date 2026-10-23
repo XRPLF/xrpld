@@ -814,36 +814,41 @@ TxQApplyImpl::addTxToQueue()
 
 //////////////////////////////////////////////////////////////////////////
 
-std::size_t
-TxQ::FeeMetrics::update(
-    Application& app,
-    ReadView const& view,
-    bool timeLeap,
-    TxQ::Setup const& setup)
+TxQ::FeeMetrics::LedgerFeeLevels
+TxQ::FeeMetrics::collect(ReadView const& view, beast::Journal j)
 {
-    std::vector<FeeLevel64> feeLevels;
-    auto const txBegin = view.txs.begin();
-    auto const txEnd = view.txs.end();
-    auto const size = std::distance(txBegin, txEnd);
-    feeLevels.reserve(size);
-    std::for_each(txBegin, txEnd, [&](auto const& tx) {
-        auto const maybeFeeLevel = getFeeLevelPaid(view, *tx.first);
+    LedgerFeeLevels levels;
+    view.forEachTx([&](STTx const& tx) {
+        ++levels.txCount;
+        auto const maybeFeeLevel = getFeeLevelPaid(view, tx);
         if (maybeFeeLevel.has_value())
         {
-            feeLevels.push_back(*maybeFeeLevel);
+            levels.sorted.push_back(*maybeFeeLevel);
         }
         else
         {
-            // Excluded from the median sample below.
-            JLOG(j_.warn()) << "Unable to compute the fee level for a validated transaction "
-                            << tx.first->getTransactionID() << " in ledger " << view.header().seq
-                            << ": " << transToken(maybeFeeLevel.error());
+            // Excluded from the median sample in update().
+            JLOG(j.warn()) << "Unable to compute the fee level for a validated transaction "
+                           << tx.getTransactionID() << " in ledger " << view.header().seq << ": "
+                           << transToken(maybeFeeLevel.error());
         }
     });
-    std::ranges::sort(feeLevels);
+    std::ranges::sort(levels.sorted);
+    return levels;
+}
+
+std::size_t
+TxQ::FeeMetrics::update(
+    LedgerFeeLevels const& levels,
+    LedgerIndex seq,
+    bool timeLeap,
+    TxQ::Setup const& setup)
+{
+    auto const& feeLevels = levels.sorted;
+    auto const size = levels.txCount;
 
     JLOG((timeLeap ? j_.warn() : j_.debug()))
-        << "Ledger " << view.header().seq << " has " << size << " transactions. "
+        << "Ledger " << seq << " has " << size << " transactions. "
         << "Ledgers are processing " << (timeLeap ? "slowly" : "as expected")
         << ". Expected transactions is currently " << txnsExpected_ << " and multiplier is "
         << escalationMultiplier_;
@@ -1654,9 +1659,12 @@ TxQApplyImpl::applyImpl()
 void
 TxQ::processClosedLedger(Application& app, ReadView const& view, bool timeLeap)
 {
+    // Reading the ledger needs no TxQ state, so it runs before taking the lock.
+    auto const levels = FeeMetrics::collect(view, j_);
+
     std::scoped_lock const lock(mutex_);
 
-    feeMetrics_.update(app, view, timeLeap, setup_);
+    feeMetrics_.update(levels, view.header().seq, timeLeap, setup_);
     auto const& snapshot = feeMetrics_.getSnapshot();
 
     auto const ledgerSeq = view.header().seq;
