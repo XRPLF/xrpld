@@ -227,6 +227,14 @@ private:
         ApplyFlags flags,
         beast::Journal j);
 
+    /**
+     * Relay each transaction of `view` the HashRouter has not relayed recently.
+     *
+     * A transaction is deserialized only when it is due for relay.
+     */
+    void
+    relay(Application& app, OpenView const& view, AcceptCounts& counts) const;
+
     enum class Result { Success, Failure, Retry };
 
     std::shared_ptr<OpenView>

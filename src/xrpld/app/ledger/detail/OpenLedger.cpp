@@ -29,6 +29,8 @@
 #include <xrpl.pb.h>
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -107,79 +109,57 @@ OpenLedger::accept(
         // Handle disputed tx, outside lock
         applyRetries(app, *next, retries, flags, j_);
     }
-    // Block calls to modify, otherwise
-    // new tx going into the open ledger
-    // would get lost.
-    auto const lockStart = std::chrono::steady_clock::now();
-    std::scoped_lock const lock1(modifyMutex_);
-    auto const lockUs = perf::elapsedUs(lockStart);
-    auto const underLockStart = std::chrono::steady_clock::now();
-    auto const openTxs = current_->txCount();
-    // Apply tx from the current open view
-    if (!current_->txs.empty())
+    std::shared_ptr<OpenView const> replaced;
+    std::size_t openTxs = 0;
+    std::int64_t lockUs = 0;
+    std::int64_t underLockUs = 0;
     {
-        applyOpenTxs(app, *next, *ledger, *current_, retries, flags, j_, counts);
-        applyRetries(app, *next, retries, flags, j_);
-    }
-    // Call the modifier
-    if (f)
-        f(*next, j_);
-    // Apply local tx; one already in the closed ledger or the new open view would fail
-    for (auto const& item : locals)
-    {
-        auto const txId = item.second->getTransactionID();
-        if (ledger->txExists(txId) || next->txExists(txId))
+        // Block calls to modify, otherwise
+        // new tx going into the open ledger
+        // would get lost.
+        auto const lockStart = std::chrono::steady_clock::now();
+        std::scoped_lock const lock1(modifyMutex_);
+        lockUs = perf::elapsedUs(lockStart);
+        auto const underLockStart = std::chrono::steady_clock::now();
+        openTxs = current_->txCount();
+        // Apply tx from the current open view
+        if (!current_->txs.empty())
         {
-            ++counts.localsSkipped;
-            continue;
+            applyOpenTxs(app, *next, *ledger, *current_, retries, flags, j_, counts);
+            applyRetries(app, *next, retries, flags, j_);
         }
-        ++counts.localsApplied;
-        app.getTxQ().apply(app, *next, item.second, flags, j_);
+        // Call the modifier
+        if (f)
+            f(*next, j_);
+        // Apply local tx; one already in the closed ledger or the new open view would fail
+        for (auto const& item : locals)
+        {
+            auto const txId = item.second->getTransactionID();
+            if (ledger->txExists(txId) || next->txExists(txId))
+            {
+                ++counts.localsSkipped;
+                continue;
+            }
+            ++counts.localsApplied;
+            app.getTxQ().apply(app, *next, item.second, flags, j_);
+        }
+
+        // Switch to the new open view
+        {
+            std::scoped_lock const lock2(currentMutex_);
+            replaced = std::exchange(current_, next);
+        }
+        underLockUs = perf::elapsedUs(underLockStart);
     }
 
-    // If we didn't relay this transaction recently, relay it to all peers
+    // The published view is immutable, so relay reads it outside the locks.
     auto const relayStart = std::chrono::steady_clock::now();
-    for (auto const& txpair : next->txs)
-    {
-        ++counts.relayDeserialized;
-        auto const& tx = txpair.first;
-        auto const txId = tx->getTransactionID();
-
-        // skip batch txns
-        // The flag should only be settable if Batch feature is enabled. If
-        // Batch is not enabled, the flag is always invalid, so don't relay it
-        // regardless.
-        // LCOV_EXCL_START
-        if (tx->isFlag(tfInnerBatchTxn))
-        {
-            XRPL_ASSERT(
-                txpair.second && txpair.second->isFieldPresent(sfParentBatchID),
-                "Inner Batch transaction missing sfParentBatchID");
-            continue;
-        }
-        // LCOV_EXCL_STOP
-
-        if (auto const toSkip = app.getHashRouter().shouldRelay(txId))
-        {
-            JLOG(j_.debug()) << "Relaying recovered tx " << txId;
-            protocol::TMTransaction msg;
-            Serializer s;
-
-            tx->add(s);
-            msg.set_rawtransaction(s.data(), s.size());
-            msg.set_status(protocol::tsNEW);
-            msg.set_receivetimestamp(app.getTimeKeeper().now().time_since_epoch().count());
-            app.getOverlay().relay(txId, msg, *toSkip);
-            ++counts.relayed;
-        }
-    }
+    relay(app, *next, counts);
     auto const relayUs = perf::elapsedUs(relayStart);
 
-    // Switch to the new open view
-    {
-        std::scoped_lock const lock2(currentMutex_);
-        current_ = std::move(next);
-    }
+    // Free the replaced view outside the locks.
+    replaced.reset();
+
     JLOG(perfJ_.info()) << "openaccept seq=" << ledger->seq() << " txs=" << openTxs
                         << " skipped=" << counts.skipped << " reapplied=" << counts.reapplied
                         << " deserialized=" << counts.deserialized
@@ -187,9 +167,48 @@ OpenLedger::accept(
                         << " locals_skipped=" << counts.localsSkipped
                         << " relayed=" << counts.relayed
                         << " relay_deserialized=" << counts.relayDeserialized
-                        << " lock_us=" << lockUs
-                        << " under_lock_us=" << perf::elapsedUs(underLockStart)
+                        << " lock_us=" << lockUs << " under_lock_us=" << underLockUs
                         << " relay_us=" << relayUs << " total_us=" << perf::elapsedUs(start);
+}
+
+void
+OpenLedger::relay(Application& app, OpenView const& view, AcceptCounts& counts) const
+{
+    // If we didn't relay this transaction recently, relay it to all peers
+    view.visitTxs([&](uint256 const& txId, Slice txn) {
+        auto const toSkip = app.getHashRouter().shouldRelay(txId);
+        if (!toSkip)
+            return;
+
+        ++counts.relayDeserialized;
+        SerialIter sit(txn);
+        STTx const tx(sit);
+
+        // skip batch txns
+        // The flag should only be settable if Batch feature is enabled. If
+        // Batch is not enabled, the flag is always invalid, so don't relay it
+        // regardless.
+        // LCOV_EXCL_START
+        if (tx.isFlag(tfInnerBatchTxn))
+        {
+            XRPL_ASSERT(
+                [&] {
+                    auto const meta = view.txRead(txId).second;
+                    return meta && meta->isFieldPresent(sfParentBatchID);
+                }(),
+                "Inner Batch transaction missing sfParentBatchID");
+            return;
+        }
+        // LCOV_EXCL_STOP
+
+        JLOG(j_.debug()) << "Relaying recovered tx " << txId;
+        protocol::TMTransaction msg;
+        msg.set_rawtransaction(txn.data(), txn.size());
+        msg.set_status(protocol::tsNEW);
+        msg.set_receivetimestamp(app.getTimeKeeper().now().time_since_epoch().count());
+        app.getOverlay().relay(txId, msg, *toSkip);
+        ++counts.relayed;
+    });
 }
 
 //------------------------------------------------------------------------------

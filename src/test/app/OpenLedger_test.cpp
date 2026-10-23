@@ -13,6 +13,7 @@
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
+#include <xrpl/core/HashRouter.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
@@ -259,12 +260,47 @@ class OpenLedger_test : public beast::unit_test::Suite
         BEAST_EXPECT(open->txExists(t4->getTransactionID()));
     }
 
+    void
+    testRelayAfterSwap()
+    {
+        testcase("relay runs on the published open view and skips relayed transactions");
+        Fixture fx(*this);
+        auto const& base = *fx.base;
+        // t1: open and closed. t3 and t5: open only; t5 already relayed.
+        auto const t1 = fx.payment(fx.alice, fx.bob, Fixture::seqIn(base, fx.alice), 1'000);
+        auto const t3 = fx.payment(fx.dave, fx.bob, Fixture::seqIn(base, fx.dave), 1'000);
+        auto const t5 = fx.payment(fx.carol, fx.bob, Fixture::seqIn(base, fx.carol), 1'000);
+        BEAST_EXPECT(fx.submit(t1) && fx.submit(t3) && fx.submit(t5));
+        BEAST_EXPECT(fx.env.app().getHashRouter().shouldRelay(t5->getTransactionID()));
+
+        auto const built = fx.build(fx.base, {t1});
+
+        // The sequence of the published open view each time a transaction is relayed.
+        std::vector<LedgerIndex> relayedFrom;
+        fx.sink.onWrite = [&](std::string const& text) {
+            if (text.starts_with("Relaying recovered tx"))
+                relayedFrom.push_back(fx.ol->current()->header().seq);
+        };
+        OrderedTxs const locals(uint256{});
+        OrderedTxs retries(uint256{});
+        fx.accept(built, locals, false, retries);
+        fx.sink.onWrite = nullptr;
+
+        auto const f = fx.openAccept();
+        BEAST_EXPECT(field(f, "relayed") == "1");
+        BEAST_EXPECT(field(f, "relay_deserialized") == "1");
+        BEAST_EXPECT(relayedFrom == std::vector<LedgerIndex>{built->header().seq + 1});
+        BEAST_EXPECT(fx.ol->current()->txCount() == 2);
+        BEAST_EXPECT(!fx.env.app().getHashRouter().shouldRelay(t3->getTransactionID()));
+    }
+
 public:
     void
     run() override
     {
         testSkippedNotDeserialized();
         testLocalsSkipped();
+        testRelayAfterSwap();
     }
 };
 
