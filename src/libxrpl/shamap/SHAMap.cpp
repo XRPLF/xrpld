@@ -909,7 +909,7 @@ SHAMap::fetchRoot(SHAMapHash const& hash, SHAMapSyncFilter const* filter)
  *       first call SHAMapTreeNode::unshare().
  */
 SHAMapTreeNodePtr
-SHAMap::writeNode(NodeObjectType t, SHAMapTreeNodePtr node) const
+SHAMap::writeNode(NodeObjectType t, SHAMapTreeNodePtr node, node_store::Batch* deferred) const
 {
     XRPL_ASSERT(node->cowid() == 0, "xrpl::SHAMap::writeNode : valid input node");
     XRPL_ASSERT(backed_, "xrpl::SHAMap::writeNode : is backed");
@@ -918,7 +918,15 @@ SHAMap::writeNode(NodeObjectType t, SHAMapTreeNodePtr node) const
 
     Serializer s;
     node->serializeWithPrefix(s);
-    f_.db().store(t, std::move(s.modData()), node->getHash().asUInt256(), ledgerSeq());
+    if (deferred)
+    {
+        deferred->push_back(
+            NodeObject::createObject(t, std::move(s.modData()), node->getHash().asUInt256()));
+    }
+    else
+    {
+        f_.db().store(t, std::move(s.modData()), node->getHash().asUInt256(), ledgerSeq());
+    }
     return node;
 }
 
@@ -957,7 +965,13 @@ SHAMap::flushDirty(NodeObjectType t)
 }
 
 int
-SHAMap::walkSubTree(bool doWrite, NodeObjectType t)
+SHAMap::flushDirty(NodeObjectType t, node_store::Batch& deferred)
+{
+    return walkSubTree(backed_, t, &deferred);
+}
+
+int
+SHAMap::walkSubTree(bool doWrite, NodeObjectType t, node_store::Batch* deferred)
 {
     XRPL_ASSERT(!doWrite || backed_, "xrpl::SHAMap::walkSubTree : valid input");
 
@@ -973,7 +987,7 @@ SHAMap::walkSubTree(bool doWrite, NodeObjectType t)
         root_->unshare();
 
         if (doWrite)
-            root_ = writeNode(t, std::move(root_));
+            root_ = writeNode(t, std::move(root_), deferred);
 
         return 1;
     }
@@ -1038,7 +1052,7 @@ SHAMap::walkSubTree(bool doWrite, NodeObjectType t)
                         child->unshare();
 
                         if (doWrite)
-                            child = writeNode(t, std::move(child));
+                            child = writeNode(t, std::move(child), deferred);
 
                         node->shareChild(branch, child);
                     }
@@ -1053,7 +1067,8 @@ SHAMap::walkSubTree(bool doWrite, NodeObjectType t)
         node->unshare();
 
         if (doWrite)
-            node = intr_ptr::staticPointerCast<SHAMapInnerNode>(writeNode(t, std::move(node)));
+            node = intr_ptr::staticPointerCast<SHAMapInnerNode>(
+                writeNode(t, std::move(node), deferred));
 
         ++flushed;
 

@@ -39,6 +39,10 @@ struct BuildLedgerTimes
  * Build a new ledger by applying a set of transactions accepted as part of
  * consensus.
  *
+ * The nodes of the new maps are handed to the NodeStore with
+ * NodeStore::Database::storeDeferred(): fetchable at once, written to the
+ * backend by the caller's NodeStore::Database::writeDeferred().
+ *
  * @param parent The ledger to apply transactions to
  * @param closeTime The time the ledger closed
  * @param closeTimeCorrect Whether consensus agreed on close time

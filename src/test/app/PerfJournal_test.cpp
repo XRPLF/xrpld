@@ -301,6 +301,14 @@ class PerfJournal_test : public beast::unit_test::Suite
             BEAST_EXPECT(fl.at("close_resolution_s") != "0");
         }
 
+        auto const writes = events("nodewrite");
+        if (BEAST_EXPECT(writes.size() == 1))
+        {
+            auto const& fl = writes.front();
+            BEAST_EXPECT(hasCounts(fl, {"seq", "objects", "us"}));
+            BEAST_EXPECT(fl.at("seq") == seq);
+        }
+
         auto const advances = events("advance");
         BEAST_EXPECT(!advances.empty());
         bool published = false;

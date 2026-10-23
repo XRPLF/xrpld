@@ -8,6 +8,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/nodestore/NodeObject.h>
+#include <xrpl/nodestore/Types.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/shamap/Family.h>
 #include <xrpl/shamap/SHAMapAddNode.h>
@@ -507,6 +508,13 @@ public:
     int
     flushDirty(NodeObjectType t);
 
+    /**
+     * Hash and share modified nodes exactly as flushDirty(t) does, appending
+     * the node objects it would store to `deferred` instead of storing them.
+     */
+    int
+    flushDirty(NodeObjectType t, node_store::Batch& deferred);
+
     void
     walkMap(std::vector<SHAMapMissingNode>& missingNodes, int maxMissing) const;
     bool
@@ -728,7 +736,7 @@ private:
      * write and canonicalize modified node
      */
     SHAMapTreeNodePtr
-    writeNode(NodeObjectType t, SHAMapTreeNodePtr node) const;
+    writeNode(NodeObjectType t, SHAMapTreeNodePtr node, node_store::Batch* deferred) const;
 
     // direction in which a scan walks an inner node's branches
     enum class BelowDirection { First, Last };
@@ -811,7 +819,7 @@ private:
         Delta& differences,
         int& maxCount) const;
     int
-    walkSubTree(bool doWrite, NodeObjectType t);
+    walkSubTree(bool doWrite, NodeObjectType t, node_store::Batch* deferred = nullptr);
 
     // Structure to track information about call to
     // getMissingNodes while it's in progress

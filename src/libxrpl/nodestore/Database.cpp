@@ -1,5 +1,6 @@
 #include <xrpl/nodestore/Database.h>
 
+#include <xrpl/basics/Blob.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/contract.h>
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -29,6 +31,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace xrpl::node_store {
 
@@ -226,6 +229,70 @@ Database::importInternal(Backend& dstBackend, Database& srcDB)
         storeBatch();
 }
 
+void
+Database::storeDeferred(Batch&& batch, std::uint32_t ledgerSeq)
+{
+    if (batch.empty())
+        return;
+    std::scoped_lock const lock(deferredMutex_);
+    for (auto const& obj : batch)
+        deferred_[obj->getHash()] = obj;
+    deferredQueue_.push_back({.objects = std::move(batch), .ledgerSeq = ledgerSeq});
+    deferredSize_.store(deferred_.size(), std::memory_order_release);
+}
+
+std::size_t
+Database::writeDeferred()
+{
+    std::scoped_lock const writeLock(deferredWriteMutex_);
+    std::vector<DeferredBatch> queue;
+    {
+        std::scoped_lock const lock(deferredMutex_);
+        queue.swap(deferredQueue_);
+    }
+
+    std::size_t written = 0;
+    for (auto const& batch : queue)
+    {
+        for (auto const& obj : batch.objects)
+        {
+            store(obj->getType(), Blob(obj->getData()), obj->getHash(), batch.ledgerSeq);
+            ++written;
+        }
+    }
+
+    // Drop each object from memory only after its backend write; an entry
+    // replaced by a later storeDeferred() stays for that call's write.
+    std::scoped_lock const lock(deferredMutex_);
+    for (auto const& batch : queue)
+    {
+        for (auto const& obj : batch.objects)
+        {
+            auto const it = deferred_.find(obj->getHash());
+            if (it != deferred_.end() && it->second == obj)
+                deferred_.erase(it);
+        }
+    }
+    deferredSize_.store(deferred_.size(), std::memory_order_release);
+    return written;
+}
+
+std::size_t
+Database::deferredCount() const
+{
+    return deferredSize_.load(std::memory_order_acquire);
+}
+
+std::shared_ptr<NodeObject>
+Database::fetchDeferred(UInt256 const& hash) const
+{
+    if (deferredSize_.load(std::memory_order_acquire) == 0)
+        return nullptr;
+    std::scoped_lock const lock(deferredMutex_);
+    auto const it = deferred_.find(hash);
+    return it == deferred_.end() ? nullptr : it->second;
+}
+
 // Perform a fetch and report the time it took
 std::shared_ptr<NodeObject>
 Database::fetchNodeObject(
@@ -239,7 +306,15 @@ Database::fetchNodeObject(
     using namespace std::chrono;
     auto const begin{steady_clock::now()};
 
-    auto nodeObject{fetchNodeObject(hash, ledgerSeq, fetchReport, duplicate)};
+    auto nodeObject = fetchDeferred(hash);
+    if (nodeObject)
+    {
+        fetchReport.wasFound = true;
+    }
+    else
+    {
+        nodeObject = fetchNodeObject(hash, ledgerSeq, fetchReport, duplicate);
+    }
     auto const dur = steady_clock::now() - begin;
     fetchDurationUs_ += duration_cast<microseconds>(dur).count();
     if (nodeObject)

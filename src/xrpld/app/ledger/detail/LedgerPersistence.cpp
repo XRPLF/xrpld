@@ -9,6 +9,7 @@
 #include <xrpl/core/ServiceRegistry.h>
 #include <xrpl/ledger/PendingSaves.h>
 #include <xrpl/ledger/entries/FeeSettingsEntry.h>
+#include <xrpl/nodestore/Database.h>
 #include <xrpl/protocol/Indexes.h>  // IWYU pragma: keep
 #include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SystemParameters.h>  // IWYU pragma: keep
@@ -36,6 +37,9 @@ saveValidatedLedger(
         JLOG(j.debug()) << "Save aborted";
         return true;
     }
+
+    // The ledger's deferred nodes reach the backend before its header does.
+    registry.getNodeStore().writeDeferred();
 
     auto& db = registry.getRelationalDatabase();
 

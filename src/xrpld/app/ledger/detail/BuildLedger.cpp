@@ -15,7 +15,9 @@
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/entries/FeeSettingsEntry.h>
+#include <xrpl/nodestore/Database.h>
 #include <xrpl/nodestore/NodeObject.h>
+#include <xrpl/nodestore/Types.h>
 #include <xrpl/protocol/Indexes.h>  // IWYU pragma: keep
 #include <xrpl/protocol/LedgerHeader.h>
 #include <xrpl/protocol/Protocol.h>
@@ -37,6 +39,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace xrpl {
@@ -57,6 +60,7 @@ buildLedgerImpl(
     Application& app,
     beast::Journal j,
     BuildLedgerTimes* times,
+    bool deferNodeWrites,
     ApplyTxs&& applyTxs)
 {
     auto built = std::make_shared<Ledger>(*parent, closeTime);
@@ -84,8 +88,22 @@ buildLedgerImpl(
         // Write the final version of all modified SHAMap
         // nodes to the node store to preserve the new LCL
         auto const flushStart = std::chrono::steady_clock::now();
-        int const asf = built->stateMap().flushDirty(NodeObjectType::AccountNode);
-        int const tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode);
+        int asf = 0;
+        int tmf = 0;
+        if (deferNodeWrites)
+        {
+            // Hashes as below; the nodes are fetchable at once and reach the
+            // backend when the caller runs NodeStore::Database::writeDeferred().
+            node_store::Batch nodes;
+            asf = built->stateMap().flushDirty(NodeObjectType::AccountNode, nodes);
+            tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode, nodes);
+            app.getNodeStore().storeDeferred(std::move(nodes), built->header().seq);
+        }
+        else
+        {
+            asf = built->stateMap().flushDirty(NodeObjectType::AccountNode);
+            tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode);
+        }
         if (times)
             times->flushUs = perf::elapsedUs(flushStart);
         JLOG(j.debug()) << "Flushed " << asf << " accounts and " << tmf << " transaction nodes";
@@ -378,6 +396,7 @@ buildLedger(
         app,
         j,
         times,
+        true,
         [&](OpenView& accum, std::shared_ptr<Ledger> const& built) {
             JLOG(j.debug()) << "Attempting to apply " << txns.size() << " transactions";
 
@@ -420,6 +439,7 @@ buildLedger(
         app,
         j,
         times,
+        false,
         [&](OpenView& accum, std::shared_ptr<Ledger> const& built) {
             for (auto& tx : replayData.orderedTxns())
             {

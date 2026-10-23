@@ -14,6 +14,7 @@
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
+#include <xrpl/nodestore/Database.h>
 #include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Indexes.h>
@@ -56,6 +57,8 @@ class BuildLedgerBench_test : public beast::unit_test::Suite
         std::int64_t buildUs = 0;
         BuildLedgerTimes times;
         std::int64_t txqUs = 0;
+        std::int64_t writeUs = 0;
+        std::size_t written = 0;
         std::size_t txs = 0;
     };
 
@@ -75,12 +78,14 @@ class BuildLedgerBench_test : public beast::unit_test::Suite
             << best([](Rep const& r) { return r.buildUs; }) << ", accum_apply "
             << best([](Rep const& r) { return r.times.accumApplyUs; }) << ", flush "
             << best([](Rep const& r) { return r.times.flushUs; }) << ", txq "
-            << best([](Rep const& r) { return r.txqUs; }) << std::endl;
+            << best([](Rep const& r) { return r.txqUs; }) << ", deferred write (off path) "
+            << best([](Rep const& r) { return r.writeUs; }) << std::endl;
         for (auto const& r : reps)
         {
             log << "  txs=" << r.txs << " build_us=" << r.buildUs
                 << " accum_apply_us=" << r.times.accumApplyUs << " flush_us=" << r.times.flushUs
-                << " txq_us=" << r.txqUs << std::endl;
+                << " txq_us=" << r.txqUs << " write_us=" << r.writeUs << " written=" << r.written
+                << std::endl;
         }
     }
 
@@ -185,6 +190,10 @@ public:
                 auto const txqStart = std::chrono::steady_clock::now();
                 app.getTxQ().processClosedLedger(app, *built, false);
                 rep.txqUs = perf::elapsedUs(txqStart);
+
+                auto const writeStart = std::chrono::steady_clock::now();
+                rep.written = app.getNodeStore().writeDeferred();
+                rep.writeUs = perf::elapsedUs(writeStart);
 
                 rep.txs = std::distance(built->txs.begin(), built->txs.end());
                 BEAST_EXPECT(rep.txs == kPayments);
