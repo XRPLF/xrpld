@@ -308,6 +308,9 @@ struct Peer
     // Simulation parameters
     ConsensusParms consensusParms;
 
+    // The Perf consensus line of each round this peer accepted
+    std::vector<std::string> consensusLines;
+
     /**
      * The collectors to report events to
      */
@@ -590,6 +593,8 @@ struct Peer
         json::Value const& consensusJson,
         bool const validating)
     {
+        consensusLines.push_back(
+            consensusPerfLine(static_cast<std::uint32_t>(prevLedger.seq()) + 1, result.stats));
         schedule(delays.ledgerAccept, [mode, result, prevLedger, closeResolution, this] {
             bool const proposing = mode == ConsensusMode::Proposing;
             bool const consensusFail = result.state == ConsensusState::MovedOn;

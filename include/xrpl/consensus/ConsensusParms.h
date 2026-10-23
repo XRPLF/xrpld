@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <map>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace xrpl {
@@ -185,6 +186,24 @@ struct ConsensusParms
      */
     std::size_t const avStalledRounds = 4;
 };
+
+inline std::string
+to_string(ConsensusParms::AvalancheState s)
+{
+    switch (s)
+    {
+        case ConsensusParms::AvalancheState::Init:
+            return "init";
+        case ConsensusParms::AvalancheState::Mid:
+            return "mid";
+        case ConsensusParms::AvalancheState::Late:
+            return "late";
+        case ConsensusParms::AvalancheState::Stuck:
+            return "stuck";
+        default:
+            return "unknown";
+    }
+}
 
 inline std::pair<std::size_t, std::optional<ConsensusParms::AvalancheState>>
 getNeededWeight(

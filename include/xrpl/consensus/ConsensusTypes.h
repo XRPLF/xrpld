@@ -271,6 +271,106 @@ enum class ConsensusState {
 };
 
 /**
+ * The condition that ended the open phase of a round.
+ */
+enum class ConsensusOpenEnd {
+    Unexpected,              ///< The previous round or close time was out of bounds
+    PeersClosedOrValidated,  ///< More than half the previous proposers closed or validated
+    Idle,                    ///< No transactions and the idle interval elapsed
+    MinClose,                ///< The minimum open time, ledgerMinClose, elapsed
+    PrevRound,               ///< Half the previous round's establish time elapsed
+};
+
+inline std::string
+to_string(ConsensusOpenEnd e)
+{
+    switch (e)
+    {
+        case ConsensusOpenEnd::Unexpected:
+            return "unexpected";
+        case ConsensusOpenEnd::PeersClosedOrValidated:
+            return "peers_closed_or_validated";
+        case ConsensusOpenEnd::Idle:
+            return "idle";
+        case ConsensusOpenEnd::MinClose:
+            return "minclose";
+        case ConsensusOpenEnd::PrevRound:
+            return "prevround";
+        default:
+            return "unknown";
+    }
+}
+
+/**
+ * The condition that ended the establish phase of a round.
+ */
+enum class ConsensusEstablishEnd {
+    Consensus,          ///< Agreement was reached on the first check that allowed it
+    MinConsensusFloor,  ///< Agreement held earlier but waited for ledgerMinConsensus
+    ThreeQuarterRule,   ///< Agreement held earlier but under 3/4 of the previous proposers were
+                        ///< present
+    MaxConsensus,       ///< No peer proposed and ledgerMaxConsensus elapsed
+    Stalled,            ///< Every disputed transaction stalled
+    Expired,            ///< The round ran past its time limit
+    MovedOn,            ///< 80 percent of proposers validated a later ledger
+};
+
+inline std::string
+to_string(ConsensusEstablishEnd e)
+{
+    switch (e)
+    {
+        case ConsensusEstablishEnd::Consensus:
+            return "consensus";
+        case ConsensusEstablishEnd::MinConsensusFloor:
+            return "minconsensus_floor";
+        case ConsensusEstablishEnd::ThreeQuarterRule:
+            return "threequarter_rule";
+        case ConsensusEstablishEnd::MaxConsensus:
+            return "maxconsensus";
+        case ConsensusEstablishEnd::Stalled:
+            return "stalled";
+        case ConsensusEstablishEnd::Expired:
+            return "expired";
+        case ConsensusEstablishEnd::MovedOn:
+            return "moved_on";
+        default:
+            return "unknown";
+    }
+}
+
+/**
+ * Timing and outcome of one consensus round, reported when the round is accepted.
+ */
+struct ConsensusRoundStats
+{
+    // Time from the start of the round to close.
+    std::chrono::milliseconds openTime{};
+    // Time from close to accept.
+    std::chrono::milliseconds establishTime{};
+    // Number of establish phase checks.
+    std::size_t establishTicks = 0;
+    // Number of positions we proposed after our initial one.
+    std::size_t positionUpdates = 0;
+    // Peer positions held at accept.
+    std::size_t peerPositions = 0;
+    // Proposers in the previous round.
+    std::size_t prevProposers = 0;
+    // Avalanche progress percentage at accept.
+    int convergePercent = 0;
+    // Close time avalanche state at accept.
+    ConsensusParms::AvalancheState avalanche = ConsensusParms::AvalancheState::Init;
+    // Agreement percentage the avalanche state requires.
+    std::size_t avalanchePct = 0;
+    // Whether the accepted position carries an agreed close time.
+    bool closeTimeAgree = true;
+    // Disputed transactions at accept.
+    std::size_t disputes = 0;
+    ConsensusOpenEnd openEnd = ConsensusOpenEnd::MinClose;
+    ConsensusEstablishEnd establishEnd = ConsensusEstablishEnd::Consensus;
+};
+
+/**
  * Encapsulates the result of consensus.
  *
  * Stores all relevant data for the outcome of consensus on a single
@@ -322,5 +422,8 @@ struct ConsensusResult
 
     // The number of peers proposing during the round
     std::size_t proposers = 0;
+
+    // Timing and outcome of the round
+    ConsensusRoundStats stats;
 };
 }  // namespace xrpl

@@ -53,17 +53,18 @@ shouldCloseLedger(
     std::unique_ptr<std::stringstream> const& clog = {})
 {
     return xrpl::shouldCloseLedger(
-        anyTransactions,
-        prevProposers,
-        proposersClosed,
-        proposersValidated,
-        prevRoundTime,
-        timeSincePrevClose,
-        openTime,
-        idleInterval,
-        parms,
-        journal(),
-        clog);
+               anyTransactions,
+               prevProposers,
+               proposersClosed,
+               proposersValidated,
+               prevRoundTime,
+               timeSincePrevClose,
+               openTime,
+               idleInterval,
+               parms,
+               journal(),
+               clog)
+        .has_value();
 }
 
 ConsensusState

@@ -9,11 +9,13 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <sstream>
+#include <string>
 
 namespace xrpl {
 
-bool
+std::optional<ConsensusOpenEnd>
 shouldCloseLedger(
     bool anyTransactions,
     std::size_t prevProposers,
@@ -47,7 +49,7 @@ shouldCloseLedger(
 
         JLOG(j.warn()) << ss.str();
         CLOG(clog) << "closing ledger: " << ss.str() << ". ";
-        return true;
+        return ConsensusOpenEnd::Unexpected;
     }
 
     if ((proposersClosed + proposersValidated) > (prevProposers / 2))
@@ -55,14 +57,16 @@ shouldCloseLedger(
         // If more than half of the network has closed, we close
         JLOG(j.trace()) << "Others have closed";
         CLOG(clog) << "closing ledger because enough others have already. ";
-        return true;
+        return ConsensusOpenEnd::PeersClosedOrValidated;
     }
 
     if (!anyTransactions)
     {
         // Only close at the end of the idle interval
         CLOG(clog) << "no transactions, returning. ";
-        return timeSincePrevClose >= idleInterval;  // normal idle
+        if (timeSincePrevClose >= idleInterval)  // normal idle
+            return ConsensusOpenEnd::Idle;
+        return std::nullopt;
     }
 
     // Preserve minimum ledger open time
@@ -70,7 +74,7 @@ shouldCloseLedger(
     {
         JLOG(j.debug()) << "Must wait minimum time before closing";
         CLOG(clog) << "not closing because under ledgerMIN_CLOSE. ";
-        return false;
+        return std::nullopt;
     }
 
     // Don't let this ledger close more than twice as fast as the previous
@@ -80,12 +84,14 @@ shouldCloseLedger(
     {
         JLOG(j.debug()) << "Ledger has not been open long enough";
         CLOG(clog) << "not closing because not open long enough. ";
-        return false;
+        return std::nullopt;
     }
 
-    // Close the ledger
+    // Close the ledger, naming the longer of the two waits that just passed
     CLOG(clog) << "no reason to not close. ";
-    return true;
+    if (prevRoundTime / 2 > parms.ledgerMinClose)
+        return ConsensusOpenEnd::PrevRound;
+    return ConsensusOpenEnd::MinClose;
 }
 
 bool
@@ -154,6 +160,23 @@ checkConsensusReached(
         CLOG(clog) << ", consensus not reached. ";
     }
     return ret;
+}
+
+std::string
+consensusPerfLine(std::uint32_t seq, ConsensusRoundStats const& stats)
+{
+    std::ostringstream ss;
+    ss << "consensus seq=" << seq << " open_ms=" << stats.openTime.count()
+       << " establish_ms=" << stats.establishTime.count()
+       << " ticks_in_establish=" << stats.establishTicks
+       << " position_updates=" << stats.positionUpdates
+       << " peer_positions_at_accept=" << stats.peerPositions
+       << " proposers_prev=" << stats.prevProposers << " converge_pct=" << stats.convergePercent
+       << " avalanche=" << to_string(stats.avalanche) << " avalanche_pct=" << stats.avalanchePct
+       << " close_time=" << (stats.closeTimeAgree ? "agree" : "disagree")
+       << " disputes=" << stats.disputes << " open_ended_by=" << to_string(stats.openEnd)
+       << " establish_ended_by=" << to_string(stats.establishEnd);
+    return ss.str();
 }
 
 ConsensusState
