@@ -1,6 +1,7 @@
 #include <test/jtx/Account.h>
 #include <test/jtx/CaptureLogs.h>
 #include <test/jtx/Env.h>
+#include <test/jtx/WSClient.h>
 #include <test/jtx/amount.h>
 #include <test/jtx/balance.h>
 #include <test/jtx/envconfig.h>
@@ -21,19 +22,128 @@
 #include <xrpl/core/HashRouter.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/jss.h>
 #include <xrpl/server/NetworkOPs.h>
 
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <latch>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
 namespace xrpl::test {
+
+/**
+ * A ReadView that forwards to another view and counts txRead calls, which
+ * NetworkOPs makes only while building a transaction's JSON.
+ */
+class TxReadCountingView : public ReadView
+{
+    std::shared_ptr<ReadView const> base_;
+    mutable std::atomic<int> txReads_{0};
+
+public:
+    explicit TxReadCountingView(std::shared_ptr<ReadView const> base) : base_(std::move(base))
+    {
+    }
+
+    [[nodiscard]] int
+    txReads() const
+    {
+        return txReads_.load();
+    }
+
+    [[nodiscard]] LedgerHeader const&
+    header() const override
+    {
+        return base_->header();
+    }
+
+    [[nodiscard]] bool
+    open() const override
+    {
+        return base_->open();
+    }
+
+    [[nodiscard]] Fees const&
+    fees() const override
+    {
+        return base_->fees();
+    }
+
+    [[nodiscard]] Rules const&
+    rules() const override
+    {
+        return base_->rules();
+    }
+
+    [[nodiscard]] bool
+    exists(Keylet const& k) const override
+    {
+        return base_->exists(k);
+    }
+
+    [[nodiscard]] std::optional<key_type>
+    succ(key_type const& key, std::optional<key_type> const& last = std::nullopt) const override
+    {
+        return base_->succ(key, last);
+    }
+
+    [[nodiscard]] SLE::const_pointer
+    read(Keylet const& k) const override
+    {
+        return base_->read(k);
+    }
+
+    [[nodiscard]] std::unique_ptr<SlesType::IterBase>
+    slesBegin() const override
+    {
+        return base_->slesBegin();
+    }
+
+    [[nodiscard]] std::unique_ptr<SlesType::IterBase>
+    slesEnd() const override
+    {
+        return base_->slesEnd();
+    }
+
+    [[nodiscard]] std::unique_ptr<SlesType::IterBase>
+    slesUpperBound(key_type const& key) const override
+    {
+        return base_->slesUpperBound(key);
+    }
+
+    [[nodiscard]] std::unique_ptr<TxsType::IterBase>
+    txsBegin() const override
+    {
+        return base_->txsBegin();
+    }
+
+    [[nodiscard]] std::unique_ptr<TxsType::IterBase>
+    txsEnd() const override
+    {
+        return base_->txsEnd();
+    }
+
+    [[nodiscard]] bool
+    txExists(key_type const& key) const override
+    {
+        return base_->txExists(key);
+    }
+
+    [[nodiscard]] TxType
+    txRead(key_type const& key) const override
+    {
+        ++txReads_;
+        return base_->txRead(key);
+    }
+};
 
 class NetworkOPs_test : public beast::unit_test::Suite
 {
@@ -46,6 +156,8 @@ public:
         testOpenLedgerEmptyDuringModify();
         testHeartbeatWithoutMasterMutex();
         testHeldTransactionReachesLedger();
+        testProposedTransactionWithoutSubscribers();
+        testCurrentLedgerStateOnlyForLocal();
     }
 
     void
@@ -197,6 +309,82 @@ public:
         BEAST_EXPECT(first->txExists(id) != second->txExists(id));
         env.require(Balance(bob, XRP(10'010)));
         BEAST_EXPECT(env.seq(alice) == seq + 1);
+    }
+
+    void
+    testProposedTransactionWithoutSubscribers()
+    {
+        // With no transactions_proposed subscriber, publishing a proposed
+        // transaction builds no JSON; with one, it builds and sends it.
+        testcase("Proposed transaction JSON only for subscribers");
+
+        using namespace jtx;
+        using namespace std::chrono_literals;
+        Env env{*this};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10'000), alice, bob);
+        env.close();
+
+        auto const jt = env.jt(pay(alice, bob, XRP(1)));
+        auto& ops = env.app().getOPs();
+
+        auto const unsubscribed = std::make_shared<TxReadCountingView>(env.current());
+        ops.pubProposedTransaction(unsubscribed, jt.stx, tesSUCCESS);
+        BEAST_EXPECT(unsubscribed->txReads() == 0);
+
+        auto wsc = makeWSClient(env.app().config());
+        json::Value stream{json::ValueType::Object};
+        stream[jss::streams] = json::ValueType::Array;
+        stream[jss::streams].append("transactions_proposed");
+        BEAST_EXPECT(wsc->invoke("subscribe", stream)[jss::status] == "success");
+
+        auto const subscribed = std::make_shared<TxReadCountingView>(env.current());
+        ops.pubProposedTransaction(subscribed, jt.stx, tesSUCCESS);
+        BEAST_EXPECT(subscribed->txReads() > 0);
+        BEAST_EXPECT(wsc->findMsg(5s, [&](auto const& msg) {
+            return msg[jss::type] == "transaction" &&
+                msg[jss::transaction][jss::hash] == to_string(jt.stx->getTransactionID());
+        }));
+    }
+
+    void
+    testCurrentLedgerStateOnlyForLocal()
+    {
+        // Fee and sequence state for the submit response is computed for a
+        // locally submitted transaction and skipped for one from a peer.
+        testcase("Current ledger state only for local submissions");
+
+        using namespace jtx;
+        Env env{*this};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10'000), alice, bob);
+        env.close();
+        auto& ops = env.app().getOPs();
+        std::string reason;
+
+        auto local =
+            std::make_shared<Transaction>(env.jt(pay(alice, bob, XRP(1))).stx, reason, env.app());
+        ops.processTransaction(local, false, true, NetworkOPs::FailHard::No);
+        BEAST_EXPECT(local->getResult() == tesSUCCESS);
+        BEAST_EXPECT(local->getCurrentLedgerState().has_value());
+
+        auto peer =
+            std::make_shared<Transaction>(env.jt(pay(alice, bob, XRP(1))).stx, reason, env.app());
+        ops.processTransaction(peer, false, false, NetworkOPs::FailHard::No);
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(peer->getResult() == tesSUCCESS);
+        BEAST_EXPECT(!peer->getCurrentLedgerState().has_value());
+
+        auto const submitted = env.jt(pay(alice, bob, XRP(1)));
+        auto const result =
+            env.rpc("submit", strHex(submitted.stx->getSerializer().slice()))[jss::result];
+        BEAST_EXPECT(result[jss::engine_result] == "tesSUCCESS");
+        BEAST_EXPECT(result.isMember(jss::account_sequence_next));
+        BEAST_EXPECT(result.isMember(jss::account_sequence_available));
+        BEAST_EXPECT(result.isMember(jss::open_ledger_cost));
+        BEAST_EXPECT(result.isMember(jss::validated_ledger_index));
     }
 };
 
