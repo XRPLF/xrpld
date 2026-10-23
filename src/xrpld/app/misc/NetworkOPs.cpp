@@ -420,6 +420,18 @@ private:
         std::unique_lock<std::mutex>& lock,
         std::function<bool(std::unique_lock<std::mutex> const&)> retryCallback);
 
+    /**
+     * Schedule the batch job unless one is scheduled or running. Caller holds mutex_.
+     */
+    void
+    scheduleTransactionBatch();
+
+    /**
+     * Apply every queued transaction and wait for a running batch to finish.
+     */
+    void
+    drainTransactionBatch();
+
 public:
     /**
      * Apply transactions in batches. Continue until none are queued.
@@ -1250,8 +1262,6 @@ NetworkOPsImp::processHeartbeatTimer()
 {
     RclConsensusLogger clog("Heartbeat Timer", consensus_.validating(), journal_);
     {
-        std::unique_lock lock{registry_.get().getApp().getMasterMutex()};
-
         // VFALCO NOTE This is for diagnosing a crash on exit
         LoadManager& mgr(registry_.get().getLoadManager());
         mgr.heartbeat();
@@ -1276,8 +1286,6 @@ NetworkOPsImp::processHeartbeatTimer()
                                 << "), need at least " << minPeerCount_;
             }
 
-            // MasterMutex lock need not be held to call setHeartbeatTimer()
-            lock.unlock();
             // We do not call consensus_.timerEntry until there are enough
             // peers providing meaningful inputs to consensus
             setHeartbeatTimer();
@@ -1553,11 +1561,34 @@ NetworkOPsImp::doTransactionAsync(
     transactions_.emplace_back(transaction, bUnlimited, false, failType);
     transaction->setApplying();
 
+    scheduleTransactionBatch();
+}
+
+void
+NetworkOPsImp::scheduleTransactionBatch()
+{
     if (dispatchState_ == DispatchState::None)
     {
         if (jobQueue_.addJob(JtBatch, "TxBatchAsync", [this] { transactionBatch(); }))
         {
             dispatchState_ = DispatchState::Scheduled;
+        }
+    }
+}
+
+void
+NetworkOPsImp::drainTransactionBatch()
+{
+    std::unique_lock lock(mutex_);
+    while (dispatchState_ == DispatchState::Running || !transactions_.empty())
+    {
+        if (dispatchState_ == DispatchState::Running)
+        {
+            cond_.wait(lock);
+        }
+        else
+        {
+            apply(lock);
         }
     }
 }
@@ -1640,7 +1671,7 @@ NetworkOPsImp::processTransactionSet(CanonicalTXSet const& set)
     std::vector<TransactionStatus> transactions;
     transactions.reserve(candidates.size());
 
-    std::unique_lock lock(mutex_);
+    std::scoped_lock const lock(mutex_);
 
     for (auto const& transaction : candidates)
     {
@@ -1667,11 +1698,7 @@ NetworkOPsImp::processTransactionSet(CanonicalTXSet const& set)
         return;
     }
 
-    doTransactionSyncBatch(lock, [&](std::unique_lock<std::mutex> const&) {
-        XRPL_ASSERT(lock.owns_lock(), "xrpl::NetworkOPsImp::processTransactionSet has lock");
-        return std::ranges::any_of(
-            transactions_, [](auto const& t) { return t.transaction->getApplying(); });
-    });
+    scheduleTransactionBatch();
 }
 
 void
@@ -1703,17 +1730,15 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
     batchLock.unlock();
 
     {
-        std::unique_lock masterLock{registry_.get().getApp().getMasterMutex(), std::defer_lock};
         bool changed = false;
-        std::int64_t lockUs = 0;
         std::int64_t modifyUs = 0;
+        // Sequence of the open view this batch applied to; OpenLedger::accept may
+        // replace the open ledger before the post loop reads it.
+        LedgerIndex appliedSeq = 0;
         {
-            std::unique_lock ledgerLock{ledgerMaster_.peekMutex(), std::defer_lock};
-            auto const lockStart = std::chrono::steady_clock::now();
-            std::lock(masterLock, ledgerLock);
-            lockUs = perf::elapsedUs(lockStart);
             auto const modifyStart = std::chrono::steady_clock::now();
             registry_.get().getOpenLedger().modify([&](OpenView& view, beast::Journal j) {
+                appliedSeq = view.seq();
                 for (TransactionStatus& e : transactions)
                 {
                     // we check before adding to the batch
@@ -1830,9 +1855,8 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 {
                     auto const lastLedgerSeq =
                         e.transaction->getSTransaction()->at(~sfLastLedgerSequence);
-                    auto const ledgersLeft = lastLedgerSeq
-                        ? *lastLedgerSeq - ledgerMaster_.getCurrentLedgerIndex()
-                        : std::optional<LedgerIndex>{};
+                    auto const ledgersLeft =
+                        lastLedgerSeq ? *lastLedgerSeq - appliedSeq : std::optional<LedgerIndex>{};
                     // If any of these conditions are met, the transaction can
                     // be held:
                     // 1. It was submitted locally. (Note that this flag is only
@@ -1879,8 +1903,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
 
             if (addLocal && !enforceFailHard)
             {
-                localTX_->pushBack(
-                    ledgerMaster_.getCurrentLedgerIndex(), e.transaction->getSTransaction());
+                localTX_->pushBack(appliedSeq, e.transaction->getSTransaction());
                 e.transaction->setKept();
             }
 
@@ -1937,7 +1960,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                                   << std::ranges::count_if(
                                          transactions,
                                          [](TransactionStatus const& e) { return e.applied; })
-                                  << " modify_us=" << modifyUs << " lock_us=" << lockUs
+                                  << " modify_us=" << modifyUs
                                   << " post_us=" << perf::elapsedUs(postStart)
                                   << " open_txs=" << newOL->txCount();
     }
@@ -4728,8 +4751,12 @@ NetworkOPsImp::acceptLedger(std::optional<std::chrono::milliseconds> consensusDe
 
     // FIXME Could we improve on this and remove the need for a specialized
     // API in Consensus?
+    // Close every transaction submitted before ledger_accept, and finish the
+    // held transactions the accept queued before returning.
+    drainTransactionBatch();
     beginConsensus(ledgerMaster_.getClosedLedger()->header().hash, {});
     consensus_.simulate(registry_.get().getTimeKeeper().closeTime(), consensusDelay);
+    drainTransactionBatch();
     return ledgerMaster_.getCurrentLedger()->header().seq;
 }
 

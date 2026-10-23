@@ -93,7 +93,8 @@ public:
      *       empty ledger can become non empty from
      *       subsequent modifications. Caller is
      *       responsible for synchronizing the meaning of
-     *       the return value.
+     *       the return value. A modify in progress is not
+     *       counted until it publishes its view.
      */
     bool
     empty() const;

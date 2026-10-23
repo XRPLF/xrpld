@@ -105,6 +105,13 @@ public:
                 BEAST_EXPECT(jv.isMember(jss::id) && jv[jss::id] == 5);
             }
             BEAST_EXPECT(jv[jss::result].isMember(jss::ledger_current_index));
+
+            // The held tefMAX_LEDGER transaction shares the bridging transaction's
+            // Sequence, so the terPRE_SEQ transaction is not popped behind it. The
+            // held-transaction retry after the first close applies it to the new
+            // open ledger, and this close validates it.
+            jv = wsc->invoke("ledger_accept");
+            BEAST_EXPECT(jv[jss::result].isMember(jss::ledger_current_index));
         }
 
         {

@@ -336,7 +336,6 @@ RCLConsensus::Adaptor::onClose(
 
     auto const& prevLedger = ledger.ledger;
 
-    ledgerMaster_.applyHeldTransactions();
     // Tell the ledger master not to acquire the ledger we're probably building
     ledgerMaster_.setBuildingLedger(prevLedger->header().seq + 1);
 
@@ -715,6 +714,9 @@ RCLConsensus::Adaptor::doAccept(
             app_.getOpenLedger().current()->header().parentHash == built.id(),
             "xrpl::RCLConsensus::Adaptor::doAccept : parent hash match");
     }
+
+    // Retry held transactions against the new open ledger on the batch job.
+    ledgerMaster_.applyHeldTransactions();
 
     //-------------------------------------------------------------------------
     // we entered the round with the network,

@@ -192,8 +192,8 @@ class PerfJournal_test : public beast::unit_test::Suite
         if (BEAST_EXPECT(batches.size() == 1))
         {
             auto const& f = batches.front();
-            BEAST_EXPECT(
-                hasCounts(f, {"n", "applied", "modify_us", "lock_us", "post_us", "open_txs"}));
+            BEAST_EXPECT(hasCounts(f, {"n", "applied", "modify_us", "post_us", "open_txs"}));
+            BEAST_EXPECT(!f.contains("lock_us"));
             BEAST_EXPECT(f.at("n") == "1");
             BEAST_EXPECT(f.at("applied") == "1");
             BEAST_EXPECT(f.at("open_txs") == "1");

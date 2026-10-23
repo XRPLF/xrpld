@@ -337,9 +337,9 @@ public:
 
     /**
      * Apply held transactions to the open ledger
-     * This is normally called as we close the ledger.
-     * The open ledger remains open to handle new transactions
-     * until a new open ledger is built.
+     * This is normally called after consensus builds the new open ledger.
+     * The transactions are queued for the transaction batch job;
+     * this call does not wait for them to be applied.
      */
     void
     applyHeldTransactions();

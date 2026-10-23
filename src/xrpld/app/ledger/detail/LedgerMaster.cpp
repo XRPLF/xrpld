@@ -484,9 +484,7 @@ LedgerMaster::storeLedger(std::shared_ptr<Ledger const> ledger)
 
 /**
  * Apply held transactions to the open ledger
- * This is normally called as we close the ledger.
- * The open ledger remains open to handle new transactions
- * until a new open ledger is built.
+ * This is normally called after consensus builds the new open ledger.
  */
 void
 LedgerMaster::applyHeldTransactions()

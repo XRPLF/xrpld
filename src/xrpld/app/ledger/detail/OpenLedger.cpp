@@ -52,8 +52,8 @@ OpenLedger::OpenLedger(
 bool
 OpenLedger::empty() const
 {
-    std::scoped_lock const lock(modifyMutex_);
-    return current_->txCount() == 0;
+    // Reads the published view, so it does not wait for a modify in progress.
+    return current()->txCount() == 0;
 }
 
 std::shared_ptr<OpenView const>

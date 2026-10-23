@@ -134,8 +134,8 @@ public:
         FailHard failType) = 0;
 
     /**
-     * Process a set of transactions synchronously, and ensuring that they are
-     * processed in one batch.
+     * Queue a set of transactions for the transaction batch job and return
+     * without waiting for them to be applied.
      *
      * @param set Transaction object set
      */
