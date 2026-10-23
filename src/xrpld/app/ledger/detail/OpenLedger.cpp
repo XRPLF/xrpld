@@ -98,18 +98,24 @@ OpenLedger::accept(
     std::string_view suffix,
     ModifyType const& f)
 {
+    auto const start = std::chrono::steady_clock::now();
     JLOG(j_.trace()) << "accept ledger " << ledger->seq() << " " << suffix;
+    AcceptCounts counts;
     auto next = create(rules, ledger);
     if (retriesFirst)
     {
         // Handle disputed tx, outside lock
         using Empty = std::vector<std::shared_ptr<STTx const>>;
-        apply(app, *next, *ledger, Empty{}, retries, flags, j_);
+        apply(app, *next, *ledger, Empty{}, retries, flags, j_, counts);
     }
     // Block calls to modify, otherwise
     // new tx going into the open ledger
     // would get lost.
+    auto const lockStart = std::chrono::steady_clock::now();
     std::scoped_lock const lock1(modifyMutex_);
+    auto const lockUs = perf::elapsedUs(lockStart);
+    auto const underLockStart = std::chrono::steady_clock::now();
+    auto const openTxs = current_->txCount();
     // Apply tx from the current open view
     if (!current_->txs.empty())
     {
@@ -119,22 +125,32 @@ OpenLedger::accept(
             *ledger,
             boost::adaptors::transform(
                 current_->txs,
-                [](std::pair<std::shared_ptr<STTx const>, std::shared_ptr<STObject const>> const&
-                       p) { return p.first; }),
+                [&counts](
+                    std::pair<std::shared_ptr<STTx const>, std::shared_ptr<STObject const>> const&
+                        p) {
+                    ++counts.deserialized;
+                    return p.first;
+                }),
             retries,
             flags,
-            j_);
+            j_,
+            counts);
     }
     // Call the modifier
     if (f)
         f(*next, j_);
     // Apply local tx
     for (auto const& item : locals)
+    {
+        ++counts.localsApplied;
         app.getTxQ().apply(app, *next, item.second, flags, j_);
+    }
 
     // If we didn't relay this transaction recently, relay it to all peers
+    auto const relayStart = std::chrono::steady_clock::now();
     for (auto const& txpair : next->txs)
     {
+        ++counts.relayDeserialized;
         auto const& tx = txpair.first;
         auto const txId = tx->getTransactionID();
 
@@ -163,12 +179,26 @@ OpenLedger::accept(
             msg.set_status(protocol::tsNEW);
             msg.set_receivetimestamp(app.getTimeKeeper().now().time_since_epoch().count());
             app.getOverlay().relay(txId, msg, *toSkip);
+            ++counts.relayed;
         }
     }
+    auto const relayUs = perf::elapsedUs(relayStart);
 
     // Switch to the new open view
-    std::scoped_lock const lock2(currentMutex_);
-    current_ = std::move(next);
+    {
+        std::scoped_lock const lock2(currentMutex_);
+        current_ = std::move(next);
+    }
+    JLOG(perfJ_.info()) << "openaccept seq=" << ledger->seq() << " txs=" << openTxs
+                        << " skipped=" << counts.skipped << " reapplied=" << counts.reapplied
+                        << " deserialized=" << counts.deserialized
+                        << " locals_applied=" << counts.localsApplied
+                        << " locals_skipped=" << counts.localsSkipped
+                        << " relayed=" << counts.relayed
+                        << " relay_deserialized=" << counts.relayDeserialized
+                        << " lock_us=" << lockUs
+                        << " under_lock_us=" << perf::elapsedUs(underLockStart)
+                        << " relay_us=" << relayUs << " total_us=" << perf::elapsedUs(start);
 }
 
 //------------------------------------------------------------------------------

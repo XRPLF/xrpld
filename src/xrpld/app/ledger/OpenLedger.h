@@ -15,6 +15,7 @@
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/shamap/SHAMap.h>
 
+#include <cstddef>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -73,7 +74,7 @@ public:
      * Create a new open ledger object.
      *
      * @param ledger A closed ledger
-     * @param perfJournal journal for the per-call timing line of modify()
+     * @param perfJournal journal for the per-call timing lines of modify() and accept()
      */
     explicit OpenLedger(
         std::shared_ptr<Ledger const> const& ledger,
@@ -175,6 +176,27 @@ public:
 
 private:
     /**
+     * Work counted by one accept() for its Perf `openaccept` line.
+     */
+    struct AcceptCounts
+    {
+        // Open transactions already in the closed ledger.
+        std::size_t skipped = 0;
+        // Open transactions applied to the new open view.
+        std::size_t reapplied = 0;
+        // Open transactions deserialized to be applied.
+        std::size_t deserialized = 0;
+        // Local transactions passed to TxQ::apply.
+        std::size_t localsApplied = 0;
+        // Local transactions not passed to TxQ::apply.
+        std::size_t localsSkipped = 0;
+        // Transactions relayed to peers.
+        std::size_t relayed = 0;
+        // Transactions of the new open view deserialized by the relay loop.
+        std::size_t relayDeserialized = 0;
+    };
+
+    /**
      * Algorithm for applying transactions.
      *
      * This has the retry logic and ordering semantics
@@ -189,7 +211,8 @@ private:
         FwdRange const& txs,
         OrderedTxs& retries,
         ApplyFlags flags,
-        beast::Journal j);
+        beast::Journal j,
+        AcceptCounts& counts);
 
     enum class Result { Success, Failure, Retry };
 
@@ -217,7 +240,8 @@ OpenLedger::apply(
     FwdRange const& txs,
     OrderedTxs& retries,
     ApplyFlags flags,
-    beast::Journal j)
+    beast::Journal j,
+    AcceptCounts& counts)
 {
     for (auto iter = txs.begin(); iter != txs.end(); ++iter)
     {
@@ -227,7 +251,11 @@ OpenLedger::apply(
             auto const tx = *iter;
             auto const txId = tx->getTransactionID();
             if (check.txExists(txId))
+            {
+                ++counts.skipped;
                 continue;
+            }
+            ++counts.reapplied;
             auto const result = applyOne(app, view, tx, true, flags, j);
             if (result == Result::Retry)
                 retries.insert(tx);
