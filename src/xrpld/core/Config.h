@@ -384,6 +384,15 @@ public:
         return useTxTables_;
     }
 
+    /**
+     * Override [ledger_tx_tables] use_tx_tables before the application is built.
+     */
+    void
+    setUseTxTables(bool useTxTables)
+    {
+        useTxTables_ = useTxTables;
+    }
+
     [[nodiscard]] bool
     canSign() const
     {

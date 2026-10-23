@@ -1,14 +1,19 @@
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
 #include <test/jtx/amount.h>
+#include <test/jtx/envconfig.h>
+#include <test/jtx/noop.h>
 #include <test/jtx/offer.h>
 #include <test/jtx/pay.h>
 #include <test/jtx/trust.h>
 
 #include <xrpld/app/ledger/AcceptedLedger.h>
+#include <xrpld/app/ledger/LedgerMaster.h>
+#include <xrpld/core/Config.h>
 
 #include <xrpl/basics/strHex.h>
 #include <xrpl/beast/unit_test/suite.h>
+#include <xrpl/core/JobQueue.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/AcceptedLedgerTx.h>
 #include <xrpl/ledger/ReadView.h>
@@ -21,11 +26,13 @@
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/TxFormats.h>
 #include <xrpl/protocol/jss.h>
+#include <xrpl/rdb/RelationalDatabase.h>
 
 #include <atomic>
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace xrpl::test {
@@ -192,11 +199,58 @@ class AcceptedLedger_test : public beast::unit_test::Suite
         BEAST_EXPECT(aliceAffected);
     }
 
+    void
+    testSaveValidatedLedger(bool useTxTables)
+    {
+        testcase(std::string("save validated ledger, tx tables ") + (useTxTables ? "on" : "off"));
+
+        using namespace jtx;
+
+        Env env{*this, envconfig([useTxTables](std::unique_ptr<Config> cfg) {
+                    cfg->setUseTxTables(useTxTables);
+                    return cfg;
+                })};
+        Account const alice{"alice"};
+
+        env.fund(XRP(10'000), alice);
+        env.close();
+        env(noop(alice));
+        env.close();
+        env.app().getJobQueue().rendezvous();
+
+        auto const ledger = env.app().getLedgerMaster().getClosedLedger();
+        auto const hash = ledger->header().hash;
+        auto const seq = ledger->header().seq;
+        auto& cache = env.app().getAcceptedLedgerCache();
+        auto& db = env.app().getRelationalDatabase();
+
+        // Drop what the close stored, so the save below is the only writer.
+        cache.clear();
+        if (useTxTables)
+            db.deleteTransactionByLedgerSeq(seq);
+        auto const txCount = useTxTables ? db.getTransactionCount() : 0;
+
+        BEAST_EXPECT(db.saveValidatedLedger(ledger, true));
+        BEAST_EXPECT(db.getHashByIndex(seq) == hash);
+
+        if (useTxTables)
+        {
+            BEAST_EXPECT(cache.fetch(hash) != nullptr);
+            BEAST_EXPECT(db.getTransactionCount() == txCount + 1);
+        }
+        else
+        {
+            BEAST_EXPECT(cache.fetch(hash) == nullptr);
+        }
+    }
+
 public:
     void
     run() override
     {
         testNoJsonAtConstruction();
+        testSaveValidatedLedger(false);
+        testSaveValidatedLedger(true);
     }
 };
 

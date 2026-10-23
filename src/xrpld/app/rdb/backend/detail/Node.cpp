@@ -264,24 +264,29 @@ saveValidatedLedger(
             NodeObjectType::Ledger, std::move(s.modData()), ledger->header().hash, seq);
     }
 
+    // Only the transaction tables read the ledger's transactions.
     std::shared_ptr<AcceptedLedger> aLedger;
-    try
+    if (app.config().useTxTables())
     {
-        aLedger = app.getAcceptedLedgerCache().fetch(ledger->header().hash);
-        if (!aLedger)
+        try
         {
-            aLedger = std::make_shared<AcceptedLedger>(ledger);
-            app.getAcceptedLedgerCache().canonicalizeReplaceClient(ledger->header().hash, aLedger);
+            aLedger = app.getAcceptedLedgerCache().fetch(ledger->header().hash);
+            if (!aLedger)
+            {
+                aLedger = std::make_shared<AcceptedLedger>(ledger);
+                app.getAcceptedLedgerCache().canonicalizeReplaceClient(
+                    ledger->header().hash, aLedger);
+            }
         }
-    }
-    catch (std::exception const&)
-    {
-        JLOG(j.warn()) << "An accepted ledger was missing nodes";
-        app.getLedgerMaster().failedSave(seq, ledger->header().hash);
-        // Clients can now trust the database for information about this
-        // ledger sequence.
-        app.getPendingSaves().finishWork(seq);
-        return false;
+        catch (std::exception const&)
+        {
+            JLOG(j.warn()) << "An accepted ledger was missing nodes";
+            app.getLedgerMaster().failedSave(seq, ledger->header().hash);
+            // Clients can now trust the database for information about this
+            // ledger sequence.
+            app.getPendingSaves().finishWork(seq);
+            return false;
+        }
     }
 
     {
