@@ -1,5 +1,6 @@
 #include <xrpl/ledger/OpenView.h>
 
+#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/contract.h>
 #include <xrpl/ledger/RawView.h>
@@ -17,6 +18,7 @@
 
 #include <cstddef>
 #include <format>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>

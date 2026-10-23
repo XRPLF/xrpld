@@ -2,9 +2,7 @@
 
 #include <xrpld/core/Config.h>
 
-#include <xrpl/basics/Log.h>
 #include <xrpl/beast/utility/Journal.h>
-#include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/CachedSLEs.h>
@@ -16,7 +14,6 @@
 #include <xrpl/shamap/SHAMap.h>
 
 #include <cstddef>
-#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>

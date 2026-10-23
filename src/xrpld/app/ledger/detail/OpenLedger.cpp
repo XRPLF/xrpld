@@ -18,7 +18,6 @@
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SField.h>  // IWYU pragma: keep
-#include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TER.h>
@@ -38,7 +37,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace xrpl {
 
@@ -299,10 +297,10 @@ OpenLedger::applyRetries(
             }
         }
         // A non-retry pass made no changes
-        if (!changes && !retry)
+        if (changes == 0 && !retry)
             return;
         // Stop retriable passes
-        if (!changes || (pass >= LEDGER_RETRY_PASSES))
+        if (changes == 0 || (pass >= LEDGER_RETRY_PASSES))
             retry = false;
     }
 

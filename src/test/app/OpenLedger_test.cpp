@@ -11,17 +11,26 @@
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/TxQ.h>
 
+#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
+#include <xrpl/beast/xor_shift_engine.h>
 #include <xrpl/core/HashRouter.h>
+#include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/ledger/ReadView.h>
+#include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/tx/apply.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -386,9 +395,9 @@ class OpenLedger_test : public beast::unit_test::Suite
                     iter = retries.erase(iter);
                 }
             }
-            if (!changes && !retry)
+            if (changes == 0 && !retry)
                 return;
-            if (!changes || (pass >= LEDGER_RETRY_PASSES))
+            if (changes == 0 || (pass >= LEDGER_RETRY_PASSES))
                 retry = false;
         }
     }
@@ -454,7 +463,7 @@ class OpenLedger_test : public beast::unit_test::Suite
         testcase("the open view equals the one built wholly under the lock, randomized");
         Fixture fx(*this);
         auto& app = fx.env.app();
-        std::mt19937 rng(20'261'023);
+        beast::XorShiftEngine rng(20'261'023);
         std::vector<jtx::Account const*> const accounts{&fx.alice, &fx.bob, &fx.carol, &fx.dave};
         auto const pick = [&](std::size_t n) {
             return std::uniform_int_distribution<std::size_t>(0, n - 1)(rng);
@@ -560,9 +569,13 @@ class OpenLedger_test : public beast::unit_test::Suite
             fx.accept(built, locals, retriesFirst, retries);
             fx.sink.onWrite = nullptr;
             if (atLock)
+            {
                 ++fired;
+            }
             else
+            {
                 atLock = before;
+            }
 
             auto const reference =
                 referenceAccept(app, built, *atLock, locals, retriesFirst, refRetries);
