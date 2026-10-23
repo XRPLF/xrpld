@@ -197,22 +197,35 @@ private:
     };
 
     /**
-     * Algorithm for applying transactions.
+     * Apply each transaction of `from` that `check` does not hold to `view`, in key order.
      *
-     * This has the retry logic and ordering semantics
-     * used for consensus and building the open ledger.
+     * A transaction `check` holds is skipped before it is deserialized. A retriable
+     * failure goes to `retries`.
      */
-    template <class FwdRange>
     static void
-    apply(
+    applyOpenTxs(
         Application& app,
         OpenView& view,
         ReadView const& check,
-        FwdRange const& txs,
+        OpenView const& from,
         OrderedTxs& retries,
         ApplyFlags flags,
         beast::Journal j,
         AcceptCounts& counts);
+
+    /**
+     * Retry `retries` against `view` in up to LEDGER_TOTAL_PASSES passes.
+     *
+     * This has the retry logic used for consensus and building the open ledger. Applied
+     * and failed transactions leave `retries`; the retriable ones stay.
+     */
+    static void
+    applyRetries(
+        Application& app,
+        OpenView& view,
+        OrderedTxs& retries,
+        ApplyFlags flags,
+        beast::Journal j);
 
     enum class Result { Success, Failure, Retry };
 
@@ -228,74 +241,6 @@ private:
         ApplyFlags flags,
         beast::Journal j);
 };
-
-//------------------------------------------------------------------------------
-
-template <class FwdRange>
-void
-OpenLedger::apply(
-    Application& app,
-    OpenView& view,
-    ReadView const& check,
-    FwdRange const& txs,
-    OrderedTxs& retries,
-    ApplyFlags flags,
-    beast::Journal j,
-    AcceptCounts& counts)
-{
-    for (auto iter = txs.begin(); iter != txs.end(); ++iter)
-    {
-        try
-        {
-            // Dereferencing the iterator can throw since it may be transformed.
-            auto const tx = *iter;
-            auto const txId = tx->getTransactionID();
-            if (check.txExists(txId))
-            {
-                ++counts.skipped;
-                continue;
-            }
-            ++counts.reapplied;
-            auto const result = applyOne(app, view, tx, true, flags, j);
-            if (result == Result::Retry)
-                retries.insert(tx);
-        }
-        catch (std::exception const& e)
-        {
-            JLOG(j.error()) << "OpenLedger::apply: Caught exception: " << e.what();
-        }
-    }
-    bool retry = true;
-    for (int pass = 0; pass < LEDGER_TOTAL_PASSES; ++pass)
-    {
-        int changes = 0;
-        auto iter = retries.begin();
-        while (iter != retries.end())
-        {
-            switch (applyOne(app, view, iter->second, retry, flags, j))
-            {
-                case Result::Success:
-                    ++changes;
-                    [[fallthrough]];
-                case Result::Failure:
-                    iter = retries.erase(iter);
-                    break;
-                case Result::Retry:
-                    ++iter;
-            }
-        }
-        // A non-retry pass made no changes
-        if (!changes && !retry)
-            return;
-        // Stop retriable passes
-        if (!changes || (pass >= LEDGER_RETRY_PASSES))
-            retry = false;
-    }
-
-    // If there are any transactions left, we must have
-    // tried them in at least one final pass
-    XRPL_ASSERT(retries.empty() || !retry, "xrpl::OpenLedger::apply : valid retries");
-}
 
 //------------------------------------------------------------------------------
 

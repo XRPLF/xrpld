@@ -1,6 +1,7 @@
 #pragma once
 
 #include <xrpl/basics/ByteUtilities.h>
+#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/ledger/RawView.h>
 #include <xrpl/ledger/ReadView.h>
@@ -203,6 +204,14 @@ public:
      */
     void
     apply(TxsRawView& to) const;
+
+    /**
+     * Visit the transactions inserted into this view, in key order, without deserializing them.
+     *
+     * @param f called with each transaction's key and serialized form
+     */
+    void
+    visitTxs(std::function<void(key_type const&, Slice)> const& f) const;
 
     // ReadView
 

@@ -133,6 +133,13 @@ OpenView::apply(TxsRawView& to) const
         to.rawTxInsert(item.first, item.second.txn, item.second.meta);
 }
 
+void
+OpenView::visitTxs(std::function<void(key_type const&, Slice)> const& f) const
+{
+    for (auto const& [key, data] : txs_)
+        f(key, data.txn->slice());
+}
+
 //---
 
 LedgerHeader const&

@@ -6,6 +6,8 @@
 #include <xrpld/overlay/Overlay.h>
 
 #include <xrpl/basics/Log.h>
+#include <xrpl/basics/Slice.h>
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/core/HashRouter.h>
@@ -23,8 +25,6 @@
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/shamap/SHAMap.h>
 #include <xrpl/tx/apply.h>
-
-#include <boost/range/adaptor/transformed.hpp>
 
 #include <xrpl.pb.h>
 
@@ -105,8 +105,7 @@ OpenLedger::accept(
     if (retriesFirst)
     {
         // Handle disputed tx, outside lock
-        using Empty = std::vector<std::shared_ptr<STTx const>>;
-        apply(app, *next, *ledger, Empty{}, retries, flags, j_, counts);
+        applyRetries(app, *next, retries, flags, j_);
     }
     // Block calls to modify, otherwise
     // new tx going into the open ledger
@@ -119,22 +118,8 @@ OpenLedger::accept(
     // Apply tx from the current open view
     if (!current_->txs.empty())
     {
-        apply(
-            app,
-            *next,
-            *ledger,
-            boost::adaptors::transform(
-                current_->txs,
-                [&counts](
-                    std::pair<std::shared_ptr<STTx const>, std::shared_ptr<STObject const>> const&
-                        p) {
-                    ++counts.deserialized;
-                    return p.first;
-                }),
-            retries,
-            flags,
-            j_,
-            counts);
+        applyOpenTxs(app, *next, *ledger, *current_, retries, flags, j_, counts);
+        applyRetries(app, *next, retries, flags, j_);
     }
     // Call the modifier
     if (f)
@@ -202,6 +187,79 @@ OpenLedger::accept(
 }
 
 //------------------------------------------------------------------------------
+
+void
+OpenLedger::applyOpenTxs(
+    Application& app,
+    OpenView& view,
+    ReadView const& check,
+    OpenView const& from,
+    OrderedTxs& retries,
+    ApplyFlags flags,
+    beast::Journal j,
+    AcceptCounts& counts)
+{
+    from.visitTxs([&](uint256 const& txId, Slice txn) {
+        if (check.txExists(txId))
+        {
+            ++counts.skipped;
+            return;
+        }
+        ++counts.reapplied;
+        try
+        {
+            ++counts.deserialized;
+            SerialIter sit(txn);
+            auto const tx = std::make_shared<STTx const>(sit);
+            if (applyOne(app, view, tx, true, flags, j) == Result::Retry)
+                retries.insert(tx);
+        }
+        catch (std::exception const& e)
+        {
+            JLOG(j.error()) << "OpenLedger::apply: Caught exception: " << e.what();
+        }
+    });
+}
+
+void
+OpenLedger::applyRetries(
+    Application& app,
+    OpenView& view,
+    OrderedTxs& retries,
+    ApplyFlags flags,
+    beast::Journal j)
+{
+    bool retry = true;
+    for (int pass = 0; pass < LEDGER_TOTAL_PASSES; ++pass)
+    {
+        int changes = 0;
+        auto iter = retries.begin();
+        while (iter != retries.end())
+        {
+            switch (applyOne(app, view, iter->second, retry, flags, j))
+            {
+                case Result::Success:
+                    ++changes;
+                    [[fallthrough]];
+                case Result::Failure:
+                    iter = retries.erase(iter);
+                    break;
+                case Result::Retry:
+                    ++iter;
+            }
+        }
+        // A non-retry pass made no changes
+        if (!changes && !retry)
+            return;
+        // Stop retriable passes
+        if (!changes || (pass >= LEDGER_RETRY_PASSES))
+            retry = false;
+    }
+
+    // If there are any transactions left, we must have
+    // tried them in at least one final pass
+    XRPL_ASSERT(retries.empty() || !retry, "xrpl::OpenLedger::apply : valid retries");
+}
 
 std::shared_ptr<OpenView>
 OpenLedger::create(Rules const& rules, std::shared_ptr<Ledger const> const& ledger)
