@@ -5,6 +5,7 @@
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/protocol/Protocol.h>
 
+#include <cstdint>
 #include <memory>
 #include <set>
 
@@ -15,6 +16,22 @@ class CanonicalTXSet;
 class Ledger;
 class LedgerReplay;
 class SHAMap;
+
+/**
+ * Wall time of the steps buildLedger runs after the transactions apply.
+ */
+struct BuildLedgerTimes
+{
+    /**
+     * Microseconds in OpenView::apply, writing the applied view into the ledger.
+     */
+    std::int64_t accumApplyUs = 0;
+    /**
+     * Microseconds hashing the state and transaction maps and handing their
+     * nodes to the NodeStore.
+     */
+    std::int64_t flushUs = 0;
+};
 
 /**
  * Build a new ledger by applying consensus transactions
@@ -31,6 +48,7 @@ class SHAMap;
  *            be retried in next round.
  * @param failedTxs Populated with transactions that failed in this round
  * @param j Journal to use for logging
+ * @param times When set, receives the time of the steps after the apply
  * @return The newly built ledger
  */
 std::shared_ptr<Ledger>
@@ -42,7 +60,8 @@ buildLedger(
     Application& app,
     CanonicalTXSet& txns,
     std::set<TxID>& failedTxs,
-    beast::Journal j);
+    beast::Journal j,
+    BuildLedgerTimes* times = nullptr);
 
 /**
  * Build a new ledger by replaying transactions
@@ -53,6 +72,7 @@ buildLedger(
  * @param applyFlags Flags to use when applying transactions
  * @param app Handle to application instance
  * @param j Journal to use for logging
+ * @param times When set, receives the time of the steps after the apply
  * @return The newly built ledger
  */
 std::shared_ptr<Ledger>
@@ -60,6 +80,7 @@ buildLedger(
     LedgerReplay const& replayData,
     ApplyFlags applyFlags,
     Application& app,
-    beast::Journal j);
+    beast::Journal j,
+    BuildLedgerTimes* times = nullptr);
 
 }  // namespace xrpl

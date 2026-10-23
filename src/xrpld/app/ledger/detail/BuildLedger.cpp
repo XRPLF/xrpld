@@ -56,6 +56,7 @@ buildLedgerImpl(
     NetClock::duration closeResolution,
     Application& app,
     beast::Journal j,
+    BuildLedgerTimes* times,
     ApplyTxs&& applyTxs)
 {
     auto built = std::make_shared<Ledger>(*parent, closeTime);
@@ -72,16 +73,21 @@ buildLedgerImpl(
         OpenView accum(&*built);
         XRPL_ASSERT(!accum.open(), "xrpl::buildLedgerImpl : valid ledger state");
         applyTxs(accum, built);
+        auto const applyStart = std::chrono::steady_clock::now();
         accum.apply(*built);
+        if (times)
+            times->accumApplyUs = perf::elapsedUs(applyStart);
     }
 
     built->updateSkipList();
     {
         // Write the final version of all modified SHAMap
         // nodes to the node store to preserve the new LCL
-
+        auto const flushStart = std::chrono::steady_clock::now();
         int const asf = built->stateMap().flushDirty(NodeObjectType::AccountNode);
         int const tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode);
+        if (times)
+            times->flushUs = perf::elapsedUs(flushStart);
         JLOG(j.debug()) << "Flushed " << asf << " accounts and " << tmf << " transaction nodes";
     }
     built->unshare();
@@ -357,7 +363,8 @@ buildLedger(
     Application& app,
     CanonicalTXSet& txns,
     std::set<TxID>& failedTxns,
-    beast::Journal j)
+    beast::Journal j,
+    BuildLedgerTimes* times)
 {
     JLOG(j.debug()) << "Report: Transaction Set = " << txns.key() << ", close "
                     << closeTime.time_since_epoch().count()
@@ -370,6 +377,7 @@ buildLedger(
         closeResolution,
         app,
         j,
+        times,
         [&](OpenView& accum, std::shared_ptr<Ledger> const& built) {
             JLOG(j.debug()) << "Attempting to apply " << txns.size() << " transactions";
 
@@ -397,7 +405,8 @@ buildLedger(
     LedgerReplay const& replayData,
     ApplyFlags applyFlags,
     Application& app,
-    beast::Journal j)
+    beast::Journal j,
+    BuildLedgerTimes* times)
 {
     auto const& replayLedger = replayData.replay();
 
@@ -410,6 +419,7 @@ buildLedger(
         replayLedger->header().closeTimeResolution,
         app,
         j,
+        times,
         [&](OpenView& accum, std::shared_ptr<Ledger> const& built) {
             for (auto& tx : replayData.orderedTxns())
             {

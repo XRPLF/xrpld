@@ -3,6 +3,7 @@
 #include <xrpld/app/consensus/RCLCxLedger.h>
 #include <xrpld/app/consensus/RCLCxPeerPos.h>
 #include <xrpld/app/consensus/RCLCxTx.h>
+#include <xrpld/app/ledger/BuildLedger.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/FeeVote.h>
 #include <xrpld/app/misc/NegativeUNLVote.h>
@@ -401,6 +402,8 @@ class RCLConsensus
          * @param roundTime Duration of this consensus round
          * @param failedTxs Populate with transactions that we could not
          *                  successfully apply.
+         * @param times Receives the time of the build steps after the apply.
+         * @param txqUs Receives the microseconds in TxQ::processClosedLedger.
          * @return The newly built ledger
          */
         RCLCxLedger
@@ -411,7 +414,9 @@ class RCLConsensus
             bool closeTimeCorrect,
             NetClock::duration closeResolution,
             std::chrono::milliseconds roundTime,
-            std::set<TxID>& failedTxs);
+            std::set<TxID>& failedTxs,
+            BuildLedgerTimes& times,
+            std::int64_t& txqUs);
 
         /**
          * Validate the given ledger and share with peers as necessary
