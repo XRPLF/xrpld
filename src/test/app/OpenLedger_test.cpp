@@ -9,6 +9,7 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/main/Application.h>
+#include <xrpld/app/misc/TxQ.h>
 
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
@@ -18,6 +19,7 @@
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/protocol/STTx.h>
+#include <xrpl/protocol/TER.h>
 #include <xrpl/tx/apply.h>
 
 #include <cstdint>
@@ -25,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
@@ -102,7 +105,11 @@ class OpenLedger_test : public beast::unit_test::Suite
 
         // A signed payment of `drops` from `from` to `to` with sequence `seq`.
         TxPtr
-        payment(jtx::Account const& from, jtx::Account const& to, std::uint32_t seq, int drops)
+        payment(
+            jtx::Account const& from,
+            jtx::Account const& to,
+            std::uint32_t seq,
+            std::int64_t drops)
         {
             return env.jt(jtx::pay(from, to, jtx::drops(drops)), jtx::Seq(seq), jtx::Fee(10)).stx;
         }
@@ -294,6 +301,292 @@ class OpenLedger_test : public beast::unit_test::Suite
         BEAST_EXPECT(!fx.env.app().getHashRouter().shouldRelay(t3->getTransactionID()));
     }
 
+    void
+    testSubmitDuringAccept()
+    {
+        testcase("a transaction submitted while accept applies the snapshot lands once");
+        Fixture fx(*this);
+        auto const& base = *fx.base;
+        // t1: open and closed. t3: open only. t2: closed, submitted during accept. t4: submitted
+        // during accept.
+        auto const t1 = fx.payment(fx.alice, fx.bob, Fixture::seqIn(base, fx.alice), 1'000);
+        auto const t2 = fx.payment(fx.carol, fx.bob, Fixture::seqIn(base, fx.carol), 1'000);
+        auto const t3 = fx.payment(fx.dave, fx.bob, Fixture::seqIn(base, fx.dave), 1'000);
+        auto const t4 = fx.payment(fx.bob, fx.alice, Fixture::seqIn(base, fx.bob), 1'000);
+        BEAST_EXPECT(fx.submit(t1) && fx.submit(t3));
+
+        auto const built = fx.build(fx.base, {t1, t2});
+
+        bool fired = false;
+        bool submitted = false;
+        fx.sink.onWrite = [&](std::string const& text) {
+            if (fired || !text.starts_with("accept snapshot"))
+                return;
+            fired = true;
+            submitted = fx.submit(t2) && fx.submit(t4);
+        };
+        OrderedTxs const locals(uint256{});
+        OrderedTxs retries(uint256{});
+        fx.accept(built, locals, false, retries);
+        fx.sink.onWrite = nullptr;
+        BEAST_EXPECT(fired && submitted);
+
+        auto const f = fx.openAccept();
+        BEAST_EXPECT(field(f, "txs") == "4");
+        BEAST_EXPECT(field(f, "snap_txs") == "2");
+        BEAST_EXPECT(field(f, "delta_txs") == "2");
+        BEAST_EXPECT(field(f, "skipped") == "2");
+        BEAST_EXPECT(field(f, "reapplied") == "2");
+
+        auto const open = fx.ol->current();
+        BEAST_EXPECT(open->header().seq == built->header().seq + 1);
+        BEAST_EXPECT(open->txCount() == 2);
+        BEAST_EXPECT(open->txExists(t3->getTransactionID()));
+        BEAST_EXPECT(open->txExists(t4->getTransactionID()));
+        BEAST_EXPECT(!open->txExists(t2->getTransactionID()));
+    }
+
+    // OpenLedger's apply outcome: 0 applied or queued, 1 failed, 2 retriable.
+    static int
+    referenceApplyOne(Application& app, OpenView& view, STTx const& tx, bool retry)
+    {
+        auto const result = xrpl::apply(
+            app,
+            view,
+            tx,
+            retry ? TapRetry : TapNone,
+            beast::Journal{beast::Journal::getNullSink()});
+        if (result.applied || result.ter == terQUEUED)
+            return 0;
+        if (isTefFailure(result.ter) || isTemMalformed(result.ter) || isTelLocal(result.ter))
+            return 1;
+        return 2;
+    }
+
+    // OpenLedger's retry passes.
+    static void
+    referenceRetries(Application& app, OpenView& view, OrderedTxs& retries)
+    {
+        bool retry = true;
+        for (int pass = 0; pass < LEDGER_TOTAL_PASSES; ++pass)
+        {
+            int changes = 0;
+            auto iter = retries.begin();
+            while (iter != retries.end())
+            {
+                auto const outcome = referenceApplyOne(app, view, *iter->second, retry);
+                if (outcome == 0)
+                    ++changes;
+                if (outcome == 2)
+                {
+                    ++iter;
+                }
+                else
+                {
+                    iter = retries.erase(iter);
+                }
+            }
+            if (!changes && !retry)
+                return;
+            if (!changes || (pass >= LEDGER_RETRY_PASSES))
+                retry = false;
+        }
+    }
+
+    // The open view accept() built before it applied a snapshot outside its lock: every
+    // transaction of the open view at the lock, in key order, under the lock.
+    static std::shared_ptr<OpenView>
+    referenceAccept(
+        Application& app,
+        std::shared_ptr<Ledger const> const& built,
+        OpenView const& atLock,
+        OrderedTxs const& locals,
+        bool retriesFirst,
+        OrderedTxs& retries)
+    {
+        auto view = std::make_shared<OpenView>(kOpenLedger, built->rules(), built);
+        if (retriesFirst)
+            referenceRetries(app, *view, retries);
+        if (!atLock.txs.empty())
+        {
+            for (auto const& [tx, meta] : atLock.txs)
+            {
+                (void)meta;
+                if (built->txExists(tx->getTransactionID()))
+                    continue;
+                if (referenceApplyOne(app, *view, *tx, true) == 2)
+                    retries.insert(tx);
+            }
+            referenceRetries(app, *view, retries);
+        }
+        for (auto const& [key, tx] : locals)
+        {
+            (void)key;
+            app.getTxQ().apply(
+                app, *view, tx, TapNone, beast::Journal{beast::Journal::getNullSink()});
+        }
+        return view;
+    }
+
+    static std::set<uint256>
+    keysOf(OpenView const& view)
+    {
+        std::set<uint256> keys;
+        view.visitTxs([&](uint256 const& key, Slice) { keys.insert(key); });
+        return keys;
+    }
+
+    static std::set<uint256>
+    keysOf(OrderedTxs const& txs)
+    {
+        std::set<uint256> keys;
+        for (auto const& [key, tx] : txs)
+        {
+            (void)key;
+            keys.insert(tx->getTransactionID());
+        }
+        return keys;
+    }
+
+    void
+    testRandomizedEquivalence()
+    {
+        testcase("the open view equals the one built wholly under the lock, randomized");
+        Fixture fx(*this);
+        auto& app = fx.env.app();
+        std::mt19937 rng(20'261'023);
+        std::vector<jtx::Account const*> const accounts{&fx.alice, &fx.bob, &fx.carol, &fx.dave};
+        auto const pick = [&](std::size_t n) {
+            return std::uniform_int_distribution<std::size_t>(0, n - 1)(rng);
+        };
+        auto const chance = [&](std::size_t percent) { return pick(100) < percent; };
+        auto const byId = [&](AccountID const& id) -> jtx::Account const& {
+            for (auto const* a : accounts)
+            {
+                if (a->id() == id)
+                    return *a;
+            }
+            return *accounts.front();
+        };
+        // A payment between two random accounts with sequence `seqOf(from) + gap`; one in
+        // ten cannot be funded.
+        auto const randomPayment = [&](auto const& seqOf, std::uint32_t gap) {
+            auto const i = pick(accounts.size());
+            auto const j = (i + 1 + pick(accounts.size() - 1)) % accounts.size();
+            std::int64_t const drops =
+                chance(10) ? 20'000'000'000 : static_cast<std::int64_t>(1 + pick(1'000'000));
+            return fx.payment(*accounts[i], *accounts[j], seqOf(*accounts[i]) + gap, drops);
+        };
+        auto const openSeq = [&](jtx::Account const& a) {
+            return Fixture::seqIn(*fx.ol->current(), a);
+        };
+
+        std::size_t constexpr rounds = 16;
+        std::size_t fired = 0;
+        // Work over all rounds, so the comparison is known to cover each path.
+        std::size_t reapplied = 0;
+        std::size_t delta = 0;
+        std::size_t localsSkipped = 0;
+        std::size_t carried = 0;
+        auto const count = [](Fields const& f, std::string const& key) -> std::size_t {
+            auto const value = field(f, key);
+            return value.empty() ? 0 : std::stoul(value);
+        };
+        auto parent = fx.base;
+        for (std::size_t round = 0; round < rounds; ++round)
+        {
+            auto const n = 4 + pick(16);
+            for (std::size_t i = 0; i < n; ++i)
+                fx.submit(randomPayment(openSeq, 0));
+
+            std::vector<TxPtr> open;
+            for (auto const& [tx, meta] : fx.ol->current()->txs)
+            {
+                (void)meta;
+                open.push_back(tx);
+            }
+
+            std::vector<TxPtr> closed;
+            for (auto const& tx : open)
+            {
+                if (chance(70))
+                    closed.push_back(tx);
+            }
+            if (!open.empty() && chance(50))
+            {
+                // Same account and sequence as an open transaction, only in the closed ledger.
+                auto const& tx = *open[pick(open.size())];
+                auto const& from = byId(tx[sfAccount]);
+                auto const& to = &from == &fx.alice ? fx.bob : fx.alice;
+                closed.push_back(fx.payment(from, to, tx.getSeqProxy().value(), 777));
+            }
+            auto const built = fx.build(parent, closed);
+
+            bool const retriesFirst = chance(50);
+            OrderedTxs retries(uint256{});
+            if (chance(50))
+                retries.insert(randomPayment(openSeq, 1));
+            if (chance(50))
+                retries.insert(randomPayment(openSeq, 0));
+
+            OrderedTxs locals(uint256{});
+            for (auto const& tx : open)
+            {
+                if (chance(30))
+                    locals.insert(tx);
+            }
+            for (auto const& tx : closed)
+            {
+                if (chance(20))
+                    locals.insert(tx);
+            }
+            if (chance(50))
+                locals.insert(randomPayment(openSeq, 0));
+
+            auto const before = fx.ol->current();
+            std::shared_ptr<OpenView const> atLock;
+            bool inHook = false;
+            fx.sink.onWrite = [&](std::string const& text) {
+                if (inHook || atLock || !text.starts_with("accept snapshot"))
+                    return;
+                inHook = true;
+                auto const m = 1 + pick(4);
+                for (std::size_t i = 0; i < m; ++i)
+                    fx.submit(randomPayment(openSeq, 0));
+                atLock = fx.ol->current();
+                inHook = false;
+            };
+            OrderedTxs refRetries = retries;
+            fx.accept(built, locals, retriesFirst, retries);
+            fx.sink.onWrite = nullptr;
+            if (atLock)
+                ++fired;
+            else
+                atLock = before;
+
+            auto const reference =
+                referenceAccept(app, built, *atLock, locals, retriesFirst, refRetries);
+            auto const now = fx.ol->current();
+            BEAST_EXPECT(now->header().seq == built->header().seq + 1);
+            BEAST_EXPECTS(keysOf(*now) == keysOf(*reference), "round " + std::to_string(round));
+            BEAST_EXPECTS(keysOf(retries) == keysOf(refRetries), "round " + std::to_string(round));
+            auto const lines = fx.events("openaccept");
+            if (BEAST_EXPECT(lines.size() == round + 1))
+            {
+                reapplied += count(lines.back(), "reapplied");
+                delta += count(lines.back(), "delta_txs");
+                localsSkipped += count(lines.back(), "locals_skipped");
+            }
+            carried += now->txCount();
+            parent = built;
+        }
+        BEAST_EXPECT(fired == rounds);
+        BEAST_EXPECT(reapplied > 0);
+        BEAST_EXPECT(delta > 0);
+        BEAST_EXPECT(localsSkipped > 0);
+        BEAST_EXPECT(carried > 0);
+    }
+
 public:
     void
     run() override
@@ -301,6 +594,8 @@ public:
         testSkippedNotDeserialized();
         testLocalsSkipped();
         testRelayAfterSwap();
+        testSubmitDuringAccept();
+        testRandomizedEquivalence();
     }
 };
 

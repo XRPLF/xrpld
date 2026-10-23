@@ -46,6 +46,7 @@ private:
     beast::Journal const j_;
     beast::Journal const perfJ_;
     CachedSLEs& cache_;
+    std::mutex mutable acceptMutex_;
     std::mutex mutable modifyMutex_;
     std::mutex mutable currentMutex_;
     std::shared_ptr<OpenView const> current_;
@@ -132,7 +133,8 @@ public:
      * Accept a new ledger.
      *
      * Thread safety:
-     *     Can be called concurrently from any thread.
+     *     Can be called concurrently from any thread;
+     *     calls run one at a time.
      *
      * Effects:
      *
@@ -142,7 +144,11 @@ public:
      *     depending on the value of `retriesFirst`.
      *
      *     The transactions in the current open view
-     *     are applied to the new open view.
+     *     are applied to the new open view: those of
+     *     a snapshot taken on entry without blocking
+     *     modify(), then, under the modify lock, those
+     *     added since the snapshot. Each group is applied
+     *     in key order before the retry passes.
      *
      *     The list of local transactions are applied
      *     to the new open view.
@@ -194,13 +200,18 @@ private:
         std::size_t relayed = 0;
         // Transactions of the new open view deserialized by the relay loop.
         std::size_t relayDeserialized = 0;
+        // Open transactions in the snapshot applied outside modifyMutex_.
+        std::size_t snapTxs = 0;
+        // Open transactions added after the snapshot, applied under modifyMutex_.
+        std::size_t deltaTxs = 0;
     };
 
     /**
-     * Apply each transaction of `from` that `check` does not hold to `view`, in key order.
+     * Apply each transaction of `from` that neither `check` nor `except` holds to `view`, in
+     * key order.
      *
-     * A transaction `check` holds is skipped before it is deserialized. A retriable
-     * failure goes to `retries`.
+     * A transaction `check` or `except` holds is skipped before it is deserialized. A
+     * retriable failure goes to `retries`.
      */
     static void
     applyOpenTxs(
@@ -208,6 +219,7 @@ private:
         OpenView& view,
         ReadView const& check,
         OpenView const& from,
+        OpenView const* except,
         OrderedTxs& retries,
         ApplyFlags flags,
         beast::Journal j,

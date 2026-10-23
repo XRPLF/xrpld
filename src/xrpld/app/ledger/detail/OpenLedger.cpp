@@ -102,6 +102,8 @@ OpenLedger::accept(
 {
     auto const start = std::chrono::steady_clock::now();
     JLOG(j_.trace()) << "accept ledger " << ledger->seq() << " " << suffix;
+    // One accept at a time, so the open view only grows between the snapshot and the lock.
+    std::scoped_lock const acceptLock(acceptMutex_);
     AcceptCounts counts;
     auto next = create(rules, ledger);
     if (retriesFirst)
@@ -109,6 +111,15 @@ OpenLedger::accept(
         // Handle disputed tx, outside lock
         applyRetries(app, *next, retries, flags, j_);
     }
+
+    // Apply the tx of a snapshot of the open view outside the lock, so modify() is not blocked.
+    auto const snapStart = std::chrono::steady_clock::now();
+    auto snap = current();
+    counts.snapTxs = snap->txCount();
+    applyOpenTxs(app, *next, *ledger, *snap, nullptr, retries, flags, j_, counts);
+    auto const snapUs = perf::elapsedUs(snapStart);
+    JLOG(j_.debug()) << "accept snapshot seq=" << ledger->seq() << " txs=" << counts.snapTxs;
+
     std::shared_ptr<OpenView const> replaced;
     std::size_t openTxs = 0;
     std::int64_t lockUs = 0;
@@ -122,12 +133,14 @@ OpenLedger::accept(
         lockUs = perf::elapsedUs(lockStart);
         auto const underLockStart = std::chrono::steady_clock::now();
         openTxs = current_->txCount();
-        // Apply tx from the current open view
-        if (!current_->txs.empty())
+        // Apply tx added to the open view since the snapshot; modify() only adds tx
+        if (current_ != snap)
         {
-            applyOpenTxs(app, *next, *ledger, *current_, retries, flags, j_, counts);
-            applyRetries(app, *next, retries, flags, j_);
+            counts.deltaTxs = openTxs - counts.snapTxs;
+            applyOpenTxs(app, *next, *ledger, *current_, snap.get(), retries, flags, j_, counts);
         }
+        if (!current_->txs.empty())
+            applyRetries(app, *next, retries, flags, j_);
         // Call the modifier
         if (f)
             f(*next, j_);
@@ -157,8 +170,9 @@ OpenLedger::accept(
     relay(app, *next, counts);
     auto const relayUs = perf::elapsedUs(relayStart);
 
-    // Free the replaced view outside the locks.
+    // Free the replaced views outside the locks.
     replaced.reset();
+    snap.reset();
 
     JLOG(perfJ_.info()) << "openaccept seq=" << ledger->seq() << " txs=" << openTxs
                         << " skipped=" << counts.skipped << " reapplied=" << counts.reapplied
@@ -167,8 +181,10 @@ OpenLedger::accept(
                         << " locals_skipped=" << counts.localsSkipped
                         << " relayed=" << counts.relayed
                         << " relay_deserialized=" << counts.relayDeserialized
-                        << " lock_us=" << lockUs << " under_lock_us=" << underLockUs
-                        << " relay_us=" << relayUs << " total_us=" << perf::elapsedUs(start);
+                        << " snap_txs=" << counts.snapTxs << " delta_txs=" << counts.deltaTxs
+                        << " snap_us=" << snapUs << " lock_us=" << lockUs
+                        << " under_lock_us=" << underLockUs << " relay_us=" << relayUs
+                        << " total_us=" << perf::elapsedUs(start);
 }
 
 void
@@ -219,12 +235,13 @@ OpenLedger::applyOpenTxs(
     OpenView& view,
     ReadView const& check,
     OpenView const& from,
+    OpenView const* except,
     OrderedTxs& retries,
     ApplyFlags flags,
     beast::Journal j,
     AcceptCounts& counts)
 {
-    from.visitTxs([&](uint256 const& txId, Slice txn) {
+    auto const applyTx = [&](uint256 const& txId, Slice txn) {
         if (check.txExists(txId))
         {
             ++counts.skipped;
@@ -243,7 +260,15 @@ OpenLedger::applyOpenTxs(
         {
             JLOG(j.error()) << "OpenLedger::apply: Caught exception: " << e.what();
         }
-    });
+    };
+    if (except != nullptr)
+    {
+        from.visitTxsNotIn(*except, applyTx);
+    }
+    else
+    {
+        from.visitTxs(applyTx);
+    }
 }
 
 void

@@ -213,6 +213,17 @@ public:
     void
     visitTxs(std::function<void(key_type const&, Slice)> const& f) const;
 
+    /**
+     * Visit the transactions inserted into this view and not into `other`, in key order,
+     * without deserializing them.
+     *
+     * @param other the view whose transactions are left out
+     * @param f called with each transaction's key and serialized form
+     */
+    void
+    visitTxsNotIn(OpenView const& other, std::function<void(key_type const&, Slice)> const& f)
+        const;
+
     // ReadView
 
     LedgerHeader const&

@@ -294,6 +294,9 @@ class PerfJournal_test : public beast::unit_test::Suite
                      "locals_skipped",
                      "relayed",
                      "relay_deserialized",
+                     "snap_txs",
+                     "delta_txs",
+                     "snap_us",
                      "lock_us",
                      "under_lock_us",
                      "relay_us",
@@ -301,6 +304,8 @@ class PerfJournal_test : public beast::unit_test::Suite
             {
                 BEAST_EXPECT(fl.at("seq") == seq);
                 BEAST_EXPECT(fl.at("txs") == "3");
+                BEAST_EXPECT(fl.at("snap_txs") == "3");
+                BEAST_EXPECT(fl.at("delta_txs") == "0");
                 BEAST_EXPECT(fl.at("skipped") == "3");
                 BEAST_EXPECT(fl.at("reapplied") == "0");
                 BEAST_EXPECT(
