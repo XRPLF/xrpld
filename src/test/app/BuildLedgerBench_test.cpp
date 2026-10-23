@@ -10,31 +10,40 @@
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
 #include <xrpl/beast/unit_test/suite.h>
+#include <xrpl/beast/xor_shift_engine.h>
 #include <xrpl/config/Constants.h>
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/nodestore/Database.h>
 #include <xrpl/nodestore/NodeObject.h>
+#include <xrpl/nodestore/Types.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/KeyType.h>
+#include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STAmount.h>
 #include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/protocol_autogen/transactions/Payment.h>
+#include <xrpl/shamap/SHAMap.h>
+#include <xrpl/shamap/SHAMapItem.h>
+#include <xrpl/shamap/SHAMapTreeNode.h>
 
-#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <memory>
+#include <ostream>
 #include <random>
 #include <set>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace xrpl::test {
@@ -89,6 +98,62 @@ class BuildLedgerBench_test : public beast::unit_test::Suite
         }
     }
 
+    // Flush the same 2 * kPayments AccountRoot updates over `base` three ways, interleaved so
+    // that machine load hits each alike: storing every node (the old path), deferring the
+    // stores, and deferring them while hashing the root's subtrees on kFlushWorkers threads.
+    void
+    flushAB(
+        Ledger const& base,
+        node_store::Database& db,
+        std::vector<AccountID> const& ids,
+        beast::XorShiftEngine& rng)
+    {
+        static constexpr unsigned kFlushWorkers = 8;
+        std::uniform_int_distribution<std::size_t> pick(0, ids.size() - 1);
+        std::int64_t best[3] = {-1, -1, -1};
+        for (int r = 0; r < kReps; ++r)
+        {
+            for (int mode = 0; mode < 3; ++mode)
+            {
+                auto map = base.stateMap().snapShot(true);
+                for (std::size_t i = 0; i < 2 * kPayments; ++i)
+                {
+                    auto const& id = ids[pick(rng)];
+                    auto sle = std::make_shared<SLE>(keylet::account(id));
+                    sle->setAccountID(sfAccount, id);
+                    sle->setFieldAmount(
+                        sfBalance,
+                        STAmount{XRPAmount{
+                            static_cast<std::int64_t>(1'000'000'000 + (rng() % 1'000'000))}});
+                    sle->setFieldU32(sfSequence, 2);
+                    auto const ser = sle->getSerializer();
+                    map->updateGiveItem(
+                        SHAMapNodeType::TnAccountState, makeShamapitem(sle->key(), ser.slice()));
+                }
+                node_store::Batch nodes;
+                auto const start = std::chrono::steady_clock::now();
+                if (mode == 0)
+                {
+                    map->flushDirty(NodeObjectType::AccountNode);
+                }
+                else
+                {
+                    map->flushDirty(
+                        NodeObjectType::AccountNode, nodes, mode == 1 ? 1 : kFlushWorkers);
+                }
+                auto const us = perf::elapsedUs(start);
+                if (best[mode] < 0 || us < best[mode])
+                    best[mode] = us;
+                if (!nodes.empty())
+                    db.storeDeferred(std::move(nodes), base.seq() + 1);
+                db.writeDeferred();
+            }
+        }
+        log << "state map flush of " << 2 * kPayments << " updates (best of " << kReps
+            << ", ms): stored " << best[0] / 1000.0 << ", deferred " << best[1] / 1000.0
+            << ", deferred on " << kFlushWorkers << " threads " << best[2] / 1000.0 << std::endl;
+    }
+
 public:
     void
     run() override
@@ -120,7 +185,7 @@ public:
                 senders.emplace_back("bench" + std::to_string(i), KeyType::Ed25519);
                 ids.push_back(senders.back().id());
             }
-            std::mt19937_64 rng{20261023};
+            beast::XorShiftEngine rng{20261023};
             while (ids.size() < kAccounts)
             {
                 AccountID id;
@@ -201,6 +266,8 @@ public:
                 reps.push_back(rep);
             }
             print("buildLedger", reps);
+
+            flushAB(*base, app.getNodeStore(), ids, rng);
         }
         fs::remove_all(dir, ec);
     }

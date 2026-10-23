@@ -44,6 +44,38 @@
 
 namespace xrpl {
 
+namespace {
+
+// Parallel apply, gated by the XRPL_PARALLEL_APPLY environment variable.
+bool
+parallelApplyEnabled()
+{
+    static bool const kEnabled = parallelApplyEnabledFrom(std::getenv("XRPL_PARALLEL_APPLY"));
+    return kEnabled;
+}
+
+// Worker threads for parallel apply: XRPL_PARALLEL_APPLY_WORKERS, else
+// clamp(cores - 2, 2, 8).
+unsigned
+parallelApplyWorkers()
+{
+    static unsigned const kWorkers = [] {
+        if (auto const* v = std::getenv("XRPL_PARALLEL_APPLY_WORKERS"))
+        {
+            std::string_view const text{v};
+            unsigned n = 0;
+            auto const [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
+            if (ec == std::errc{} && end == text.data() + text.size() && n > 0)
+                return n;
+        }
+        unsigned const hw = std::thread::hardware_concurrency();
+        return std::clamp<unsigned>(hw > 2 ? hw - 2 : 2, 2u, 8u);
+    }();
+    return kWorkers;
+}
+
+}  // namespace
+
 /* Generic buildLedgerImpl that dispatches to ApplyTxs invocable with signature
     void(OpenView&, std::shared_ptr<Ledger> const&)
    It is responsible for adding transactions to the open view to generate the
@@ -95,8 +127,10 @@ buildLedgerImpl(
             // Hashes as below; the nodes are fetchable at once and reach the
             // backend when the caller runs NodeStore::Database::writeDeferred().
             node_store::Batch nodes;
-            asf = built->stateMap().flushDirty(NodeObjectType::AccountNode, nodes);
-            tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode, nodes);
+            // The root's subtrees hash on the parallel-apply workers.
+            auto const workers = parallelApplyEnabled() ? parallelApplyWorkers() : 1u;
+            asf = built->stateMap().flushDirty(NodeObjectType::AccountNode, nodes, workers);
+            tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode, nodes, workers);
             app.getNodeStore().storeDeferred(std::move(nodes), built->header().seq);
         }
         else
@@ -131,34 +165,6 @@ buildLedgerImpl(
 }
 
 namespace {
-
-// Parallel apply, gated by the XRPL_PARALLEL_APPLY environment variable.
-bool
-parallelApplyEnabled()
-{
-    static bool const kEnabled = parallelApplyEnabledFrom(std::getenv("XRPL_PARALLEL_APPLY"));
-    return kEnabled;
-}
-
-// Worker threads for parallel apply: XRPL_PARALLEL_APPLY_WORKERS, else
-// clamp(cores - 2, 2, 8).
-unsigned
-parallelApplyWorkers()
-{
-    static unsigned const kWorkers = [] {
-        if (auto const* v = std::getenv("XRPL_PARALLEL_APPLY_WORKERS"))
-        {
-            std::string_view const text{v};
-            unsigned n = 0;
-            auto const [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
-            if (ec == std::errc{} && end == text.data() + text.size() && n > 0)
-                return n;
-        }
-        unsigned const hw = std::thread::hardware_concurrency();
-        return std::clamp<unsigned>(hw > 2 ? hw - 2 : 2, 2u, 8u);
-    }();
-    return kWorkers;
-}
 
 /**
  * What a scheduled first pass did.

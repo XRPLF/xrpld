@@ -2,11 +2,12 @@
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/utility/Journal.h>
+#include <xrpl/beast/xor_shift_engine.h>
 #include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/nodestore/Types.h>
-#include <xrpl/protocol/Serializer.h>
 #include <xrpl/shamap/SHAMap.h>
 #include <xrpl/shamap/SHAMapItem.h>
+#include <xrpl/shamap/SHAMapMissingNode.h>
 #include <xrpl/shamap/SHAMapTreeNode.h>
 
 #include <gtest/gtest.h>
@@ -26,7 +27,7 @@ namespace {
 
 // Apply the same random adds, updates and deletes to every map in `maps`.
 void
-mutate(std::vector<SHAMap*> const& maps, std::vector<UInt256>& keys, std::mt19937_64& rng)
+mutate(std::vector<SHAMap*> const& maps, std::vector<UInt256>& keys, beast::XorShiftEngine& rng)
 {
     std::uniform_int_distribution<int> ops(1, 400);
     std::uniform_int_distribution<int> action(0, 9);
@@ -44,8 +45,10 @@ mutate(std::vector<SHAMap*> const& maps, std::vector<UInt256>& keys, std::mt1993
             for (auto& b : data)
                 b = static_cast<std::uint8_t>(rng());
             for (auto* m : maps)
+            {
                 ASSERT_TRUE(m->addItem(
                     SHAMapNodeType::TnAccountState, makeShamapitem(key, makeSlice(data))));
+            }
             keys.push_back(key);
         }
         else
@@ -81,7 +84,7 @@ mutate(std::vector<SHAMap*> const& maps, std::vector<UInt256>& keys, std::mt1993
 TEST(SHAMapFlush, deferred_matches_synchronous)
 {
     beast::Journal const j{TestSink::instance()};
-    std::mt19937_64 rng{20261023};
+    beast::XorShiftEngine rng{20261023};
     for (int trial = 0; trial < 20; ++trial)
     {
         TestNodeFamily f(j);
@@ -117,6 +120,48 @@ TEST(SHAMapFlush, deferred_matches_synchronous)
             // Share nodes with an immutable snapshot so the next round unshares them.
             snapshots.push_back(deferred.snapShot(false));
             snapshots.push_back(sync.snapShot(false));
+        }
+    }
+}
+
+// Hashing the root's subtrees on several threads gives the hashes and nodes of a serial flush.
+TEST(SHAMapFlush, parallel_matches_serial)
+{
+    beast::Journal const j{TestSink::instance()};
+    beast::XorShiftEngine rng{1023};
+    for (unsigned const workers : {2u, 3u, 8u, 16u})
+    {
+        for (int trial = 0; trial < 8; ++trial)
+        {
+            TestNodeFamily f(j);
+            SHAMap serial{SHAMapType::STATE, f};
+            SHAMap parallel{SHAMapType::STATE, f};
+            std::vector<UInt256> keys;
+            std::vector<std::shared_ptr<SHAMap>> snapshots;
+            for (int round = 0; round < 6; ++round)
+            {
+                mutate({&serial, &parallel}, keys, rng);
+                node_store::Batch serialBatch;
+                node_store::Batch parallelBatch;
+                auto const flushedSerial =
+                    serial.flushDirty(NodeObjectType::AccountNode, serialBatch);
+                auto const flushedParallel =
+                    parallel.flushDirty(NodeObjectType::AccountNode, parallelBatch, workers);
+
+                EXPECT_EQ(parallel.getHash(), serial.getHash());
+                EXPECT_EQ(flushedParallel, flushedSerial);
+                std::set<UInt256> serialHashes;
+                for (auto const& obj : serialBatch)
+                    serialHashes.insert(obj->getHash());
+                std::set<UInt256> parallelHashes;
+                for (auto const& obj : parallelBatch)
+                    parallelHashes.insert(obj->getHash());
+                EXPECT_EQ(parallelBatch.size(), serialBatch.size());
+                EXPECT_EQ(parallelHashes, serialHashes);
+
+                snapshots.push_back(parallel.snapShot(false));
+                snapshots.push_back(serial.snapShot(false));
+            }
         }
     }
 }

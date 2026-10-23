@@ -511,9 +511,12 @@ public:
     /**
      * Hash and share modified nodes exactly as flushDirty(t) does, appending
      * the node objects it would store to `deferred` instead of storing them.
+     *
+     * @param workers Threads to flush the root's subtrees on; 1 flushes on
+     *        the calling thread only. The hashes do not depend on it.
      */
     int
-    flushDirty(NodeObjectType t, node_store::Batch& deferred);
+    flushDirty(NodeObjectType t, node_store::Batch& deferred, unsigned workers = 1);
 
     void
     walkMap(std::vector<SHAMapMissingNode>& missingNodes, int maxMissing) const;
@@ -819,7 +822,40 @@ private:
         Delta& differences,
         int& maxCount) const;
     int
-    walkSubTree(bool doWrite, NodeObjectType t, node_store::Batch* deferred = nullptr);
+    walkSubTree(
+        bool doWrite,
+        NodeObjectType t,
+        node_store::Batch* deferred = nullptr,
+        unsigned workers = 1);
+
+    /**
+     * Flush the dirty subtree under `node` depth first, adding to `flushed`.
+     *
+     * @return The shareable replacement for `node`.
+     */
+    intr_ptr::SharedPtr<SHAMapInnerNode>
+    flushInner(
+        intr_ptr::SharedPtr<SHAMapInnerNode> node,
+        bool doWrite,
+        NodeObjectType t,
+        node_store::Batch* deferred,
+        int& flushed) const;
+
+    /**
+     * Flush the dirty subtrees of `root` on up to `workers` threads, then
+     * `root` itself, adding to `flushed`.
+     *
+     * @return The shareable replacement for `root`, or nullptr when fewer
+     *         than two subtrees are dirty and nothing was flushed.
+     */
+    intr_ptr::SharedPtr<SHAMapInnerNode>
+    flushRootParallel(
+        intr_ptr::SharedPtr<SHAMapInnerNode> root,
+        bool doWrite,
+        NodeObjectType t,
+        node_store::Batch* deferred,
+        unsigned workers,
+        int& flushed) const;
 
     // Structure to track information about call to
     // getMissingNodes while it's in progress
