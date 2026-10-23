@@ -34,18 +34,22 @@ AcceptedLedgerTx::AcceptedLedgerTx(
     Serializer s;
     met->add(s);
     rawMeta_ = std::move(s.modData());
+}
 
-    json_ = json::ValueType::Object;
-    json_[jss::transaction] = txn_->getJson(JsonOptions::Values::None);
+json::Value
+AcceptedLedgerTx::getJson(ReadView const& ledger) const
+{
+    json::Value json(json::ValueType::Object);
+    json[jss::transaction] = txn_->getJson(JsonOptions::Values::None);
 
-    json_[jss::meta] = meta_.getJson(JsonOptions::Values::None);
-    json_[jss::raw_meta] = strHex(rawMeta_);
+    json[jss::meta] = meta_.getJson(JsonOptions::Values::None);
+    json[jss::raw_meta] = strHex(rawMeta_);
 
-    json_[jss::result] = transHuman(meta_.getResultTER());
+    json[jss::result] = transHuman(meta_.getResultTER());
 
     if (!affected_.empty())
     {
-        json::Value& affected = (json_[jss::affected] = json::ValueType::Array);
+        json::Value& affected = (json[jss::affected] = json::ValueType::Array);
         for (auto const& account : affected_)
             affected.append(toBase58(account));
     }
@@ -59,15 +63,16 @@ AcceptedLedgerTx::AcceptedLedgerTx(
         if (account != amount.getIssuer())
         {
             auto const ownerFunds = accountFunds(
-                *ledger,
+                ledger,
                 account,
                 amount,
                 FreezeHandling::IgnoreFreeze,
                 AuthHandling::IgnoreAuth,
                 beast::Journal{beast::Journal::getNullSink()});
-            json_[jss::transaction][jss::owner_funds] = ownerFunds.getText();
+            json[jss::transaction][jss::owner_funds] = ownerFunds.getText();
         }
     }
+    return json;
 }
 
 std::string

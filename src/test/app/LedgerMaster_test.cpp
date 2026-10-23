@@ -1,22 +1,33 @@
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
+#include <test/jtx/WSClient.h>
 #include <test/jtx/amount.h>
 #include <test/jtx/envconfig.h>
 #include <test/jtx/noop.h>
 
 #include <xrpld/app/ledger/LedgerMaster.h>
+#include <xrpld/app/ledger/LedgerPersistence.h>
 #include <xrpld/app/misc/SHAMapStore.h>
 #include <xrpld/core/Config.h>
 
 #include <xrpl/basics/ToString.h>
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/basics/contract.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/core/JobQueue.h>
+#include <xrpl/json/json_value.h>
+#include <xrpl/ledger/Ledger.h>
+#include <xrpl/ledger/OpenView.h>
+#include <xrpl/ledger/PendingSaves.h>
+#include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/STTx.h>
+#include <xrpl/protocol/jss.h>
+#include <xrpl/rdb/RelationalDatabase.h>
+#include <xrpl/tx/apply.h>
 
 #include <chrono>
 #include <cstdint>
@@ -24,6 +35,8 @@
 #include <optional>
 #include <ostream>
 #include <sstream>
+#include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace xrpl::test {
@@ -313,6 +326,96 @@ class LedgerMaster_test : public beast::unit_test::Suite
         }
     }
 
+    // The next ledger after the last closed one, holding stx, built and
+    // accepted here so that LedgerMaster has neither saved nor published it.
+    static std::shared_ptr<Ledger const>
+    makeNextLedger(jtx::Env& env, std::shared_ptr<STTx const> const& stx)
+    {
+        using namespace std::chrono_literals;
+        auto const prev = env.app().getLedgerMaster().getClosedLedger();
+        auto next = std::make_shared<Ledger>(*prev, prev->header().closeTime + 10s);
+        {
+            OpenView accum(&*next);
+            applyTransaction(env.app(), accum, *stx, false, TapNone, env.journal);
+            accum.apply(*next);
+        }
+        next->updateSkipList();
+        next->stateMap().flushDirty(NodeObjectType::AccountNode);
+        next->txMap().flushDirty(NodeObjectType::TransactionNode);
+        next->unshare();
+        if (!next->setAccepted(next->header().closeTime, next->header().closeTimeResolution, true))
+            Throw<std::runtime_error>("makeNextLedger: ledger could not be accepted");
+        return next;
+    }
+
+    // Wait for LedgerMaster to publish seq; false after ten seconds.
+    [[nodiscard]] static bool
+    waitPublished(jtx::Env& env, LedgerIndex seq)
+    {
+        using namespace std::chrono_literals;
+        for (int i = 0; i < 1000; ++i)
+        {
+            auto const pub = env.app().getLedgerMaster().getPublishedLedger();
+            if (pub && pub->header().seq >= seq)
+                return true;
+            std::this_thread::sleep_for(10ms);
+        }
+        return false;
+    }
+
+    // Publish a ledger through checkAccept and doAdvance and check whether
+    // publication waited for the save. The save is registered as scheduled
+    // beforehand, so a publication that does not save it itself leaves it
+    // pending until the test saves it.
+    void
+    testPublishSave(FeatureBitset features, bool subscribed, bool preScheduled)
+    {
+        testcase << "publish and save, " << (subscribed ? "ledger subscriber" : "no subscriber")
+                 << (preScheduled ? ", save scheduled before" : "");
+
+        using namespace test::jtx;
+
+        Env env{*this, envconfig(), features};
+        Account const alice{"alice"};
+        env.fund(XRP(1000), alice);
+        env.close();
+        env.app().getJobQueue().rendezvous();
+
+        auto wsc = makeWSClient(env.app().config());
+        if (subscribed)
+        {
+            json::Value stream;
+            stream[jss::streams] = json::ValueType::Array;
+            stream[jss::streams].append("ledger");
+            auto const jv = wsc->invoke("subscribe", stream);
+            BEAST_EXPECT(jv[jss::status] == "success");
+        }
+
+        auto const next = makeNextLedger(env, env.jt(noop(alice)).stx);
+        auto const seq = next->header().seq;
+        auto& saves = env.app().getPendingSaves();
+        auto& db = env.app().getRelationalDatabase();
+
+        if (preScheduled)
+            BEAST_EXPECT(saves.shouldWork(seq, false));
+
+        env.app().getLedgerMaster().checkAccept(next);
+        BEAST_EXPECT(waitPublished(env, seq));
+
+        if (preScheduled)
+        {
+            // A subscriber may query the database on publication, so the
+            // save completes first; otherwise publication leaves it to the
+            // job that scheduled it.
+            BEAST_EXPECT(saves.pending(seq) == !subscribed);
+            BEAST_EXPECT(pendSaveValidated(env.app(), next, true, true));
+        }
+
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(!saves.pending(seq));
+        BEAST_EXPECT(db.getHashByIndex(seq) == next->header().hash);
+    }
+
 public:
     void
     run() override
@@ -327,6 +430,9 @@ public:
     {
         testTxnIdFromIndex(features);
         testCompleteLedgerRange(features);
+        testPublishSave(features, false, true);
+        testPublishSave(features, false, false);
+        testPublishSave(features, true, true);
     }
 };
 

@@ -275,6 +275,16 @@ public:
      */
     virtual std::size_t
     getBookSubscribersCount() = 0;
+
+    /**
+     * Whether pubLedger would send anything: a ledger, book-changes,
+     * transactions, real-time transactions, book, account, account-history
+     * or MPT subscription exists.
+     *
+     * @note Each subscription lock is taken in turn, never two together.
+     */
+    virtual bool
+    hasPublishListeners() = 0;
 };
 
 }  // namespace xrpl
