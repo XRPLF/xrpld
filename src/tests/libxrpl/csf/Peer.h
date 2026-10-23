@@ -7,6 +7,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/WrappedSink.h>
 #include <xrpl/consensus/Consensus.h>
+#include <xrpl/consensus/ConsensusCheckThrottle.h>
 #include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/consensus/ConsensusTypes.h>
 #include <xrpl/consensus/Validations.h>
@@ -308,8 +309,14 @@ struct Peer
     // Simulation parameters
     ConsensusParms consensusParms;
 
+    // Coalesces the checks that peer proposals and transaction sets trigger
+    ConsensusCheckThrottle checkThrottle{consensusParms.eventCheckInterval};
+
     // The Perf consensus line of each round this peer accepted
     std::vector<std::string> consensusLines;
+
+    // Offset of this peer's heartbeat from the start of the run
+    SimDuration timerPhase{0};
 
     /**
      * The collectors to report events to
@@ -837,7 +844,10 @@ struct Peer
         dest.push_back(p);
 
         // Rely on consensus to decide whether to relay
-        return consensus.peerProposal(now(), Position{p});
+        bool const relay = consensus.peerProposal(now(), Position{p});
+        if (relay)
+            scheduleCheck();
+        return relay;
     }
 
     bool
@@ -845,9 +855,26 @@ struct Peer
     {
         bool const inserted = txSets.insert(std::make_pair(txs.id(), txs)).second;
         if (inserted)
+        {
             consensus.gotTxSet(now(), txs);
+            scheduleCheck();
+        }
         // relay only if new
         return inserted;
+    }
+
+    // Arm a consensus check, as NetworkOPs does for a proposal or transaction set
+    void
+    scheduleCheck()
+    {
+        if (auto const delay = checkThrottle.request(scheduler.now()))
+        {
+            scheduler.in(*delay, [this] {
+                checkThrottle.started(scheduler.now());
+                if (completedLedgers < targetLedgers)
+                    consensus.timerEntry(now());
+            });
+        }
     }
 
     bool
@@ -968,7 +995,7 @@ struct Peer
     {
         // TODO: Expire validations less frequently?
         validations.expire(j);
-        scheduler.in(parms().ledgerGRANULARITY, [&] { timerEntry(); });
+        scheduler.in(parms().ledgerGRANULARITY + timerPhase, [&] { timerEntry(); });
         startRound();
     }
 

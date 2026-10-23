@@ -1,4 +1,5 @@
 #include <xrpl/consensus/Consensus.h>
+#include <xrpl/consensus/ConsensusCheckThrottle.h>
 #include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/consensus/ConsensusTypes.h>
 
@@ -7,9 +8,13 @@
 #include <csf/Sim.h>
 #include <csf/SimTime.h>
 #include <csf/Tx.h>
+#include <csf/events.h>
+#include <csf/ledgers.h>
+#include <csf/random.h>
+#include <csf/submitters.h>
 #include <gtest/gtest.h>
-#include <helpers/TestSink.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +22,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace xrpl::test {
 
@@ -50,13 +56,211 @@ asInt(std::map<std::string, std::string> const& fields, std::string const& key)
     return std::stoll(it->second);
 }
 
+// Records when each peer accepts each ledger and which ledgers it fully validates.
+struct RoundLog
+{
+    std::map<std::uint32_t, std::map<csf::PeerID, csf::SimTime>> acceptedAt;
+    std::map<std::uint32_t, std::map<csf::PeerID, csf::Ledger::ID>> validatedId;
+    std::map<csf::PeerID, std::vector<std::uint32_t>> validated;
+    std::map<csf::PeerID, std::vector<csf::SimTime>> validatedAt;
+
+    template <class E>
+    void
+    on(csf::PeerID, csf::SimTime, E const&)
+    {
+    }
+
+    void
+    on(csf::PeerID who, csf::SimTime when, csf::AcceptLedger const& e)
+    {
+        acceptedAt[static_cast<std::uint32_t>(e.ledger.seq())][who] = when;
+    }
+
+    void
+    on(csf::PeerID who, csf::SimTime when, csf::FullyValidateLedger const& e)
+    {
+        auto const seq = static_cast<std::uint32_t>(e.ledger.seq());
+        validatedId[seq][who] = e.ledger.id();
+        validated[who].push_back(seq);
+        validatedAt[who].push_back(when);
+    }
+
+    // Every peer that fully validated a sequence validated the same ledger.
+    [[nodiscard]] bool
+    identicalValidatedLedgers() const
+    {
+        return std::ranges::all_of(validatedId, [](auto const& entry) {
+            auto const& byPeer = entry.second;
+            return std::ranges::all_of(
+                byPeer, [&byPeer](auto const& p) { return p.second == byPeer.begin()->second; });
+        });
+    }
+
+    // The peer fully validated at least `atLeast` ledgers, every sequence from
+    // its first to its last.
+    [[nodiscard]] bool
+    everyRoundValidated(csf::PeerID who, std::size_t atLeast) const
+    {
+        auto const it = validated.find(who);
+        if (it == validated.end() || it->second.size() < atLeast)
+            return false;
+        for (std::size_t i = 1; i < it->second.size(); ++i)
+        {
+            if (it->second[i] != it->second[i - 1] + 1)
+                return false;
+        }
+        return true;
+    }
+
+    // Largest gap between the first and last accept of a sequence that all
+    // `peers` peers accepted, from sequence `from` on.
+    [[nodiscard]] std::chrono::milliseconds
+    maxAcceptSpread(std::size_t peers, std::uint32_t from) const
+    {
+        std::chrono::milliseconds spread{0};
+        for (auto const& [seq, byPeer] : acceptedAt)
+        {
+            if (seq < from || byPeer.size() != peers)
+                continue;
+            auto const [lo, hi] = std::ranges::minmax_element(
+                byPeer, [](auto const& a, auto const& b) { return a.second < b.second; });
+            spread = std::max(
+                spread,
+                std::chrono::duration_cast<std::chrono::milliseconds>(hi->second - lo->second));
+        }
+        return spread;
+    }
+
+    // Mean time between consecutive ledgers this peer fully validated, after
+    // its first `skip` validations.
+    [[nodiscard]] std::chrono::milliseconds
+    meanValidatedInterval(csf::PeerID who, std::size_t skip) const
+    {
+        auto const it = validatedAt.find(who);
+        if (it == validatedAt.end() || it->second.size() < skip + 2)
+            return std::chrono::milliseconds::max();
+        auto const& times = it->second;
+        return std::chrono::duration_cast<std::chrono::milliseconds>(times.back() - times[skip]) /
+            (times.size() - skip - 1);
+    }
+};
+
+// The establish phase outcomes in the Perf consensus lines of every peer.
+std::multiset<std::string>
+establishEnds(csf::PeerGroup const& peers)
+{
+    std::multiset<std::string> ends;
+    for (csf::Peer const* p : peers)
+    {
+        for (auto const& line : p->consensusLines)
+        {
+            auto const fields = parseConsensusLine(line);
+            if (auto const it = fields.find("establish_ended_by"); it != fields.end())
+                ends.insert(it->second);
+        }
+    }
+    return ends;
+}
+
+// Ten transactions per second, each submitted to a random peer, until `end`.
+template <class Selector>
+auto
+submitLoad(csf::Sim& sim, Selector& selector, csf::SimTime end)
+{
+    using namespace std::chrono_literals;
+    csf::Rate const rate{.count = 10, .duration = 1s};
+    return csf::makeSubmitter(
+        csf::ConstantDistribution{rate.inv()},
+        sim.scheduler.now(),
+        end,
+        selector,
+        sim.scheduler,
+        sim.rng);
+}
+
+// Mean of an integer field over every peer's Perf consensus lines.
+std::int64_t
+meanField(csf::PeerGroup const& peers, std::string const& key)
+{
+    std::int64_t sum = 0;
+    std::int64_t count = 0;
+    for (csf::Peer const* p : peers)
+    {
+        for (auto const& line : p->consensusLines)
+        {
+            auto const value = asInt(parseConsensusLine(line), key);
+            if (value >= 0)
+            {
+                sum += value;
+                ++count;
+            }
+        }
+    }
+    return count == 0 ? -1 : sum / count;
+}
+
+// Records the round timing of a run as test properties.
+void
+recordTiming(RoundLog const& log, csf::PeerGroup const& peers)
+{
+    ::testing::Test::RecordProperty(
+        "mean_validated_interval_ms",
+        std::to_string(log.meanValidatedInterval(peers[0]->id, 2).count()));
+    ::testing::Test::RecordProperty(
+        "max_accept_spread_ms", std::to_string(log.maxAcceptSpread(peers.size(), 3).count()));
+    ::testing::Test::RecordProperty("mean_open_ms", std::to_string(meanField(peers, "open_ms")));
+    ::testing::Test::RecordProperty(
+        "mean_establish_ms", std::to_string(meanField(peers, "establish_ms")));
+}
+
+// Spreads the peers' heartbeats evenly across one heartbeat period.
+void
+spreadHeartbeats(csf::PeerGroup& peers, ConsensusParms const& parms)
+{
+    for (std::size_t i = 0; i < peers.size(); ++i)
+        peers[i]->timerPhase = parms.ledgerGRANULARITY * i / peers.size();
+}
+
+// Cuts the last peer off when it accepts `cutAt` and reconnects it when
+// the first peer accepts the next ledger.
+struct MissOneRound
+{
+    csf::PeerGroup& others;
+    csf::PeerGroup& loner;
+    std::uint32_t cutAt;
+    bool cut = false;
+    bool healed = false;
+
+    template <class E>
+    void
+    on(csf::PeerID, csf::SimTime, E const&)
+    {
+    }
+
+    void
+    on(csf::PeerID who, csf::SimTime, csf::AcceptLedger const& e)
+    {
+        auto const seq = static_cast<std::uint32_t>(e.ledger.seq());
+        if (!cut && who == loner[0]->id && seq == cutAt)
+        {
+            cut = true;
+            loner.disconnect(others);
+        }
+        else if (cut && !healed && who == others[0]->id && seq == cutAt + 1)
+        {
+            healed = true;
+            loner.connect(others, std::chrono::milliseconds{20});
+        }
+    }
+};
+
 }  // namespace
 
 TEST(ConsensusTimingTest, close_reasons)
 {
     using namespace std::chrono_literals;
     ConsensusParms const p{};
-    beast::Journal const j{TestSink::instance()};
+    beast::Journal const j{beast::Journal::getNullSink()};
     auto const close = [&](bool anyTx,
                            std::size_t prevProposers,
                            std::size_t closed,
@@ -76,6 +280,24 @@ TEST(ConsensusTimingTest, close_reasons)
     EXPECT_EQ(close(true, 10, 0, 0, 3s, 3s, 2s), ConsensusOpenEnd::MinClose);
     EXPECT_EQ(close(true, 10, 0, 0, 6s, 6s, 2s), std::nullopt);
     EXPECT_EQ(close(true, 10, 0, 0, 6s, 6s, 3s), ConsensusOpenEnd::PrevRound);
+}
+
+// Event checks start at least the interval apart, and a request while one is
+// pending is absorbed by it.
+TEST(ConsensusTimingTest, check_throttle)
+{
+    using namespace std::chrono_literals;
+    ConsensusCheckThrottle throttle{50ms};
+    ConsensusCheckThrottle::time_point const t0{};
+
+    EXPECT_EQ(throttle.request(t0), 0ms);
+    EXPECT_EQ(throttle.request(t0 + 1ms), std::nullopt);
+    throttle.started(t0 + 2ms);
+    // The next check waits until 50 ms after the last one started.
+    EXPECT_EQ(throttle.request(t0 + 12ms), 40ms);
+    EXPECT_EQ(throttle.request(t0 + 13ms), std::nullopt);
+    throttle.started(t0 + 52ms);
+    EXPECT_EQ(throttle.request(t0 + 200ms), 0ms);
 }
 
 TEST(ConsensusTimingTest, perf_line_fields)
@@ -159,6 +381,172 @@ TEST(ConsensusTimingTest, perf_line_fields)
         EXPECT_EQ(second.at("establish_ended_by"), "minconsensus_floor");
         EXPECT_EQ(second.at("avalanche"), "init");
         EXPECT_EQ(asInt(second, "avalanche_pct"), 50);
+    }
+}
+
+// Seven peers on a LAN validate every ledger, and the rounds are shorter
+// than when only a one second heartbeat drove the phases.
+TEST(ConsensusTimingTest, lan_round_time)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    Sim sim;
+    PeerGroup peers = sim.createGroup(7);
+    peers.trustAndConnect(peers, 20ms);
+    RoundLog log;
+    sim.collectors.add(log);
+
+    auto selector =
+        makeSelector(peers.begin(), peers.end(), std::vector<double>(peers.size(), 1.), sim.rng);
+    auto const load = submitLoad(sim, selector, sim.scheduler.now() + 60s);
+    sim.run(60s);
+    recordTiming(log, peers);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    EXPECT_TRUE(log.identicalValidatedLedgers());
+    for (Peer const* p : peers)
+        EXPECT_TRUE(log.everyRoundValidated(p->id, 10)) << p->id;
+    // A one second heartbeat gave 3000 ms: a tick to close, two to pass
+    // ledgerMinConsensus.
+    EXPECT_LT(log.meanValidatedInterval(peers[0]->id, 2), 2500ms);
+    auto const ends = establishEnds(peers);
+    EXPECT_EQ(ends.count("stalled") + ends.count("expired") + ends.count("moved_on"), 0u);
+}
+
+// Scenario (i): heartbeats offset across the whole period. Proposals trigger
+// checks, so late peers close and accept with the others instead of on their
+// own tick.
+TEST(ConsensusTimingTest, heartbeat_phase_offsets)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    ConsensusParms const parms{};
+    Sim sim;
+    PeerGroup peers = sim.createGroup(7);
+    peers.trustAndConnect(peers, 20ms);
+    spreadHeartbeats(peers, parms);
+    RoundLog log;
+    sim.collectors.add(log);
+
+    auto selector =
+        makeSelector(peers.begin(), peers.end(), std::vector<double>(peers.size(), 1.), sim.rng);
+    auto const load = submitLoad(sim, selector, sim.scheduler.now() + 60s);
+    sim.run(60s);
+    recordTiming(log, peers);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    EXPECT_TRUE(log.identicalValidatedLedgers());
+    for (Peer const* p : peers)
+        EXPECT_TRUE(log.everyRoundValidated(p->id, 10)) << p->id;
+    EXPECT_LE(log.maxAcceptSpread(peers.size(), 3), 300ms);
+    auto const ends = establishEnds(peers);
+    EXPECT_EQ(ends.count("stalled") + ends.count("expired") + ends.count("moved_on"), 0u);
+}
+
+// Scenario (ii): one validator has slow links and builds ledgers slowly.
+TEST(ConsensusTimingTest, slow_validator)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    ConsensusParms const parms{};
+    Sim sim;
+    PeerGroup fast = sim.createGroup(6);
+    PeerGroup slow = sim.createGroup(1);
+    PeerGroup network = fast + slow;
+    network.trust(network);
+    fast.connect(fast, 20ms);
+    slow.connect(fast, 300ms);
+    slow[0]->delays.ledgerAccept = 500ms;
+    spreadHeartbeats(network, parms);
+    RoundLog log;
+    sim.collectors.add(log);
+
+    auto selector = makeSelector(
+        network.begin(), network.end(), std::vector<double>(network.size(), 1.), sim.rng);
+    auto const load = submitLoad(sim, selector, sim.scheduler.now() + 60s);
+    sim.run(60s);
+    recordTiming(log, network);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    EXPECT_TRUE(log.identicalValidatedLedgers());
+    for (Peer const* p : fast)
+        EXPECT_TRUE(log.everyRoundValidated(p->id, 10)) << p->id;
+    auto const ends = establishEnds(network);
+    EXPECT_EQ(ends.count("stalled") + ends.count("expired"), 0u);
+}
+
+// Scenario (iii): one validator misses every message of one round.
+TEST(ConsensusTimingTest, missed_round_proposals)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    ConsensusParms const parms{};
+    Sim sim;
+    PeerGroup others = sim.createGroup(6);
+    PeerGroup loner = sim.createGroup(1);
+    PeerGroup network = others + loner;
+    network.trustAndConnect(network, 20ms);
+    spreadHeartbeats(network, parms);
+    RoundLog log;
+    sim.collectors.add(log);
+    MissOneRound miss{.others = others, .loner = loner, .cutAt = 5};
+    sim.collectors.add(miss);
+
+    auto selector = makeSelector(
+        network.begin(), network.end(), std::vector<double>(network.size(), 1.), sim.rng);
+    auto const load = submitLoad(sim, selector, sim.scheduler.now() + 60s);
+    sim.run(60s);
+    recordTiming(log, network);
+
+    EXPECT_TRUE(miss.cut && miss.healed);
+    EXPECT_EQ(sim.branches(), 1u);
+    EXPECT_TRUE(log.identicalValidatedLedgers());
+    for (Peer const* p : others)
+        EXPECT_TRUE(log.everyRoundValidated(p->id, 10)) << p->id;
+    // The loner rejoins: it fully validates ledgers near the others' last one.
+    auto const lonerLast = log.validated[loner[0]->id].back();
+    EXPECT_GE(lonerLast + 1, log.validated[others[0]->id].back());
+    auto const ends = establishEnds(network);
+    EXPECT_EQ(ends.count("stalled") + ends.count("expired"), 0u);
+}
+
+// Scenario (iv): five of seven validators are cut off from the other two,
+// then the partition heals.
+TEST(ConsensusTimingTest, partition_heals)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    ConsensusParms const parms{};
+    Sim sim;
+    PeerGroup five = sim.createGroup(5);
+    PeerGroup two = sim.createGroup(2);
+    PeerGroup network = five + two;
+    network.trustAndConnect(network, 20ms);
+    spreadHeartbeats(network, parms);
+    RoundLog log;
+    sim.collectors.add(log);
+
+    auto selector = makeSelector(
+        network.begin(), network.end(), std::vector<double>(network.size(), 1.), sim.rng);
+    auto const load = submitLoad(sim, selector, sim.scheduler.now() + 90s);
+    sim.scheduler.in(15s, [&] { five.disconnect(two); });
+    sim.scheduler.in(35s, [&] { five.connect(two, 20ms); });
+    sim.run(90s);
+    recordTiming(log, network);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    EXPECT_TRUE(log.identicalValidatedLedgers());
+    // Every peer fully validates again after the heal.
+    auto const last = log.validated[five[0]->id].back();
+    for (Peer const* p : network)
+    {
+        ASSERT_FALSE(log.validated[p->id].empty());
+        EXPECT_GE(log.validated[p->id].back() + 1, last) << p->id;
     }
 }
 

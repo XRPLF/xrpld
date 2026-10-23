@@ -94,9 +94,17 @@ struct ConsensusParms
     std::chrono::milliseconds const ledgerMinClose = std::chrono::seconds{2};
 
     /**
-     * How often we check state or change positions
+     * How often the heartbeat checks state or changes positions. Peer
+     * proposals and acquired transaction sets also trigger checks, so this
+     * bounds how long a check waits only when no message arrives.
      */
-    std::chrono::milliseconds const ledgerGRANULARITY = std::chrono::seconds{1};
+    std::chrono::milliseconds const ledgerGRANULARITY = std::chrono::milliseconds{250};
+
+    /**
+     * Minimum time between the starts of two checks triggered by peer
+     * proposals or acquired transaction sets
+     */
+    std::chrono::milliseconds const eventCheckInterval = std::chrono::milliseconds{50};
 
     /**
      * How long to wait before completely abandoning consensus
