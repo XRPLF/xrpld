@@ -749,6 +749,12 @@ private:
         std::shared_ptr<ReadView const> const& ledger,
         std::optional<std::reference_wrapper<TxMeta const>> meta);
 
+    /**
+     * The JSON of a validated transaction, built by the first listener that
+     * needs it.
+     */
+    using LazyTxJson = std::function<MultiApiJson const&()>;
+
     void
     pubValidatedTransaction(
         std::shared_ptr<ReadView const> const& ledger,
@@ -773,7 +779,8 @@ private:
      * 2. Release bookLock_, then call send() on each collected pointer.
      *
      * @param transaction The accepted ledger transaction to inspect.
-     * @param jvObj JSON representation of the transaction to deliver.
+     * @param jvObj Builds the JSON representation of the transaction to
+     *        deliver; called only when a subscriber is found.
      *
      * @note Thread-safety: acquires bookLock_ for the collection pass only.
      * send() is intentionally called outside the lock to avoid blocking
@@ -785,7 +792,7 @@ private:
      * locks did. This is an accepted trade-off for lock-domain simplicity.
      */
     void
-    pubBookTransaction(AcceptedLedgerTx const& transaction, MultiApiJson const& jvObj);
+    pubBookTransaction(AcceptedLedgerTx const& transaction, LazyTxJson const& jvObj);
 
     void
     pubProposedAccountTransaction(
@@ -802,8 +809,15 @@ private:
     hasTxListeners();
 
     /**
+     * The AcceptedLedger for a ledger, from the cache or built and cached.
+     */
+    std::shared_ptr<AcceptedLedger>
+    acceptedLedger(std::shared_ptr<ReadView const> const& lpAccepted);
+
+    /**
      * Send the ledgerClosed and book-changes stream updates for a ledger.
-     * Takes streamLock_ only.
+     * Takes streamLock_ only. A null alpAccepted is built here if a ledger
+     * subscriber needs its transaction count.
      */
     void
     publishLedgerStreams(
@@ -816,14 +830,14 @@ private:
      * ledger existed. Takes accountLock_ only.
      */
     void
-    kickoffAccountHistory(std::shared_ptr<AcceptedLedger const> const& alpAccepted);
+    kickoffAccountHistory(std::shared_ptr<ReadView const> const& lpAccepted);
 
     void
     pubServer();
     void
     pubConsensus(ConsensusPhase phase);
     void
-    pubMPTTransaction(AcceptedLedgerTx const& transaction, MultiApiJson const& jvObj);
+    pubMPTTransaction(AcceptedLedgerTx const& transaction, LazyTxJson const& jvObj);
 
     std::string
     getHostId(bool forAdmin);
@@ -3368,6 +3382,45 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
     // Ledgers are published only when they acquire sufficient validations
     // Holes are filled across connection loss or other catastrophe
 
+    // Per-transaction work is done only for a listener or the trace log.
+    bool const txListeners = hasTxListeners();
+    bool ledgerListeners = false;
+    {
+        std::scoped_lock const sl(streamLock_);
+        ledgerListeners = !streamMaps_[SLedger].empty();
+    }
+    auto const trace = journal_.trace();
+
+    std::shared_ptr<AcceptedLedger> alpAccepted;
+    if (txListeners || ledgerListeners || trace)
+        alpAccepted = acceptedLedger(lpAccepted);
+
+    JLOG(journal_.debug()) << "Publishing ledger " << lpAccepted->header().seq << " "
+                           << lpAccepted->header().hash;
+
+    // Stream updates and the account-history kick-off touch different lock
+    // domains; each helper takes only its own lock, so the two are never held
+    // together.
+    publishLedgerStreams(lpAccepted, alpAccepted);
+    kickoffAccountHistory(lpAccepted);
+
+    if (!txListeners && !trace)
+        return;
+
+    // Don't lock since pubAcceptedTransaction is locking.
+    for (auto const& accTx : *alpAccepted)
+    {
+        JLOG(trace) << "pubAccepted: " << accTx->getJson(*lpAccepted);
+        if (!txListeners)
+            continue;
+        bool const last = &*accTx == &alpAccepted->back();
+        pubValidatedTransaction(lpAccepted, *accTx, last);
+    }
+}
+
+std::shared_ptr<AcceptedLedger>
+NetworkOPsImp::acceptedLedger(std::shared_ptr<ReadView const> const& lpAccepted)
+{
     std::shared_ptr<AcceptedLedger> alpAccepted =
         registry_.get().getAcceptedLedgerCache().fetch(lpAccepted->header().hash);
     if (!alpAccepted)
@@ -3379,24 +3432,8 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
 
     XRPL_ASSERT(
         alpAccepted->getLedger().get() == lpAccepted.get(),
-        "xrpl::NetworkOPsImp::pubLedger : accepted input");
-
-    JLOG(journal_.debug()) << "Publishing ledger " << lpAccepted->header().seq << " "
-                           << lpAccepted->header().hash;
-
-    // Stream updates and the account-history kick-off touch different lock
-    // domains; each helper takes only its own lock, so the two are never held
-    // together.
-    publishLedgerStreams(lpAccepted, alpAccepted);
-    kickoffAccountHistory(alpAccepted);
-
-    // Don't lock since pubAcceptedTransaction is locking.
-    for (auto const& accTx : *alpAccepted)
-    {
-        JLOG(journal_.trace()) << "pubAccepted: " << accTx->getJson(*lpAccepted);
-        bool const last = &*accTx == &alpAccepted->back();
-        pubValidatedTransaction(lpAccepted, *accTx, last);
-    }
+        "xrpl::NetworkOPsImp::acceptedLedger : accepted input");
+    return alpAccepted;
 }
 
 void
@@ -3436,7 +3473,9 @@ NetworkOPsImp::publishLedgerStreams(
             jvObj[jss::gas_price] = lpAccepted->fees().gasPrice;
         }
 
-        jvObj[jss::txn_count] = json::UInt(alpAccepted->size());
+        // A subscriber that arrived after pubLedger looked has no AcceptedLedger yet.
+        jvObj[jss::txn_count] =
+            json::UInt((alpAccepted ? alpAccepted : acceptedLedger(lpAccepted))->size());
 
         if (mode_ >= OperatingMode::SYNCING)
         {
@@ -3482,7 +3521,7 @@ NetworkOPsImp::publishLedgerStreams(
 }
 
 void
-NetworkOPsImp::kickoffAccountHistory(std::shared_ptr<AcceptedLedger const> const& alpAccepted)
+NetworkOPsImp::kickoffAccountHistory(std::shared_ptr<ReadView const> const& lpAccepted)
 {
     // Runs exactly once, the first time a ledger is published. The atomic
     // exchange lets the common post-first-ledger path return without taking
@@ -3500,7 +3539,7 @@ NetworkOPsImp::kickoffAccountHistory(std::shared_ptr<AcceptedLedger const> const
         {
             auto& subInfo = inner.second;
             if (subInfo.index->separationLedgerSeq == 0)
-                subAccountHistoryStart(alpAccepted->getLedger(), subInfo);
+                subAccountHistoryStart(lpAccepted, subInfo);
         }
     }
 }
@@ -3608,11 +3647,22 @@ NetworkOPsImp::transJson(
         rpc::insertAllSyntheticInJson(jvObj[jss::meta], *ledger, transaction, meta->get());
     }
 
-    // add CTID where the needed data for it exists
-    if (auto const& lookup = ledger->txRead(transaction->getTransactionID());
+    // add CTID where the needed data for it exists; metadata from the ledger
+    // carries the index, so the ledger is read only without it
+    std::optional<std::uint32_t> txnIndex;
+    if (meta)
+    {
+        txnIndex = meta->get().getIndex();
+    }
+    else if (
+        auto const& lookup = ledger->txRead(transaction->getTransactionID());
         lookup.second && lookup.second->isFieldPresent(sfTransactionIndex))
     {
-        uint32_t const txnSeq = lookup.second->getFieldU32(sfTransactionIndex);
+        txnIndex = lookup.second->getFieldU32(sfTransactionIndex);
+    }
+    if (txnIndex)
+    {
+        uint32_t const txnSeq = *txnIndex;
         uint32_t netID = registry_.get().getNetworkIDService().getNetworkID();
         if (transaction->isFieldPresent(sfNetworkID))
             netID = transaction->getFieldU32(sfNetworkID);
@@ -3692,12 +3742,27 @@ NetworkOPsImp::pubValidatedTransaction(
 {
     auto const& stTxn = transaction.getTxn();
 
-    // Create two different Json objects, for different API versions
-    auto const metaRef = std::ref(transaction.getMeta());
-    auto const trResult = transaction.getResult();
-    MultiApiJson const jvObj = transJson(stTxn, trResult, true, ledger, metaRef);
+    // Create two different Json objects, for different API versions, on the
+    // first listener that needs them
+    std::optional<MultiApiJson> json;
+    LazyTxJson const jvObj = [&]() -> MultiApiJson const& {
+        if (!json)
+            json.emplace(transJson(
+                stTxn, transaction.getResult(), true, ledger, std::ref(transaction.getMeta())));
+        return *json;
+    };
 
+    bool streamListeners = false;
     {
+        std::scoped_lock const sl(streamLock_);
+        streamListeners =
+            !streamMaps_[STransactions].empty() || !streamMaps_[SRtTransactions].empty();
+    }
+    if (streamListeners)
+    {
+        // Built before streamLock_ is taken, so the lock is not held for it.
+        MultiApiJson const& built = jvObj();
+
         // Hold each locked subscriber alive until after streamLock_ is
         // released; a last-reference ~InfoSub would otherwise re-acquire this
         // non-recursive mutex and self-deadlock. Declared before the lock,
@@ -3713,7 +3778,7 @@ NetworkOPsImp::pubValidatedTransaction(
 
             if (p)
             {
-                jvObj.visit(
+                built.visit(
                     p->getApiVersion(),  //
                     [&](json::Value const& jv) { p->send(jv, true); });
                 toRelease.push_back(std::move(p));
@@ -3733,7 +3798,7 @@ NetworkOPsImp::pubValidatedTransaction(
 
             if (p)
             {
-                jvObj.visit(
+                built.visit(
                     p->getApiVersion(),  //
                     [&](json::Value const& jv) { p->send(jv, true); });
                 toRelease.push_back(std::move(p));
@@ -3754,8 +3819,14 @@ NetworkOPsImp::pubValidatedTransaction(
 }
 
 void
-NetworkOPsImp::pubBookTransaction(AcceptedLedgerTx const& alTx, MultiApiJson const& jvObj)
+NetworkOPsImp::pubBookTransaction(AcceptedLedgerTx const& alTx, LazyTxJson const& jvObj)
 {
+    {
+        std::scoped_lock const sl(bookLock_);
+        if (subBook_.empty())
+            return;
+    }
+
     auto const books = affectedBooks(alTx, journal_);
     if (books.empty())
         return;
@@ -3823,9 +3894,12 @@ NetworkOPsImp::pubBookTransaction(AcceptedLedgerTx const& alTx, MultiApiJson con
         }
     }
 
+    if (listeners.empty())
+        return;
+    MultiApiJson const& built = jvObj();
     for (auto const& p : listeners)
     {
-        jvObj.visit(p->getApiVersion(), [&](json::Value const& jv) { p->send(jv, true); });
+        built.visit(p->getApiVersion(), [&](json::Value const& jv) { p->send(jv, true); });
     }
     // listeners destructs here, outside bookLock_; ~InfoSub (if any fires)
     // will reacquire bookLock_ via unsubBook with no iterator hazard.
@@ -4244,7 +4318,7 @@ NetworkOPsImp::scheduleAccountCleanup(
 }
 
 void
-NetworkOPsImp::pubMPTTransaction(AcceptedLedgerTx const& alTx, MultiApiJson const& jvObj)
+NetworkOPsImp::pubMPTTransaction(AcceptedLedgerTx const& alTx, LazyTxJson const& jvObj)
 {
     {
         std::scoped_lock const sl(mptLock_);
@@ -4293,9 +4367,10 @@ NetworkOPsImp::pubMPTTransaction(AcceptedLedgerTx const& alTx, MultiApiJson cons
     if (notify.empty())
         return;
 
+    MultiApiJson const& built = jvObj();
     for (InfoSub::Ref isrListener : notify)
     {
-        jvObj.visit(isrListener->getApiVersion(), [&](json::Value const& jv) {
+        built.visit(isrListener->getApiVersion(), [&](json::Value const& jv) {
             isrListener->send(jv, true);
         });
     }

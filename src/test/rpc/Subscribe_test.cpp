@@ -1,3 +1,4 @@
+#include <test/jtx/CaptureLogs.h>
 #include <test/jtx/Env.h>
 #include <test/jtx/WSClient.h>
 #include <test/jtx/amount.h>
@@ -7,6 +8,7 @@
 #include <test/jtx/escrow.h>
 #include <test/jtx/fee.h>
 #include <test/jtx/mpt.h>
+#include <test/jtx/noop.h>
 #include <test/jtx/offer.h>
 #include <test/jtx/owners.h>  // IWYU pragma: keep
 #include <test/jtx/paths.h>
@@ -17,16 +19,23 @@
 #include <test/jtx/sig.h>
 #include <test/jtx/tags.h>
 #include <test/jtx/token.h>
+#include <test/jtx/trust.h>
 #include <test/jtx/txflags.h>
 
+#include <xrpld/app/ledger/AcceptedLedger.h>
+#include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/main/LoadManager.h>
 #include <xrpld/core/Config.h>
+#include <xrpld/rpc/CTID.h>
 
 #include <xrpl/basics/UnorderedContainers.h>
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/basics/chrono.h>
 #include <xrpl/basics/strHex.h>
 #include <xrpl/beast/unit_test/suite.h>
+#include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
+#include <xrpl/core/JobQueue.h>
 #include <xrpl/core/NetworkIDService.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/json/to_string.h>
@@ -59,6 +68,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -2525,6 +2535,133 @@ public:
         expectTransaction("EscrowCreate");
     }
 
+    // With tx tables off nothing else builds the AcceptedLedger, so its
+    // absence from the cache shows pubLedger did no per-transaction work.
+    // CaptureLogs keeps the trace log inactive, as on a production server.
+    void
+    testPubLedgerNoListeners()
+    {
+        testcase("pubLedger without listeners");
+
+        using namespace std::chrono_literals;
+        using namespace jtx;
+        std::string logs;
+        Env env(
+            *this,
+            envconfig([](std::unique_ptr<Config> cfg) {
+                cfg->setUseTxTables(false);
+                return singleThreadIo(std::move(cfg));
+            }),
+            std::make_unique<CaptureLogs>(&logs),
+            beast::Severity::Error);
+        Account const alice{"alice"};
+        auto& cache = env.app().getAcceptedLedgerCache();
+
+        env.fund(XRP(10'000), alice);
+        env.close();
+        env.app().getJobQueue().rendezvous();
+        auto const quiet = env.closed()->header().hash;
+        BEAST_EXPECT(env.app().getLedgerMaster().getPublishedLedger()->header().hash == quiet);
+        BEAST_EXPECT(cache.fetch(quiet) == nullptr);
+
+        auto wsc = makeWSClient(env.app().config());
+        json::Value stream;
+        stream[jss::streams] = json::ValueType::Array;
+        stream[jss::streams].append("transactions");
+        BEAST_EXPECT(wsc->invoke("subscribe", stream)[jss::status] == "success");
+
+        env(noop(alice));
+        env.close();
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(cache.fetch(env.closed()->header().hash) != nullptr);
+        BEAST_EXPECT(wsc->findMsg(5s, [&](auto const& jv) {
+            return jv[jss::transaction][jss::TransactionType] == jss::AccountSet;
+        }));
+    }
+
+    // Every field of a validated transaction message, checked against the
+    // closed ledger it was published from.
+    void
+    testValidatedTransactionMessage(unsigned apiVersion)
+    {
+        testcase << "validated transaction message, API version " << apiVersion;
+
+        using namespace std::chrono_literals;
+        using namespace jtx;
+        Env env(*this, singleThreadIo(envconfig()));
+        Account const gw{"gw"};
+        Account const alice{"alice"};
+        auto const USD = gw["USD"];
+
+        env.fund(XRP(10'000), gw, alice);
+        env.close();
+        env(trust(alice, USD(1'000)));
+        env(pay(gw, alice, USD(100)));
+        env.close();
+
+        auto wsc = makeWSClient(env.app().config());
+        json::Value stream;
+        stream[jss::api_version] = apiVersion;
+        stream[jss::streams] = json::ValueType::Array;
+        stream[jss::streams].append("transactions");
+        BEAST_EXPECT(wsc->invoke("subscribe", stream)[jss::status] == "success");
+
+        // TakerGets is issued by gw, so the message carries owner_funds.
+        env(offer(alice, XRP(10), USD(10)));
+        auto const txid = env.tx()->getTransactionID();
+        env.close();
+
+        auto const ledger = env.closed();
+        auto const [stx, meta] = ledger->txRead(txid);
+        if (!BEAST_EXPECT(stx && meta))
+            return;
+        auto const index = meta->getFieldU32(sfTransactionIndex);
+        auto const hash = to_string(txid);
+
+        auto const msg = wsc->findMsg(5s, [&](auto const& jv) {
+            return jv[jss::type] == "transaction" && jv[jss::validated] == true;
+        });
+        if (!BEAST_EXPECT(msg))
+            return;
+        auto const& jv = *msg;
+
+        auto const names = jv.getMemberNames();
+        std::set<std::string> const members(names.begin(), names.end());
+        std::set<std::string> expected{
+            "type",
+            "meta",
+            "ctid",
+            "ledger_hash",
+            "ledger_index",
+            "validated",
+            "close_time_iso",
+            "status",
+            "engine_result",
+            "engine_result_code",
+            "engine_result_message"};
+        expected.insert(apiVersion > 1 ? "tx_json" : "transaction");
+        if (apiVersion > 1)
+            expected.insert("hash");
+        BEAST_EXPECT(members == expected);
+
+        auto const& tx = apiVersion > 1 ? jv[jss::tx_json] : jv[jss::transaction];
+        BEAST_EXPECT(tx[jss::TransactionType] == jss::OfferCreate);
+        BEAST_EXPECT(tx[jss::owner_funds] == "100");
+        BEAST_EXPECT(tx[jss::date] == ledger->header().closeTime.time_since_epoch().count());
+        BEAST_EXPECT((apiVersion > 1 ? jv[jss::hash] : tx[jss::hash]) == hash);
+        BEAST_EXPECT(jv[jss::meta][sfTransactionIndex.jsonName] == index);
+        BEAST_EXPECT(jv[jss::meta][sfTransactionResult.jsonName] == "tesSUCCESS");
+        auto const ctid = rpc::encodeCTID(
+            ledger->header().seq, index, env.app().getNetworkIDService().getNetworkID());
+        BEAST_EXPECT(ctid && jv[jss::ctid] == *ctid);
+        BEAST_EXPECT(jv[jss::ledger_hash] == to_string(ledger->header().hash));
+        BEAST_EXPECT(jv[jss::ledger_index] == ledger->header().seq);
+        BEAST_EXPECT(jv[jss::status] == "closed");
+        BEAST_EXPECT(jv[jss::engine_result] == "tesSUCCESS");
+        BEAST_EXPECT(jv[jss::engine_result_code] == 0);
+        BEAST_EXPECT(jv[jss::close_time_iso] == toStringIso(ledger->header().closeTime));
+    }
+
     void
     run() override
     {
@@ -2536,6 +2673,9 @@ public:
         testLedger();
         testTransactionsAPIv1();
         testTransactionsAPIv2();
+        testPubLedgerNoListeners();
+        testValidatedTransactionMessage(1);
+        testValidatedTransactionMessage(2);
         testManifests();
         testValidations(all - featureXRPFees - featureSmartEscrow);
         testValidations(all - featureSmartEscrow);
