@@ -2,9 +2,7 @@
 
 #include <xrpld/core/Config.h>
 
-#include <xrpl/basics/Log.h>
 #include <xrpl/beast/utility/Journal.h>
-#include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/CachedSLEs.h>
@@ -15,7 +13,7 @@
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/shamap/SHAMap.h>
 
-#include <exception>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -45,6 +43,7 @@ private:
     beast::Journal const j_;
     beast::Journal const perfJ_;
     CachedSLEs& cache_;
+    std::mutex mutable acceptMutex_;
     std::mutex mutable modifyMutex_;
     std::mutex mutable currentMutex_;
     std::shared_ptr<OpenView const> current_;
@@ -73,7 +72,7 @@ public:
      * Create a new open ledger object.
      *
      * @param ledger A closed ledger
-     * @param perfJournal journal for the per-call timing line of modify()
+     * @param perfJournal journal for the per-call timing lines of modify() and accept()
      */
     explicit OpenLedger(
         std::shared_ptr<Ledger const> const& ledger,
@@ -131,7 +130,8 @@ public:
      * Accept a new ledger.
      *
      * Thread safety:
-     *     Can be called concurrently from any thread.
+     *     Can be called concurrently from any thread;
+     *     calls run one at a time.
      *
      * Effects:
      *
@@ -141,7 +141,11 @@ public:
      *     depending on the value of `retriesFirst`.
      *
      *     The transactions in the current open view
-     *     are applied to the new open view.
+     *     are applied to the new open view: those of
+     *     a snapshot taken on entry without blocking
+     *     modify(), then, under the modify lock, those
+     *     added since the snapshot. Each group is applied
+     *     in key order before the retry passes.
      *
      *     The list of local transactions are applied
      *     to the new open view.
@@ -175,21 +179,70 @@ public:
 
 private:
     /**
-     * Algorithm for applying transactions.
-     *
-     * This has the retry logic and ordering semantics
-     * used for consensus and building the open ledger.
+     * Work counted by one accept() for its Perf `openaccept` line.
      */
-    template <class FwdRange>
+    struct AcceptCounts
+    {
+        // Open transactions already in the closed ledger.
+        std::size_t skipped = 0;
+        // Open transactions applied to the new open view.
+        std::size_t reapplied = 0;
+        // Open transactions deserialized to be applied.
+        std::size_t deserialized = 0;
+        // Local transactions passed to TxQ::apply.
+        std::size_t localsApplied = 0;
+        // Local transactions not passed to TxQ::apply.
+        std::size_t localsSkipped = 0;
+        // Transactions relayed to peers.
+        std::size_t relayed = 0;
+        // Transactions of the new open view deserialized by the relay loop.
+        std::size_t relayDeserialized = 0;
+        // Open transactions in the snapshot applied outside modifyMutex_.
+        std::size_t snapTxs = 0;
+        // Open transactions added after the snapshot, applied under modifyMutex_.
+        std::size_t deltaTxs = 0;
+    };
+
+    /**
+     * Apply each transaction of `from` that neither `check` nor `except` holds to `view`, in
+     * key order.
+     *
+     * A transaction `check` or `except` holds is skipped before it is deserialized. A
+     * retriable failure goes to `retries`.
+     */
     static void
-    apply(
+    applyOpenTxs(
         Application& app,
         OpenView& view,
         ReadView const& check,
-        FwdRange const& txs,
+        OpenView const& from,
+        OpenView const* except,
+        OrderedTxs& retries,
+        ApplyFlags flags,
+        beast::Journal j,
+        AcceptCounts& counts);
+
+    /**
+     * Retry `retries` against `view` in up to LEDGER_TOTAL_PASSES passes.
+     *
+     * This has the retry logic used for consensus and building the open ledger. Applied
+     * and failed transactions leave `retries`; the retriable ones stay.
+     */
+    static void
+    applyRetries(
+        Application& app,
+        OpenView& view,
         OrderedTxs& retries,
         ApplyFlags flags,
         beast::Journal j);
+
+    /**
+     * Relay each transaction of `view` the HashRouter has not relayed recently.
+     *
+     * A transaction is deserialized only when it is due for relay.
+     */
+    void
+    relay(Application& app, OpenView const& view, AcceptCounts& counts) const;
 
     enum class Result { Success, Failure, Retry };
 
@@ -205,69 +258,6 @@ private:
         ApplyFlags flags,
         beast::Journal j);
 };
-
-//------------------------------------------------------------------------------
-
-template <class FwdRange>
-void
-OpenLedger::apply(
-    Application& app,
-    OpenView& view,
-    ReadView const& check,
-    FwdRange const& txs,
-    OrderedTxs& retries,
-    ApplyFlags flags,
-    beast::Journal j)
-{
-    for (auto iter = txs.begin(); iter != txs.end(); ++iter)
-    {
-        try
-        {
-            // Dereferencing the iterator can throw since it may be transformed.
-            auto const tx = *iter;
-            auto const txId = tx->getTransactionID();
-            if (check.txExists(txId))
-                continue;
-            auto const result = applyOne(app, view, tx, true, flags, j);
-            if (result == Result::Retry)
-                retries.insert(tx);
-        }
-        catch (std::exception const& e)
-        {
-            JLOG(j.error()) << "OpenLedger::apply: Caught exception: " << e.what();
-        }
-    }
-    bool retry = true;
-    for (int pass = 0; pass < LEDGER_TOTAL_PASSES; ++pass)
-    {
-        int changes = 0;
-        auto iter = retries.begin();
-        while (iter != retries.end())
-        {
-            switch (applyOne(app, view, iter->second, retry, flags, j))
-            {
-                case Result::Success:
-                    ++changes;
-                    [[fallthrough]];
-                case Result::Failure:
-                    iter = retries.erase(iter);
-                    break;
-                case Result::Retry:
-                    ++iter;
-            }
-        }
-        // A non-retry pass made no changes
-        if (!changes && !retry)
-            return;
-        // Stop retriable passes
-        if (!changes || (pass >= LEDGER_RETRY_PASSES))
-            retry = false;
-    }
-
-    // If there are any transactions left, we must have
-    // tried them in at least one final pass
-    XRPL_ASSERT(retries.empty() || !retry, "xrpl::OpenLedger::apply : valid retries");
-}
 
 //------------------------------------------------------------------------------
 

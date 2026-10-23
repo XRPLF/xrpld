@@ -1,6 +1,7 @@
 #pragma once
 
 #include <xrpl/basics/ShardedCowMap.h>
+#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/ledger/RawView.h>
 #include <xrpl/ledger/ReadView.h>
@@ -14,6 +15,7 @@
 #include <xrpl/protocol/XRPAmount.h>
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -184,6 +186,25 @@ public:
      */
     void
     apply(TxsRawView& to) const;
+
+    /**
+     * Visit the transactions inserted into this view, in key order, without deserializing them.
+     *
+     * @param f called with each transaction's key and serialized form
+     */
+    void
+    visitTxs(std::function<void(key_type const&, Slice)> const& f) const;
+
+    /**
+     * Visit the transactions inserted into this view and not into `other`, in key order,
+     * without deserializing them.
+     *
+     * @param other the view whose transactions are left out
+     * @param f called with each transaction's key and serialized form
+     */
+    void
+    visitTxsNotIn(OpenView const& other, std::function<void(key_type const&, Slice)> const& f)
+        const;
 
     // ReadView
 

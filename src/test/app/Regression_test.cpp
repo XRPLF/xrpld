@@ -294,6 +294,8 @@ struct Regression_test : public beast::unit_test::Suite
 
         {
             auto const bobIndex = keylet::account(bob).key;
+            // Load bob's account into the SLE cache, so the read below finds it expired.
+            BEAST_EXPECT(env.le(keylet::account(bob)));
 
             auto const digest = [&] -> std::optional<UInt256> {
                 auto const& state = env.app().getLedgerMaster().getClosedLedger()->stateMap();

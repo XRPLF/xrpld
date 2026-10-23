@@ -279,6 +279,40 @@ class PerfJournal_test : public beast::unit_test::Suite
             BEAST_EXPECT(fl.at("txs") == "3");
         }
 
+        auto const openAccepts = events("openaccept");
+        if (BEAST_EXPECT(openAccepts.size() == 1))
+        {
+            auto const& fl = openAccepts.front();
+            if (BEAST_EXPECT(hasCounts(
+                    fl,
+                    {"seq",
+                     "txs",
+                     "skipped",
+                     "reapplied",
+                     "deserialized",
+                     "locals_applied",
+                     "locals_skipped",
+                     "relayed",
+                     "relay_deserialized",
+                     "snap_txs",
+                     "delta_txs",
+                     "snap_us",
+                     "lock_us",
+                     "under_lock_us",
+                     "relay_us",
+                     "total_us"})))
+            {
+                BEAST_EXPECT(fl.at("seq") == seq);
+                BEAST_EXPECT(fl.at("txs") == "3");
+                BEAST_EXPECT(fl.at("snap_txs") == "3");
+                BEAST_EXPECT(fl.at("delta_txs") == "0");
+                BEAST_EXPECT(fl.at("skipped") == "3");
+                BEAST_EXPECT(fl.at("reapplied") == "0");
+                BEAST_EXPECT(
+                    std::stoul(fl.at("locals_applied")) + std::stoul(fl.at("locals_skipped")) == 3);
+            }
+        }
+
         auto const closes = events("close");
         if (BEAST_EXPECT(closes.size() == 1))
         {

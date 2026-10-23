@@ -1,5 +1,6 @@
 #include <xrpl/ledger/OpenView.h>
 
+#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/contract.h>
 #include <xrpl/ledger/RawView.h>
@@ -15,6 +16,7 @@
 
 #include <cstddef>
 #include <format>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -115,6 +117,29 @@ OpenView::apply(TxsRawView& to) const
     items_.apply(to);
     for (auto const& item : txs_)
         to.rawTxInsert(item.first, item.second.txn, item.second.meta);
+}
+
+void
+OpenView::visitTxs(std::function<void(key_type const&, Slice)> const& f) const
+{
+    for (auto const& [key, data] : txs_)
+        f(key, data.txn->slice());
+}
+
+void
+OpenView::visitTxsNotIn(OpenView const& other, std::function<void(key_type const&, Slice)> const& f)
+    const
+{
+    // Both maps are in key order, so one merge walk finds the keys only this view holds.
+    auto theirs = other.txs_.begin();
+    for (auto const& [key, data] : txs_)
+    {
+        while (theirs != other.txs_.end() && theirs->first < key)
+            ++theirs;
+        if (theirs != other.txs_.end() && theirs->first == key)
+            continue;
+        f(key, data.txn->slice());
+    }
 }
 
 //---
