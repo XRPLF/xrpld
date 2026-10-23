@@ -67,6 +67,8 @@ bool
 OpenLedger::modify(ModifyType const& f)
 {
     auto const start = std::chrono::steady_clock::now();
+    // Declared before the locks so the replaced view is freed after both are released.
+    std::shared_ptr<OpenView const> previous;
     std::scoped_lock const lock1(modifyMutex_);
     auto const lockUs = perf::elapsedUs(start);
     auto const baseTxs = current_->txCount();
@@ -79,7 +81,7 @@ OpenLedger::modify(ModifyType const& f)
     if (changed)
     {
         std::scoped_lock const lock2(currentMutex_);
-        current_ = std::move(next);
+        previous = std::exchange(current_, std::move(next));
     }
     JLOG(perfJ_.info()) << "modify lock_us=" << lockUs << " copy_us=" << copyUs << " f_us=" << fUs
                         << " base_txs=" << baseTxs << " changed=" << (changed ? 1 : 0);
@@ -106,6 +108,8 @@ OpenLedger::accept(
         using Empty = std::vector<std::shared_ptr<STTx const>>;
         apply(app, *next, *ledger, Empty{}, retries, flags, j_);
     }
+    // Declared before the locks so the replaced view is freed after both are released.
+    std::shared_ptr<OpenView const> previous;
     // Block calls to modify, otherwise
     // new tx going into the open ledger
     // would get lost.
@@ -168,7 +172,7 @@ OpenLedger::accept(
 
     // Switch to the new open view
     std::scoped_lock const lock2(currentMutex_);
-    current_ = std::move(next);
+    previous = std::exchange(current_, std::move(next));
 }
 
 //------------------------------------------------------------------------------
