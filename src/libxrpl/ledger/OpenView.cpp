@@ -13,14 +13,11 @@
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/XRPAmount.h>
 
-#include <boost/container/pmr/monotonic_buffer_resource.hpp>
-
 #include <cstddef>
 #include <format>
 #include <memory>
 #include <optional>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 
 namespace xrpl {
@@ -79,9 +76,7 @@ public:
 OpenView::OpenView(OpenView const& rhs)
     : ReadView(rhs)
     , TxsRawView(rhs)
-    , monotonicResource_{std::make_unique<boost::container::pmr::monotonic_buffer_resource>(
-          kInitialBufferSize),}
-    , txs_{rhs.txs_, monotonicResource_.get()}
+    , txs_{rhs.txs_}
     , rules_{rhs.rules_}
     , header_{rhs.header_}
     , base_{rhs.base_}
@@ -90,14 +85,7 @@ OpenView::OpenView(OpenView const& rhs)
     , open_{rhs.open_} {};
 
 OpenView::OpenView(OpenLedgerT, ReadView const* base, Rules rules, std::shared_ptr<void const> hold)
-    : monotonicResource_{
-          std::make_unique<boost::container::pmr::monotonic_buffer_resource>(kInitialBufferSize),
-      }
-    , txs_{monotonicResource_.get()}
-    , rules_(std::move(rules))
-    , header_(base->header())
-    , base_(base)
-    , hold_(std::move(hold))
+    : rules_(std::move(rules)), header_(base->header()), base_(base), hold_(std::move(hold))
 {
     header_.validated = false;
     header_.accepted = false;
@@ -107,11 +95,7 @@ OpenView::OpenView(OpenLedgerT, ReadView const* base, Rules rules, std::shared_p
 }
 
 OpenView::OpenView(ReadView const* base, std::shared_ptr<void const> hold)
-    : monotonicResource_{
-          std::make_unique<boost::container::pmr::monotonic_buffer_resource>(kInitialBufferSize),
-      }
-    , txs_{monotonicResource_.get()}
-    , rules_(base->rules())
+    : rules_(base->rules())
     , header_(base->header())
     , base_(base)
     , hold_(std::move(hold))
@@ -264,8 +248,7 @@ OpenView::rawTxInsert(
     std::shared_ptr<Serializer const> const& txn,
     std::shared_ptr<Serializer const> const& metaData)
 {
-    auto const result = txs_.emplace(
-        std::piecewise_construct, std::forward_as_tuple(key), std::forward_as_tuple(txn, metaData));
+    auto const result = txs_.try_emplace(key, txn, metaData);
     if (!result.second)
         Throw<std::logic_error>(std::format("rawTxInsert: duplicate TX id: {}", to_string(key)));
 }

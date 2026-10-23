@@ -1,6 +1,6 @@
 #pragma once
 
-#include <xrpl/basics/ByteUtilities.h>
+#include <xrpl/basics/ShardedCowMap.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/ledger/RawView.h>
 #include <xrpl/ledger/ReadView.h>
@@ -13,12 +13,7 @@
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/XRPAmount.h>
 
-#include <boost/container/pmr/monotonic_buffer_resource.hpp>
-#include <boost/container/pmr/polymorphic_allocator.hpp>
-
 #include <cstddef>
-#include <functional>
-#include <map>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -58,11 +53,6 @@ inline constexpr struct BatchViewT
 class OpenView final : public ReadView, public TxsRawView
 {
 private:
-    // Initial size for the monotonic_buffer_resource used for allocations
-    // The size was chosen from the old `qalloc` code (which this replaces).
-    // It is unclear how the size initially chosen in qalloc.
-    static constexpr size_t kInitialBufferSize = kilobytes(256);
-
     class TxsIterImpl;
 
     struct TxData
@@ -70,7 +60,7 @@ private:
         std::shared_ptr<Serializer const> txn;
         std::shared_ptr<Serializer const> meta;
 
-        // Constructor needed for emplacement in std::map
+        // Constructor needed for emplacement in the map
         TxData(
             std::shared_ptr<Serializer const> const& txn,
             std::shared_ptr<Serializer const> const& meta)
@@ -79,18 +69,9 @@ private:
         }
     };
 
-    // List of tx, key order
-    // Use boost::pmr functionality instead of std::pmr
-    // functions b/c clang does not support pmr yet (as-of 9/2020)
-    using TxsMap = std::map<
-        key_type,
-        TxData,
-        std::less<>,
-        boost::container::pmr::polymorphic_allocator<std::pair<key_type const, TxData>>>;
+    // List of tx, key order. Copies share unchanged shards.
+    using TxsMap = ShardedCowMap<key_type, TxData>;
 
-    // monotonic_resource_ must outlive `items_`. Make a pointer so it may be
-    // easily moved.
-    std::unique_ptr<boost::container::pmr::monotonic_buffer_resource> monotonicResource_;
     TxsMap txs_;
     Rules rules_;
     LedgerHeader header_;
