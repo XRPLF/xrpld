@@ -186,6 +186,7 @@ consensusPerfLine(std::uint32_t seq, ConsensusRoundStats const& stats)
     ss << "consensus seq=" << seq << " open_ms=" << stats.openTime.count()
        << " establish_ms=" << stats.establishTime.count()
        << " ticks_in_establish=" << stats.establishTicks
+       << " avalanche_rounds=" << stats.avalancheRounds
        << " position_updates=" << stats.positionUpdates
        << " peer_positions_at_accept=" << stats.peerPositions
        << " proposers_prev=" << stats.prevProposers << " converge_pct=" << stats.convergePercent

@@ -186,10 +186,22 @@ public:
      *        through or 90%.
      * @param proposing Whether we are proposing to our peers in this round.
      * @param p Consensus parameters controlling thresholds for voting
+     * @param newRound Whether a new avalanche round started. Only a new
+     *        round counts toward the rounds a vote or an avalanche state has
+     *        lasted; otherwise the vote is recomputed at the current state.
      * @return Whether our vote changed
      */
     bool
-    updateVote(int percentTime, bool proposing, ConsensusParms const& p);
+    updateVote(int percentTime, bool proposing, ConsensusParms const& p, bool newRound = true);
+
+    /**
+     * The avalanche state that sets the agreement this dispute requires.
+     */
+    [[nodiscard]] ConsensusParms::AvalancheState
+    avalancheState() const
+    {
+        return avalancheState_;
+    }
 
     /**
      * JSON representation of dispute, used for debugging
@@ -285,7 +297,11 @@ DisputedTx<Tx, NodeId>::unVote(NodeId const& peer)
 
 template <class Tx, class NodeId>
 bool
-DisputedTx<Tx, NodeId>::updateVote(int percentTime, bool proposing, ConsensusParms const& p)
+DisputedTx<Tx, NodeId>::updateVote(
+    int percentTime,
+    bool proposing,
+    ConsensusParms const& p,
+    bool newRound)
 {
     if (ourVote_ && (nays_ == 0))
         return false;
@@ -302,8 +318,9 @@ DisputedTx<Tx, NodeId>::updateVote(int percentTime, bool proposing, ConsensusPar
     // to the next.
     // Proposing or not, we need to keep track of which state we've reached so
     // we can determine if the vote has stalled.
-    auto const [requiredPct, newState] =
-        getNeededWeight(p, avalancheState_, percentTime, ++avalancheCounter_, p.avMinRounds);
+    auto const [requiredPct, newState] = newRound
+        ? getNeededWeight(p, avalancheState_, percentTime, ++avalancheCounter_, p.avMinRounds)
+        : getNeededWeight(p, avalancheState_, percentTime, 0, p.avMinRounds + 1);
     if (newState)
     {
         avalancheState_ = *newState;
@@ -326,7 +343,8 @@ DisputedTx<Tx, NodeId>::updateVote(int percentTime, bool proposing, ConsensusPar
 
     if (newPosition == ourVote_)
     {
-        ++currentVoteCounter_;
+        if (newRound)
+            ++currentVoteCounter_;
         JLOG(j_.info()) << "No change (" << (ourVote_ ? "YES" : "NO") << ") on " << tx_.id()
                         << " : weight " << weight << ", percent " << percentTime
                         << ", round(s) with this vote: " << currentVoteCounter_;

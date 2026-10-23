@@ -350,6 +350,8 @@ struct ConsensusRoundStats
     std::chrono::milliseconds establishTime{};
     // Number of establish phase checks.
     std::size_t establishTicks = 0;
+    // Avalanche rounds completed in establish.
+    std::size_t avalancheRounds = 0;
     // Number of positions we proposed after our initial one.
     std::size_t positionUpdates = 0;
     // Peer positions held at accept.

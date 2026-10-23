@@ -2,6 +2,7 @@
 #include <xrpl/consensus/ConsensusCheckThrottle.h>
 #include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/consensus/ConsensusTypes.h>
+#include <xrpl/consensus/DisputedTx.h>
 
 #include <csf/Peer.h>
 #include <csf/PeerGroup.h>
@@ -663,6 +664,76 @@ TEST(ConsensusTimingTest, behind_observer_catches_up)
     EXPECT_GE(majoritySeq, Ledger::Seq{10});
     for (Peer const* p : minority)
         EXPECT_GE(p->fullyValidatedLedger.seq() + Ledger::Seq{1}, majoritySeq) << p->id;
+}
+
+// A dispute's required agreement rises with avalanche rounds: two rounds at
+// 50 percent, then 65, then 70, then 95; checks between rounds keep it.
+TEST(ConsensusTimingTest, avalanche_thresholds_by_round)
+{
+    using Dispute = DisputedTx<csf::Tx, csf::PeerID>;
+    ConsensusParms const p{};
+    Dispute dispute{csf::Tx{1}, true, 10, beast::Journal{beast::Journal::getNullSink()}};
+    // Nine of ten peers vote yes: 90 percent support with our vote.
+    for (std::uint32_t i = 0; i < 10; ++i)
+        (void)dispute.setVote(csf::PeerID{i}, i != 0);
+
+    std::vector<std::size_t> required;
+    for (std::size_t round = 1; round <= 9; ++round)
+    {
+        (void)dispute.updateVote(avalanchePercent(round, p), true, p, true);
+        // Checks between rounds do not move the state.
+        for (int check = 0; check < 5; ++check)
+            (void)dispute.updateVote(avalanchePercent(round, p), true, p, false);
+        required.push_back(p.avalancheCutoffs.at(dispute.avalancheState()).consensusPct);
+    }
+    EXPECT_EQ(required, (std::vector<std::size_t>{50, 65, 65, 70, 70, 70, 70, 95, 95}));
+}
+
+// A disputed transaction that four of seven validators hold, where the other
+// three only trust each other: the four drop it once the avalanche round
+// raises the threshold to 65 percent, without waiting on the clock.
+TEST(ConsensusTimingTest, dispute_resolves_by_round)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    Sim sim;
+    PeerGroup holders = sim.createGroup(4);
+    PeerGroup island = sim.createGroup(3);
+    PeerGroup network = holders + island;
+    holders.trust(network);
+    island.trust(island);
+    network.connect(network, 20ms);
+    RoundLog log;
+    sim.collectors.add(log);
+
+    // Rounds without a dispute set the previous round's proposers.
+    sim.run(3);
+    for (Peer* p : holders)
+        p->openTxs.insert(Tx{42});
+    sim.run(1);
+    recordTiming(log, network);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    EXPECT_TRUE(log.identicalValidatedLedgers());
+    for (Peer const* p : holders)
+    {
+        auto const fields = parseConsensusLine(p->consensusLines.back());
+        SCOPED_TRACE(p->consensusLines.back());
+        EXPECT_EQ(fields.at("establish_ended_by"), "consensus");
+        // Round 1 at the first check; round 2 when avRoundTimeout passes and
+        // 65 percent drops the transaction; round 3 when the holders' new
+        // proposals raise the median proposal sequence.
+        EXPECT_EQ(asInt(fields, "avalanche_rounds"), 3);
+        EXPECT_EQ(fields.at("avalanche"), "mid");
+        EXPECT_EQ(asInt(fields, "avalanche_pct"), 65);
+        EXPECT_EQ(asInt(fields, "position_updates"), 1);
+        // The clock-driven threshold reached 65 percent only after 2500 ms.
+        EXPECT_LT(asInt(fields, "establish_ms"), 1500);
+        EXPECT_FALSE(p->lastClosedLedger.txs().contains(Tx{42}));
+    }
+    auto const ends = establishEnds(network);
+    EXPECT_EQ(ends.count("stalled") + ends.count("expired"), 0u);
 }
 
 }  // namespace xrpl::test
