@@ -1453,7 +1453,8 @@ Consensus<Adaptor>::phaseEstablish(std::unique_ptr<std::stringstream> const& clo
     result_->roundTime.tick(clock_.now());
     result_->proposers = currPeerPositions_.size();
 
-    // Give everyone a chance to take an initial position, unless they have
+    // Give everyone a chance to take an initial position, unless every
+    // previous proposer already has one (see minConsensusWaived)
     if (result_->roundTime.read() < parms.ledgerMinConsensus && !minConsensusWaived())
     {
         CLOG(clog) << "ledgerMIN_CONSENSUS not reached: " << parms.ledgerMinConsensus.count()

@@ -318,6 +318,8 @@ DisputedTx<Tx, NodeId>::updateVote(
     // to the next.
     // Proposing or not, we need to keep track of which state we've reached so
     // we can determine if the vote has stalled.
+    // Between rounds, 0 rounds against a minimum of avMinRounds + 1 returns the
+    // current state's threshold with no state transition.
     auto const [requiredPct, newState] = newRound
         ? getNeededWeight(p, avalancheState_, percentTime, ++avalancheCounter_, p.avMinRounds)
         : getNeededWeight(p, avalancheState_, percentTime, 0, p.avMinRounds + 1);
