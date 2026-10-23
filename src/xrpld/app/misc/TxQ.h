@@ -496,17 +496,48 @@ private:
         }
 
         /**
-         * Updates fee metrics based on the transactions in the ReadView
+         * The fee levels paid by the transactions of a closed ledger.
+         */
+        struct LedgerFeeLevels
+        {
+            /**
+             * Fee level of each transaction whose level could be computed,
+             * ascending.
+             */
+            std::vector<FeeLevel64> sorted;
+            /**
+             * Every transaction in the ledger, including those left out of
+             * `sorted`.
+             */
+            std::size_t txCount = 0;
+        };
+
+        /**
+         * Compute the fee level of each transaction in `view` from the
+         * transaction alone, without its metadata. Reads no FeeMetrics state.
+         *
+         * @param view View of the LCL that was just closed or received.
+         * @param j Journal for transactions whose level cannot be computed.
+         */
+        static LedgerFeeLevels
+        collect(ReadView const& view, beast::Journal j);
+
+        /**
+         * Updates fee metrics from the fee levels of a closed ledger
          * for use in fee escalation calculations.
          *
-         * @param app Xrpld Application object.
-         * @param view View of the LCL that was just closed or received.
+         * @param levels Fee levels from collect().
+         * @param seq Sequence of the ledger the levels came from.
          * @param timeLeap Indicates that xrpld is under load so fees
          * should grow faster.
          * @param setup Customization params.
          */
         std::size_t
-        update(Application& app, ReadView const& view, bool timeLeap, TxQ::Setup const& setup);
+        update(
+            LedgerFeeLevels const& levels,
+            LedgerIndex seq,
+            bool timeLeap,
+            TxQ::Setup const& setup);
 
         /**
          * Snapshot of the externally relevant FeeMetrics

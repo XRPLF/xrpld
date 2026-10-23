@@ -8,7 +8,9 @@
 #include <xrpl/protocol/Keylet.h>
 #include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STTx.h>
 
+#include <functional>
 #include <optional>
 #include <unordered_set>
 
@@ -34,6 +36,13 @@ auto
 ReadView::SlesType::upperBound(key_type const& key) const -> Iterator
 {
     return Iterator(view_, view_->slesUpperBound(key));
+}
+
+void
+ReadView::forEachTx(std::function<void(STTx const&)> const& f) const
+{
+    for (auto const& [tx, meta] : txs)
+        f(*tx);
 }
 
 ReadView::TxsType::TxsType(ReadView const& view) : ReadViewFwdRange(view)

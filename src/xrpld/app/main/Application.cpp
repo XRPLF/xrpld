@@ -1619,6 +1619,8 @@ ApplicationImp::run()
     inboundTransactions_->stop();
     inboundLedgers_->stop();
     ledgerCleaner_->stop();
+    // Jobs are stopped, so no write job remains to store deferred nodes.
+    nodeStore_->writeDeferred();
     nodeStore_->stop();
     perfLog_->stop();
 

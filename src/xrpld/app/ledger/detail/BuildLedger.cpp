@@ -15,7 +15,9 @@
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/entries/FeeSettingsEntry.h>
+#include <xrpl/nodestore/Database.h>
 #include <xrpl/nodestore/NodeObject.h>
+#include <xrpl/nodestore/Types.h>
 #include <xrpl/protocol/Indexes.h>  // IWYU pragma: keep
 #include <xrpl/protocol/LedgerHeader.h>
 #include <xrpl/protocol/Protocol.h>
@@ -37,74 +39,10 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace xrpl {
-
-/* Generic buildLedgerImpl that dispatches to ApplyTxs invocable with signature
-    void(OpenView&, std::shared_ptr<Ledger> const&)
-   It is responsible for adding transactions to the open view to generate the
-   new ledger. It is generic since the mechanics differ for consensus
-   generated ledgers versus replayed ledgers.
-*/
-template <class ApplyTxs>
-std::shared_ptr<Ledger>
-buildLedgerImpl(
-    std::shared_ptr<Ledger const> const& parent,
-    NetClock::time_point closeTime,
-    bool const closeTimeCorrect,
-    NetClock::duration closeResolution,
-    Application& app,
-    beast::Journal j,
-    ApplyTxs&& applyTxs)
-{
-    auto built = std::make_shared<Ledger>(*parent, closeTime);
-
-    if (built->isFlagLedger())
-    {
-        built->updateNegativeUNL();
-    }
-
-    // Set up to write SHAMap changes to our database,
-    //   perform updates, extract changes
-
-    {
-        OpenView accum(&*built);
-        XRPL_ASSERT(!accum.open(), "xrpl::buildLedgerImpl : valid ledger state");
-        applyTxs(accum, built);
-        accum.apply(*built);
-    }
-
-    built->updateSkipList();
-    {
-        // Write the final version of all modified SHAMap
-        // nodes to the node store to preserve the new LCL
-
-        int const asf = built->stateMap().flushDirty(NodeObjectType::AccountNode);
-        int const tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode);
-        JLOG(j.debug()) << "Flushed " << asf << " accounts and " << tmf << " transaction nodes";
-    }
-    built->unshare();
-
-    // Accept ledger
-    XRPL_ASSERT(
-        built->header().seq < kXrpLedgerEarliestFees || FeeSettingsEntryR(*built),
-        "xrpl::buildLedgerImpl : valid ledger fees");
-    // The invariant: a ledger this function returns has both maps immutable, which is what
-    // setAccepted() reports on (see Ledger::setImmutable()). Nothing downstream re-checks it.
-    //
-    // logicError() rather than UNREACHABLE(): the consensus caller acts on this ledger straight
-    // away, so the stop has to name this site in every build rather than only where assertions
-    // are on. See RCLConsensus::Adaptor::buildLCL().
-    if (!built->setAccepted(closeTime, closeResolution, closeTimeCorrect))
-    {
-        // LCOV_EXCL_START
-        logicError("buildLedgerImpl: accepted ledger map is invalid");
-        // LCOV_EXCL_STOP
-    }
-
-    return built;
-}
 
 namespace {
 
@@ -135,6 +73,98 @@ parallelApplyWorkers()
     }();
     return kWorkers;
 }
+
+}  // namespace
+
+/* Generic buildLedgerImpl that dispatches to ApplyTxs invocable with signature
+    void(OpenView&, std::shared_ptr<Ledger> const&)
+   It is responsible for adding transactions to the open view to generate the
+   new ledger. It is generic since the mechanics differ for consensus
+   generated ledgers versus replayed ledgers.
+*/
+template <class ApplyTxs>
+std::shared_ptr<Ledger>
+buildLedgerImpl(
+    std::shared_ptr<Ledger const> const& parent,
+    NetClock::time_point closeTime,
+    bool const closeTimeCorrect,
+    NetClock::duration closeResolution,
+    Application& app,
+    beast::Journal j,
+    BuildLedgerTimes* times,
+    bool deferNodeWrites,
+    ApplyTxs&& applyTxs)
+{
+    auto built = std::make_shared<Ledger>(*parent, closeTime);
+
+    if (built->isFlagLedger())
+    {
+        built->updateNegativeUNL();
+    }
+
+    // Set up to write SHAMap changes to our database,
+    //   perform updates, extract changes
+
+    {
+        OpenView accum(&*built);
+        XRPL_ASSERT(!accum.open(), "xrpl::buildLedgerImpl : valid ledger state");
+        applyTxs(accum, built);
+        auto const applyStart = std::chrono::steady_clock::now();
+        accum.apply(*built);
+        if (times)
+            times->accumApplyUs = perf::elapsedUs(applyStart);
+    }
+
+    built->updateSkipList();
+    {
+        // Write the final version of all modified SHAMap
+        // nodes to the node store to preserve the new LCL
+        auto const flushStart = std::chrono::steady_clock::now();
+        int asf = 0;
+        int tmf = 0;
+        if (deferNodeWrites)
+        {
+            // Hashes as below; the nodes are fetchable at once and reach the
+            // backend when the caller runs NodeStore::Database::writeDeferred().
+            node_store::Batch nodes;
+            // The root's subtrees hash on the parallel-apply workers.
+            auto const workers = parallelApplyEnabled() ? parallelApplyWorkers() : 1u;
+            asf = built->stateMap().flushDirty(NodeObjectType::AccountNode, nodes, workers);
+            tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode, nodes, workers);
+            app.getNodeStore().storeDeferred(std::move(nodes), built->header().seq);
+        }
+        else
+        {
+            asf = built->stateMap().flushDirty(NodeObjectType::AccountNode);
+            tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode);
+        }
+        if (times)
+            times->flushUs = perf::elapsedUs(flushStart);
+        JLOG(j.debug()) << "Flushed " << asf << " accounts and " << tmf << " transaction nodes";
+    }
+    built->unshare();
+
+    // Accept ledger
+    XRPL_ASSERT(
+        built->header().seq < kXrpLedgerEarliestFees || FeeSettingsEntryR(*built),
+        "xrpl::buildLedgerImpl : valid ledger fees");
+    // The invariant: a ledger this function returns has both maps immutable, which is what
+    // setAccepted() reports on (see Ledger::setImmutable()). Nothing downstream re-checks it.
+    //
+    // logicError() rather than UNREACHABLE(): the consensus caller acts on this ledger straight
+    // away, so the stop has to name this site in every build rather than only where assertions
+    // are on. See RCLConsensus::Adaptor::buildLCL().
+    if (!built->setAccepted(closeTime, closeResolution, closeTimeCorrect))
+    {
+        // LCOV_EXCL_START
+        logicError("buildLedgerImpl: accepted ledger map is invalid");
+        // LCOV_EXCL_STOP
+    }
+
+    return built;
+}
+
+namespace {
 
 /**
  * What a scheduled first pass did.
@@ -357,7 +387,8 @@ buildLedger(
     Application& app,
     CanonicalTXSet& txns,
     std::set<TxID>& failedTxns,
-    beast::Journal j)
+    beast::Journal j,
+    BuildLedgerTimes* times)
 {
     JLOG(j.debug()) << "Report: Transaction Set = " << txns.key() << ", close "
                     << closeTime.time_since_epoch().count()
@@ -370,6 +401,8 @@ buildLedger(
         closeResolution,
         app,
         j,
+        times,
+        true,
         [&](OpenView& accum, std::shared_ptr<Ledger> const& built) {
             JLOG(j.debug()) << "Attempting to apply " << txns.size() << " transactions";
 
@@ -397,7 +430,8 @@ buildLedger(
     LedgerReplay const& replayData,
     ApplyFlags applyFlags,
     Application& app,
-    beast::Journal j)
+    beast::Journal j,
+    BuildLedgerTimes* times)
 {
     auto const& replayLedger = replayData.replay();
 
@@ -410,6 +444,8 @@ buildLedger(
         replayLedger->header().closeTimeResolution,
         app,
         j,
+        times,
+        false,
         [&](OpenView& accum, std::shared_ptr<Ledger> const& built) {
             for (auto& tx : replayData.orderedTxns())
             {

@@ -11,6 +11,7 @@
 #include <xrpl/basics/safe_cast.h>
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/nodestore/NodeObject.h>
+#include <xrpl/nodestore/Types.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/shamap/Family.h>
 #include <xrpl/shamap/SHAMapAccountStateLeafNode.h>
@@ -26,14 +27,19 @@
 
 #include <boost/smart_ptr/intrusive_ptr.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <memory>
+#include <mutex>
 #include <stack>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -909,7 +915,7 @@ SHAMap::fetchRoot(SHAMapHash const& hash, SHAMapSyncFilter const* filter)
  *       first call SHAMapTreeNode::unshare().
  */
 SHAMapTreeNodePtr
-SHAMap::writeNode(NodeObjectType t, SHAMapTreeNodePtr node) const
+SHAMap::writeNode(NodeObjectType t, SHAMapTreeNodePtr node, node_store::Batch* deferred) const
 {
     XRPL_ASSERT(node->cowid() == 0, "xrpl::SHAMap::writeNode : valid input node");
     XRPL_ASSERT(backed_, "xrpl::SHAMap::writeNode : is backed");
@@ -918,7 +924,15 @@ SHAMap::writeNode(NodeObjectType t, SHAMapTreeNodePtr node) const
 
     Serializer s;
     node->serializeWithPrefix(s);
-    f_.db().store(t, std::move(s.modData()), node->getHash().asUInt256(), ledgerSeq());
+    if (deferred != nullptr)
+    {
+        deferred->push_back(
+            NodeObject::createObject(t, std::move(s.modData()), node->getHash().asUInt256()));
+    }
+    else
+    {
+        f_.db().store(t, std::move(s.modData()), node->getHash().asUInt256(), ledgerSeq());
+    }
     return node;
 }
 
@@ -957,35 +971,19 @@ SHAMap::flushDirty(NodeObjectType t)
 }
 
 int
-SHAMap::walkSubTree(bool doWrite, NodeObjectType t)
+SHAMap::flushDirty(NodeObjectType t, node_store::Batch& deferred, unsigned workers)
 {
-    XRPL_ASSERT(!doWrite || backed_, "xrpl::SHAMap::walkSubTree : valid input");
+    return walkSubTree(backed_, t, &deferred, workers);
+}
 
-    int flushed = 0;
-
-    if (!root_ || (root_->cowid() == 0))
-        return flushed;
-
-    if (root_->isLeaf())
-    {  // special case -- root_ is leaf
-        root_ = preFlushNode(std::move(root_));
-        root_->updateHash();
-        root_->unshare();
-
-        if (doWrite)
-            root_ = writeNode(t, std::move(root_));
-
-        return 1;
-    }
-
-    auto node = intr_ptr::staticPointerCast<SHAMapInnerNode>(root_);
-
-    if (node->isEmpty())
-    {  // replace empty root with a new empty root
-        root_ = intr_ptr::makeShared<SHAMapInnerNode>(0);
-        return 1;
-    }
-
+intr_ptr::SharedPtr<SHAMapInnerNode>
+SHAMap::flushInner(
+    intr_ptr::SharedPtr<SHAMapInnerNode> node,
+    bool doWrite,
+    NodeObjectType t,
+    node_store::Batch* deferred,
+    int& flushed) const
+{
     // Stack of {parent,index,child} pointers representing
     // inner nodes we are in the process of flushing
     using StackEntry = std::pair<intr_ptr::SharedPtr<SHAMapInnerNode>, unsigned int>;
@@ -1032,13 +1030,13 @@ SHAMap::walkSubTree(bool doWrite, NodeObjectType t)
 
                         XRPL_ASSERT(
                             node->cowid() == cowid_,
-                            "xrpl::SHAMap::walkSubTree : node cowid do "
+                            "xrpl::SHAMap::flushInner : node cowid do "
                             "match");
                         child->updateHash();
                         child->unshare();
 
                         if (doWrite)
-                            child = writeNode(t, std::move(child));
+                            child = writeNode(t, std::move(child), deferred);
 
                         node->shareChild(branch, child);
                     }
@@ -1053,7 +1051,10 @@ SHAMap::walkSubTree(bool doWrite, NodeObjectType t)
         node->unshare();
 
         if (doWrite)
-            node = intr_ptr::staticPointerCast<SHAMapInnerNode>(writeNode(t, std::move(node)));
+        {
+            node = intr_ptr::staticPointerCast<SHAMapInnerNode>(
+                writeNode(t, std::move(node), deferred));
+        }
 
         ++flushed;
 
@@ -1065,7 +1066,7 @@ SHAMap::walkSubTree(bool doWrite, NodeObjectType t)
         stack.pop();
 
         // Hook this inner node to its parent
-        XRPL_ASSERT(parent->cowid() == cowid_, "xrpl::SHAMap::walkSubTree : parent cowid do match");
+        XRPL_ASSERT(parent->cowid() == cowid_, "xrpl::SHAMap::flushInner : parent cowid do match");
         parent->shareChild(pos, node);
 
         // Continue with parent's next child, if any
@@ -1073,10 +1074,159 @@ SHAMap::walkSubTree(bool doWrite, NodeObjectType t)
         ++pos;
     }
 
+    return node;
+}
+
+int
+SHAMap::walkSubTree(bool doWrite, NodeObjectType t, node_store::Batch* deferred, unsigned workers)
+{
+    XRPL_ASSERT(!doWrite || backed_, "xrpl::SHAMap::walkSubTree : valid input");
+
+    int flushed = 0;
+
+    if (!root_ || (root_->cowid() == 0))
+        return flushed;
+
+    if (root_->isLeaf())
+    {  // special case -- root_ is leaf
+        root_ = preFlushNode(std::move(root_));
+        root_->updateHash();
+        root_->unshare();
+
+        if (doWrite)
+            root_ = writeNode(t, std::move(root_), deferred);
+
+        return 1;
+    }
+
+    auto node = intr_ptr::staticPointerCast<SHAMapInnerNode>(root_);
+
+    if (node->isEmpty())
+    {  // replace empty root with a new empty root
+        root_ = intr_ptr::makeShared<SHAMapInnerNode>(0);
+        return 1;
+    }
+
+    // The root's subtrees share no nodes, so they flush on separate threads.
+    // Each subtree collects into its own batch, so only a flush that stores
+    // nothing (deferred or unwritten) takes this path.
+    if (workers > 1 && (deferred != nullptr || !doWrite))
+    {
+        if (auto root = flushRootParallel(node, doWrite, t, deferred, workers, flushed))
+        {
+            root_ = std::move(root);
+            return flushed;
+        }
+    }
+
     // Last inner node is the new root_
-    root_ = std::move(node);
+    root_ = flushInner(std::move(node), doWrite, t, deferred, flushed);
 
     return flushed;
+}
+
+intr_ptr::SharedPtr<SHAMapInnerNode>
+SHAMap::flushRootParallel(
+    intr_ptr::SharedPtr<SHAMapInnerNode> root,
+    bool doWrite,
+    NodeObjectType t,
+    node_store::Batch* deferred,
+    unsigned workers,
+    int& flushed) const
+{
+    struct Subtree
+    {
+        unsigned branch = 0;
+        SHAMapTreeNodePtr child;
+        node_store::Batch batch;
+        int flushed = 0;
+    };
+    std::vector<Subtree> subtrees;
+    for (unsigned branch = 0; branch < kBranchFactor; ++branch)
+    {
+        if (root->isEmptyBranch(branch))
+            continue;
+        auto child = root->getChild(branch);
+        if (child && (child->cowid() != 0))
+            subtrees.push_back({.branch = branch, .child = std::move(child)});
+    }
+    if (subtrees.size() < 2)
+        return {};
+
+    root = preFlushNode(std::move(root));
+
+    auto flushOne = [&](Subtree& sub) {
+        auto child = preFlushNode(std::move(sub.child));
+        auto* const batch = (deferred != nullptr) ? &sub.batch : nullptr;
+        if (child->isInner())
+        {
+            sub.child = flushInner(
+                intr_ptr::staticPointerCast<SHAMapInnerNode>(child),
+                doWrite,
+                t,
+                batch,
+                sub.flushed);
+            return;
+        }
+        ++sub.flushed;
+        child->updateHash();
+        child->unshare();
+        if (doWrite)
+            child = writeNode(t, std::move(child), batch);
+        sub.child = std::move(child);
+    };
+
+    std::atomic<std::size_t> next{0};
+    std::mutex errorMutex;
+    std::exception_ptr error;
+    auto work = [&] {
+        for (auto i = next++; i < subtrees.size(); i = next++)
+        {
+            try
+            {
+                flushOne(subtrees[i]);
+            }
+            catch (...)
+            {
+                std::scoped_lock const lock(errorMutex);
+                if (!error)
+                    error = std::current_exception();
+            }
+        }
+    };
+    auto const threads = std::min<std::size_t>(workers, subtrees.size());
+    std::vector<std::thread> pool;
+    pool.reserve(threads - 1);
+    for (std::size_t i = 1; i < threads; ++i)
+        pool.emplace_back(work);
+    work();
+    for (auto& th : pool)
+        th.join();
+    if (error)
+        std::rethrow_exception(error);
+
+    for (auto& sub : subtrees)
+    {
+        root->shareChild(sub.branch, sub.child);
+        flushed += sub.flushed;
+        if (deferred != nullptr)
+        {
+            deferred->insert(
+                deferred->end(),
+                std::make_move_iterator(sub.batch.begin()),
+                std::make_move_iterator(sub.batch.end()));
+        }
+    }
+
+    root->updateHashDeep();
+    root->unshare();
+    if (doWrite)
+    {
+        root =
+            intr_ptr::staticPointerCast<SHAMapInnerNode>(writeNode(t, std::move(root), deferred));
+    }
+    ++flushed;
+    return root;
 }
 
 void

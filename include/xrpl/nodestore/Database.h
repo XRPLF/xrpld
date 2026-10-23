@@ -2,6 +2,7 @@
 
 #include <xrpl/basics/Blob.h>
 #include <xrpl/basics/TaggedCache.ipp>  // IWYU pragma: keep
+#include <xrpl/basics/UnorderedContainers.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/instrumentation.h>
@@ -9,9 +10,11 @@
 #include <xrpl/nodestore/Backend.h>
 #include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/nodestore/Scheduler.h>
+#include <xrpl/nodestore/Types.h>
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -99,6 +102,39 @@ public:
      */
     virtual void
     store(NodeObjectType type, Blob&& data, UInt256 const& hash, std::uint32_t ledgerSeq) = 0;
+
+    /**
+     * Make objects fetchable at once and leave their backend writes to
+     * writeDeferred().
+     *
+     * Until written, fetchNodeObject() and asyncFetch() return the objects
+     * from memory, ahead of any cache or backend lookup.
+     *
+     * @note This can be called concurrently.
+     * @param batch The objects to store.
+     * @param ledgerSeq The sequence of the ledger the objects belong to.
+     */
+    void
+    storeDeferred(Batch&& batch, std::uint32_t ledgerSeq);
+
+    /**
+     * Write every object deferred by storeDeferred() to the backend through
+     * store().
+     *
+     * When it returns, every object deferred before the call is in the
+     * backend: a concurrent call that took some of them first is waited for.
+     * Each object stays fetchable from memory until its write completes.
+     *
+     * @return The number of objects this call wrote.
+     */
+    std::size_t
+    writeDeferred();
+
+    /**
+     * Distinct objects deferred and not yet written.
+     */
+    [[nodiscard]] std::size_t
+    deferredCount() const;
 
     /**
      * Check if two ledgers are in the same database
@@ -265,6 +301,12 @@ protected:
         fetchDurationUs_ += duration;
     }
 
+    /**
+     * The deferred object with this hash, or nullptr if none is pending.
+     */
+    [[nodiscard]] std::shared_ptr<NodeObject>
+    fetchDeferred(UInt256 const& hash) const;
+
 private:
     std::atomic<std::uint64_t> storeCount_{0};
     std::atomic<std::uint64_t> storeSz_{0};
@@ -281,6 +323,20 @@ private:
         std::vector<
             std::pair<std::uint32_t, std::function<void(std::shared_ptr<NodeObject> const&)>>>>
         read_;
+
+    struct DeferredBatch
+    {
+        Batch objects;
+        std::uint32_t ledgerSeq;
+    };
+
+    // Objects from storeDeferred() not yet in the backend, by hash, and the
+    // batches still to write. deferredWriteMutex_ serializes writeDeferred().
+    mutable std::mutex deferredMutex_;
+    std::mutex deferredWriteMutex_;
+    HashMap<UInt256, std::shared_ptr<NodeObject>> deferred_;
+    std::vector<DeferredBatch> deferredQueue_;
+    std::atomic<std::size_t> deferredSize_{0};
 
     std::atomic<bool> readStopping_ = false;
     std::atomic<int> readThreads_ = 0;

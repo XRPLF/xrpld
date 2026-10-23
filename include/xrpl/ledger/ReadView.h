@@ -21,6 +21,7 @@
 #include <xrpl/protocol/STTx.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <unordered_set>
@@ -253,6 +254,16 @@ public:
      */
     [[nodiscard]] virtual TxType
     txRead(key_type const& key) const = 0;
+
+    /**
+     * Call `f` with each transaction in the tx map, in map order, without
+     * its metadata.
+     *
+     * The default reads each transaction through `txs`; a view that stores
+     * metadata beside the transaction overrides it to skip the metadata.
+     */
+    virtual void
+    forEachTx(std::function<void(STTx const&)> const& f) const;
 
     //
     // Memberspaces

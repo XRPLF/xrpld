@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -432,6 +433,17 @@ Ledger::deserializeTxPlusMeta(SHAMapItem const& item)
         result.second = std::make_shared<STObject const>(s, sfMetadata);
     }
     return result;
+}
+
+void
+Ledger::forEachTx(std::function<void(STTx const&)> const& f) const
+{
+    for (auto const& item : txMap_)
+    {
+        SerialIter sit(item.slice());
+        SerialIter txn(sit.getSlice(sit.getVLDataLength()));
+        f(STTx(txn));
+    }
 }
 
 //------------------------------------------------------------------------------

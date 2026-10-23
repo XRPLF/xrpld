@@ -1,0 +1,278 @@
+#include <test/jtx/Account.h>
+#include <test/jtx/Env.h>
+#include <test/jtx/envconfig.h>
+
+#include <xrpld/app/ledger/BuildLedger.h>
+#include <xrpld/app/ledger/LedgerMaster.h>
+#include <xrpld/app/misc/TxQ.h>
+#include <xrpld/core/Config.h>
+
+#include <xrpl/basics/base_uint.h>
+#include <xrpl/basics/chrono.h>
+#include <xrpl/beast/unit_test/suite.h>
+#include <xrpl/beast/xor_shift_engine.h>
+#include <xrpl/config/Constants.h>
+#include <xrpl/core/PerfLog.h>
+#include <xrpl/ledger/CanonicalTXSet.h>
+#include <xrpl/ledger/Ledger.h>
+#include <xrpl/nodestore/Database.h>
+#include <xrpl/nodestore/NodeObject.h>
+#include <xrpl/nodestore/Types.h>
+#include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/KeyType.h>
+#include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STAmount.h>
+#include <xrpl/protocol/STLedgerEntry.h>
+#include <xrpl/protocol/STTx.h>
+#include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/protocol_autogen/transactions/Payment.h>
+#include <xrpl/shamap/SHAMap.h>
+#include <xrpl/shamap/SHAMapItem.h>
+#include <xrpl/shamap/SHAMapTreeNode.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <iterator>
+#include <memory>
+#include <ostream>
+#include <random>
+#include <set>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace xrpl::test {
+
+/**
+ * Times the steps buildLedger and buildLCL run after the transactions apply,
+ * over a ledger of kPayments XRP Payments to random recipients among kAccounts
+ * accounts, on a NuDB NodeStore. Manual suite; run it by name:
+ *   xrpld --unittest=BuildLedgerBench
+ * Debug numbers are directional only; compare builds of the same type.
+ */
+class BuildLedgerBench_test : public beast::unit_test::Suite
+{
+    static constexpr std::size_t kPayments = 15'000;
+    static constexpr std::size_t kAccounts = 100'000;
+    static constexpr int kReps = 3;
+
+    struct Rep
+    {
+        std::int64_t buildUs = 0;
+        BuildLedgerTimes times;
+        std::int64_t txqUs = 0;
+        std::int64_t writeUs = 0;
+        std::size_t written = 0;
+        std::size_t txs = 0;
+    };
+
+    void
+    print(char const* label, std::vector<Rep> const& reps)
+    {
+        auto best = [&](auto field) {
+            std::int64_t b = -1;
+            for (auto const& r : reps)
+            {
+                if (b < 0 || field(r) < b)
+                    b = field(r);
+            }
+            return b / 1000.0;
+        };
+        log << label << " (best of " << reps.size() << ", ms): build "
+            << best([](Rep const& r) { return r.buildUs; }) << ", accum_apply "
+            << best([](Rep const& r) { return r.times.accumApplyUs; }) << ", flush "
+            << best([](Rep const& r) { return r.times.flushUs; }) << ", txq "
+            << best([](Rep const& r) { return r.txqUs; }) << ", deferred write (off path) "
+            << best([](Rep const& r) { return r.writeUs; }) << std::endl;
+        for (auto const& r : reps)
+        {
+            log << "  txs=" << r.txs << " build_us=" << r.buildUs
+                << " accum_apply_us=" << r.times.accumApplyUs << " flush_us=" << r.times.flushUs
+                << " txq_us=" << r.txqUs << " write_us=" << r.writeUs << " written=" << r.written
+                << std::endl;
+        }
+    }
+
+    // Flush the same 2 * kPayments AccountRoot updates over `base` three ways, interleaved so
+    // that machine load hits each alike: storing every node (the old path), deferring the
+    // stores, and deferring them while hashing the root's subtrees on kFlushWorkers threads.
+    void
+    flushAB(
+        Ledger const& base,
+        node_store::Database& db,
+        std::vector<AccountID> const& ids,
+        beast::XorShiftEngine& rng)
+    {
+        static constexpr unsigned kFlushWorkers = 8;
+        std::uniform_int_distribution<std::size_t> pick(0, ids.size() - 1);
+        std::int64_t best[3] = {-1, -1, -1};
+        for (int r = 0; r < kReps; ++r)
+        {
+            for (int mode = 0; mode < 3; ++mode)
+            {
+                auto map = base.stateMap().snapShot(true);
+                for (std::size_t i = 0; i < 2 * kPayments; ++i)
+                {
+                    auto const& id = ids[pick(rng)];
+                    auto sle = std::make_shared<SLE>(keylet::account(id));
+                    sle->setAccountID(sfAccount, id);
+                    sle->setFieldAmount(
+                        sfBalance,
+                        STAmount{XRPAmount{
+                            static_cast<std::int64_t>(1'000'000'000 + (rng() % 1'000'000))}});
+                    sle->setFieldU32(sfSequence, 2);
+                    auto const ser = sle->getSerializer();
+                    map->updateGiveItem(
+                        SHAMapNodeType::TnAccountState, makeShamapitem(sle->key(), ser.slice()));
+                }
+                node_store::Batch nodes;
+                auto const start = std::chrono::steady_clock::now();
+                if (mode == 0)
+                {
+                    map->flushDirty(NodeObjectType::AccountNode);
+                }
+                else
+                {
+                    map->flushDirty(
+                        NodeObjectType::AccountNode, nodes, mode == 1 ? 1 : kFlushWorkers);
+                }
+                auto const us = perf::elapsedUs(start);
+                if (best[mode] < 0 || us < best[mode])
+                    best[mode] = us;
+                if (!nodes.empty())
+                    db.storeDeferred(std::move(nodes), base.seq() + 1);
+                db.writeDeferred();
+            }
+        }
+        log << "state map flush of " << 2 * kPayments << " updates (best of " << kReps
+            << ", ms): stored " << best[0] / 1000.0 << ", deferred " << best[1] / 1000.0
+            << ", deferred on " << kFlushWorkers << " threads " << best[2] / 1000.0 << std::endl;
+    }
+
+public:
+    void
+    run() override
+    {
+        using namespace jtx;
+        namespace fs = std::filesystem;
+
+        auto const dir = fs::temp_directory_path() / "xrpl_build_ledger_bench";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir);
+
+        {
+            auto cfg = envconfig();
+            cfg->overwrite(Sections::kNodeDatabase, Keys::kType, "NuDB");
+            cfg->overwrite(Sections::kNodeDatabase, Keys::kPath, dir.string());
+            Env env{*this, std::move(cfg)};
+            env.close();
+            auto& app = env.app();
+            auto const j = app.getJournal("BuildLedgerBench");
+
+            // Parent: kAccounts AccountRoots, the first kPayments of them keyed senders.
+            std::vector<Account> senders;
+            senders.reserve(kPayments);
+            std::vector<AccountID> ids;
+            ids.reserve(kAccounts);
+            for (std::size_t i = 0; i < kPayments; ++i)
+            {
+                senders.emplace_back("bench" + std::to_string(i), KeyType::Ed25519);
+                ids.push_back(senders.back().id());
+            }
+            beast::XorShiftEngine rng{20261023};
+            while (ids.size() < kAccounts)
+            {
+                AccountID id;
+                for (auto& b : id)
+                    b = static_cast<std::uint8_t>(rng());
+                ids.push_back(id);
+            }
+
+            auto const closed = env.app().getLedgerMaster().getClosedLedger();
+            auto const resolution = closed->header().closeTimeResolution;
+            auto const parentClose = closed->header().closeTime + resolution;
+            auto parent = std::make_shared<Ledger>(*closed, parentClose);
+            for (auto const& id : ids)
+            {
+                auto sle = std::make_shared<SLE>(keylet::account(id));
+                sle->setAccountID(sfAccount, id);
+                sle->setFieldAmount(sfBalance, STAmount{XRPAmount{1'000'000'000}});
+                sle->setFieldU32(sfSequence, 1);
+                parent->rawInsert(sle);
+            }
+            parent->updateSkipList();
+            parent->stateMap().flushDirty(NodeObjectType::AccountNode);
+            parent->txMap().flushDirty(NodeObjectType::TransactionNode);
+            parent->unshare();
+            BEAST_EXPECT(parent->setAccepted(parentClose, resolution, true));
+            std::shared_ptr<Ledger const> const base = parent;
+
+            std::uniform_int_distribution<std::size_t> pick(0, kAccounts - 1);
+            std::vector<Rep> reps;
+            for (int r = 0; r < kReps; ++r)
+            {
+                // Amounts differ per rep so each ledger stores new nodes.
+                std::vector<std::shared_ptr<STTx const>> txs;
+                txs.reserve(kPayments);
+                for (std::size_t i = 0; i < kPayments; ++i)
+                {
+                    auto to = ids[pick(rng)];
+                    if (to == senders[i].id())
+                        to = ids[(i + 1) % kAccounts];
+                    txs.push_back(
+                        transactions::PaymentBuilder{
+                            senders[i].id(), to, STAmount{XRPAmount{1'000'000 + r}}}
+                            .setSequence(1)
+                            .setFee(XRPAmount{10})
+                            .build(senders[i].pk(), senders[i].sk())
+                            .getSTTx());
+                }
+                CanonicalTXSet set{uint256{static_cast<std::uint64_t>(r + 1)}};
+                for (auto const& tx : txs)
+                    set.insert(tx);
+
+                Rep rep;
+                std::set<TxID> failed;
+                auto const start = std::chrono::steady_clock::now();
+                auto const built = buildLedger(
+                    base,
+                    parentClose + resolution * (r + 1),
+                    true,
+                    resolution,
+                    app,
+                    set,
+                    failed,
+                    j,
+                    &rep.times);
+                rep.buildUs = perf::elapsedUs(start);
+
+                auto const txqStart = std::chrono::steady_clock::now();
+                app.getTxQ().processClosedLedger(app, *built, false);
+                rep.txqUs = perf::elapsedUs(txqStart);
+
+                auto const writeStart = std::chrono::steady_clock::now();
+                rep.written = app.getNodeStore().writeDeferred();
+                rep.writeUs = perf::elapsedUs(writeStart);
+
+                rep.txs = std::distance(built->txs.begin(), built->txs.end());
+                BEAST_EXPECT(rep.txs == kPayments);
+                BEAST_EXPECT(failed.empty());
+                reps.push_back(rep);
+            }
+            print("buildLedger", reps);
+
+            flushAB(*base, app.getNodeStore(), ids, rng);
+        }
+        fs::remove_all(dir, ec);
+    }
+};
+
+BEAST_DEFINE_TESTSUITE_MANUAL(BuildLedgerBench, app, xrpl);
+
+}  // namespace xrpl::test

@@ -34,6 +34,7 @@
 #include <xrpl/consensus/ConsensusTypes.h>
 #include <xrpl/core/HashRouter.h>
 #include <xrpl/core/Job.h>
+#include <xrpl/core/JobQueue.h>
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/crypto/csprng.h>
 #include <xrpl/json/json_value.h>
@@ -45,6 +46,7 @@
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/View.h>
+#include <xrpl/nodestore/Database.h>
 #include <xrpl/protocol/BuildInfo.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
@@ -548,6 +550,8 @@ RCLConsensus::Adaptor::doAccept(
     auto const canonicalUs = perf::elapsedUs(stepStart);
 
     stepStart = SteadyClock::now();
+    BuildLedgerTimes buildTimes;
+    std::int64_t txqUs = 0;
     auto const built = buildLCL(
         prevLedger,
         retriableTxs,
@@ -555,7 +559,9 @@ RCLConsensus::Adaptor::doAccept(
         closeTimeCorrect,
         closeResolution,
         result.roundTime.read(),
-        failed);
+        failed,
+        buildTimes,
+        txqUs);
     auto const buildUs = perf::elapsedUs(stepStart);
 
     auto const newLCLHash = built.id();
@@ -622,6 +628,16 @@ RCLConsensus::Adaptor::doAccept(
         JLOG(j_.info()) << "CNF buildLCL " << newLCLHash;
     }
     auto const validateUs = perf::elapsedUs(stepStart);
+
+    // buildLCL left the new maps' nodes in memory; write them once the validate step is done.
+    auto writeNodes = [&db = app_.getNodeStore(), perfJ = perfJ_, seq = built.seq()] {
+        auto const writeStart = std::chrono::steady_clock::now();
+        auto const objects = db.writeDeferred();
+        JLOG(perfJ.info()) << "nodewrite seq=" << seq << " objects=" << objects
+                           << " us=" << perf::elapsedUs(writeStart);
+    };
+    if (!app_.getJobQueue().addJob(JtLedgerWrite, "writeLedgerNodes", writeNodes))
+        writeNodes();
 
     // See if we can accept a ledger as fully-validated
     stepStart = SteadyClock::now();
@@ -766,6 +782,8 @@ RCLConsensus::Adaptor::doAccept(
 
     JLOG(perfJ_.info()) << "accept seq=" << built.seq() << " txs=" << txCount
                         << " canonical_us=" << canonicalUs << " build_us=" << buildUs
+                        << " accum_apply_us=" << buildTimes.accumApplyUs
+                        << " flush_us=" << buildTimes.flushUs << " txq_us=" << txqUs
                         << " notify_us=" << notifyUs << " censorship_us=" << censorshipUs
                         << " validate_us=" << validateUs
                         << " consensusbuilt_us=" << consensusBuiltUs
@@ -824,7 +842,9 @@ RCLConsensus::Adaptor::buildLCL(
     bool closeTimeCorrect,
     NetClock::duration closeResolution,
     std::chrono::milliseconds roundTime,
-    std::set<TxID>& failedTxs)
+    std::set<TxID>& failedTxs,
+    BuildLedgerTimes& times,
+    std::int64_t& txqUs)
 {
     std::shared_ptr<Ledger> built = [&] {
         if (auto const replayData = ledgerMaster_.releaseReplay())
@@ -832,7 +852,7 @@ RCLConsensus::Adaptor::buildLCL(
             XRPL_ASSERT(
                 replayData->parent()->header().hash == previousLedger.id(),
                 "xrpl::RCLConsensus::Adaptor::buildLCL : parent hash match");
-            return buildLedger(*replayData, TapNone, app_, j_);
+            return buildLedger(*replayData, TapNone, app_, j_, &times);
         }
         return buildLedger(
             previousLedger.ledger,
@@ -842,12 +862,15 @@ RCLConsensus::Adaptor::buildLCL(
             app_,
             retriableTxs,
             failedTxs,
-            j_);
+            j_,
+            &times);
     }();
 
     // Update fee computations based on accepted txs
     using namespace std::chrono_literals;
+    auto const txqStart = std::chrono::steady_clock::now();
     app_.getTxQ().processClosedLedger(app_, *built, roundTime > 5s);
+    txqUs = perf::elapsedUs(txqStart);
 
     // And stash the ledger in the ledger master
     if (ledgerMaster_.storeLedger(built))

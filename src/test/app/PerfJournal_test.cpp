@@ -264,6 +264,9 @@ class PerfJournal_test : public beast::unit_test::Suite
                  "txs",
                  "canonical_us",
                  "build_us",
+                 "accum_apply_us",
+                 "flush_us",
+                 "txq_us",
                  "notify_us",
                  "censorship_us",
                  "validate_us",
@@ -277,6 +280,14 @@ class PerfJournal_test : public beast::unit_test::Suite
                  "total_us"}));
             BEAST_EXPECT(fl.at("seq") == seq);
             BEAST_EXPECT(fl.at("txs") == "3");
+            // The three steps run inside the build, so together they fit in build_us.
+            if (hasCounts(fl, {"accum_apply_us", "flush_us", "txq_us", "build_us"}))
+            {
+                BEAST_EXPECT(
+                    std::stoll(fl.at("accum_apply_us")) + std::stoll(fl.at("flush_us")) +
+                        std::stoll(fl.at("txq_us")) <=
+                    std::stoll(fl.at("build_us")));
+            }
         }
 
         auto const openAccepts = events("openaccept");
@@ -322,6 +333,14 @@ class PerfJournal_test : public beast::unit_test::Suite
             BEAST_EXPECT(fl.at("seq") == seq);
             BEAST_EXPECT(fl.at("txs") == "3");
             BEAST_EXPECT(fl.at("close_resolution_s") != "0");
+        }
+
+        auto const writes = events("nodewrite");
+        if (BEAST_EXPECT(writes.size() == 1))
+        {
+            auto const& fl = writes.front();
+            BEAST_EXPECT(hasCounts(fl, {"seq", "objects", "us"}));
+            BEAST_EXPECT(fl.at("seq") == seq);
         }
 
         auto const advances = events("advance");

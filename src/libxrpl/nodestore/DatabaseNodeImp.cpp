@@ -39,6 +39,12 @@ DatabaseNodeImp::asyncFetch(
     std::uint32_t ledgerSeq,
     std::function<void(std::shared_ptr<NodeObject> const&)>&& callback)
 {
+    // A deferred object is not in the backend yet, and the cache may hold a miss for it.
+    if (auto const obj = fetchDeferred(hash))
+    {
+        callback(obj);
+        return;
+    }
     if (cache_)
     {
         std::shared_ptr<NodeObject> const obj = cache_->fetch(hash);
