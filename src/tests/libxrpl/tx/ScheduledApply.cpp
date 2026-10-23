@@ -13,8 +13,12 @@
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STAmount.h>
 #include <xrpl/protocol/STArray.h>
+#include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TxFormats.h>
@@ -30,7 +34,9 @@
 #include <helpers/IOU.h>
 #include <helpers/TxTest.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -38,6 +44,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 namespace xrpl::test {
 
@@ -451,6 +461,126 @@ TEST(ScheduledApply, throughput_benchmark)
             ns / 1e3 / kPairs,
             base / double(ns));
     }
+    std::println("(build type dominates these numbers; Debug is directional only)");
+}
+
+namespace {
+
+// Peak resident set size of this process so far, in MiB (0 where unsupported).
+double
+peakRssMiB()
+{
+#if defined(__APPLE__)
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    return static_cast<double>(usage.ru_maxrss) / (1024.0 * 1024.0);
+#elif defined(__linux__)
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    return static_cast<double>(usage.ru_maxrss) / 1024.0;
+#else
+    return 0.0;
+#endif
+}
+
+// Writes a funded AccountRoot for `account` straight into `ledger`.
+void
+fund(Ledger& ledger, Account const& account)
+{
+    auto sle = std::make_shared<SLE>(keylet::account(account.id()));
+    sle->setAccountID(sfAccount, account.id());
+    sle->setFieldAmount(sfBalance, STAmount(XRP(10000)));
+    sle->setFieldU32(sfSequence, 1);
+    ledger.rawInsert(sle);
+}
+
+// A ledger over the TxTest closed ledger holding `pairs` funded sender and
+// receiver accounts, and one payment per pair.
+std::pair<std::shared_ptr<Ledger>, std::vector<std::shared_ptr<STTx const>>>
+fundedPairs(TxTest& env, int pairs, std::string const& prefix)
+{
+    auto const& closed = *env.getClosedLedgerPtr();
+    auto const closeTime = env.getCloseTime() + closed.header().closeTimeResolution;
+    auto ledger = std::make_shared<Ledger>(closed, closeTime);
+    std::vector<std::shared_ptr<STTx const>> txns;
+    txns.reserve(pairs);
+    for (int i = 0; i < pairs; ++i)
+    {
+        Account const from(prefix + "f" + std::to_string(i), KeyType::Ed25519);
+        Account const to(prefix + "t" + std::to_string(i), KeyType::Ed25519);
+        fund(*ledger, from);
+        fund(*ledger, to);
+        txns.push_back(payment(from, to, XRP(1), 1));
+    }
+    return {ledger, txns};
+}
+
+}  // namespace
+
+// applyScheduled over ~15,000 independent payments, one conflict group each, so
+// ~15,000 group OpenViews are alive together until the merge. Disabled for its
+// length; run explicitly:
+//   xrpl_tests --gtest_also_run_disabled_tests
+//       --gtest_filter='ScheduledApply.DISABLED_many_groups_benchmark'
+// Debug numbers are directional only.
+TEST(ScheduledApply, DISABLED_many_groups_benchmark)
+{
+    constexpr int kPayments = 15000;
+
+    TxTest env;
+    auto const [closed, txns] = fundedPairs(env, kPayments, "g");
+
+    auto const rssBefore = peakRssMiB();
+    auto const t0 = std::chrono::steady_clock::now();
+    OpenView to(&*closed);
+    auto const res = applyScheduled(
+        env.getServiceRegistry(), *closed, to, txns, env.getServiceRegistry().getJournal("bench"));
+    auto const t1 = std::chrono::steady_clock::now();
+    EXPECT_EQ(res.applied, static_cast<std::size_t>(kPayments));
+    EXPECT_EQ(res.groupCount, static_cast<std::size_t>(kPayments));
+    EXPECT_FALSE(res.fullySerial);
+
+    auto const ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::println("\n=== applyScheduled: {} payments, {} groups ===", kPayments, res.groupCount);
+    std::println(
+        "  {:10.1f} ms total, {:7.1f} us/group, peak RSS {:.0f} MiB before, {:.0f} MiB after",
+        ms,
+        ms * 1e3 / static_cast<double>(res.groupCount),
+        rssBefore,
+        peakRssMiB());
+    std::println("(build type dominates these numbers; Debug is directional only)");
+}
+
+// A fresh 50-payment OpenView sandbox over a closed ledger, built, applied and
+// destroyed per rep. Run explicitly:
+//   xrpl_tests --gtest_filter='ScheduledApply.sandbox_batch_benchmark'
+// Debug numbers are directional only.
+TEST(ScheduledApply, sandbox_batch_benchmark)
+{
+    constexpr int kPayments = 50;
+    constexpr int kReps = 100;
+
+    TxTest env;
+    auto const [closed, txns] = fundedPairs(env, kPayments, "s");
+    auto const journal = env.getServiceRegistry().getJournal("bench");
+
+    std::vector<double> us;
+    us.reserve(kReps);
+    for (int rep = 0; rep < kReps; ++rep)
+    {
+        auto const t0 = std::chrono::steady_clock::now();
+        {
+            OpenView sandbox(&*closed);
+            for (auto const& tx : txns)
+                EXPECT_TRUE(
+                    apply(env.getServiceRegistry(), sandbox, *tx, TapNone, journal).applied);
+        }
+        auto const t1 = std::chrono::steady_clock::now();
+        us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+    std::ranges::sort(us);
+    std::println("\n=== OpenView sandbox: {} payments (median of {}) ===", kPayments, kReps);
+    std::println("  {:10.1f} us per sandbox", us[us.size() / 2]);
     std::println("(build type dominates these numbers; Debug is directional only)");
 }
 

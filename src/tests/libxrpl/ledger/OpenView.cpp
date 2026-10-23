@@ -148,6 +148,9 @@ randomKey(std::mt19937_64& rng)
         std::fill(key.begin() + 2, key.end(), static_cast<std::uint8_t>(fill));
         key.data()[1] = (key.data()[1] & 0xf0) | (fill & 0x0f);
     }
+    // Ledgers reject the zero key.
+    if (key.isZero())
+        key.data()[uint256::size() - 1] = 1;
     return key;
 }
 
@@ -238,7 +241,7 @@ TEST(OpenView, random_raw_writes_match_a_model)
     OpenView view(&*base);
     std::vector<std::pair<std::unique_ptr<OpenView>, Model>> copies;
 
-    for (int step = 0; step < 6000; ++step)
+    for (int step = 0; step < 12000; ++step)
     {
         auto const pick = ours[rng() % ours.size()];
         auto const present = model.state.contains(pick);
@@ -321,7 +324,7 @@ TEST(OpenView, random_raw_writes_match_a_model)
         if (modelUpper != model.state.end())
             EXPECT_EQ((*upper)->key(), modelUpper->first);
 
-        if (step % 1000 == 0)
+        if (step % 2000 == 0)
             expectMatches(view, model);
     }
 

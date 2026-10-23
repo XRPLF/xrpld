@@ -17,6 +17,9 @@ namespace xrpl::test {
 namespace {
 
 using Map = ShardedCowMap<uint256, std::uint64_t>;
+// Splits into shards past 8 keys, and on the first key.
+using SplitEarly = ShardedCowMap<uint256, std::uint64_t, 12, 8>;
+using AlwaysSharded = ShardedCowMap<uint256, std::uint64_t, 12, 0>;
 using Model = std::map<uint256, std::uint64_t>;
 
 // Keys drawn from a few top-byte prefixes so some shards stay empty, others
@@ -56,8 +59,9 @@ public:
     }
 };
 
+template <class MapT>
 void
-expectSame(Map const& map, Model const& model)
+expectSame(MapT const& map, Model const& model)
 {
     ASSERT_EQ(map.size(), model.size());
     ASSERT_EQ(map.empty(), model.empty());
@@ -67,14 +71,17 @@ expectSame(Map const& map, Model const& model)
         ASSERT_NE(it, map.end());
         EXPECT_EQ(it->first, key);
         EXPECT_EQ(it->second, value);
+        // An iterator reached by walking equals the one find() gives.
+        EXPECT_EQ(map.find(key), it);
         ++it;
     }
     EXPECT_EQ(it, map.end());
     EXPECT_EQ(static_cast<std::size_t>(std::distance(map.begin(), map.end())), model.size());
 }
 
+template <class MapT>
 void
-expectSameBounds(Map const& map, Model const& model, uint256 const& probe)
+expectSameBounds(MapT const& map, Model const& model, uint256 const& probe)
 {
     auto const found = map.find(probe);
     auto const modelFound = model.find(probe);
@@ -90,7 +97,10 @@ expectSameBounds(Map const& map, Model const& model, uint256 const& probe)
     auto const modelLower = model.lower_bound(probe);
     ASSERT_EQ(lower == map.end(), modelLower == model.end());
     if (modelLower != model.end())
+    {
         EXPECT_EQ(lower->first, modelLower->first);
+        EXPECT_EQ(map.find(modelLower->first), lower);
+    }
 
     auto const upper = map.upper_bound(probe);
     auto const modelUpper = model.upper_bound(probe);
@@ -134,15 +144,19 @@ TEST(ShardedCowMap, shard_index_is_the_top_twelve_bits)
     EXPECT_LT(Map::shardOf(low), Map::shardOf(high));
 }
 
-TEST(ShardedCowMap, random_operations_match_std_map)
+namespace {
+
+template <class MapT>
+void
+randomOperationsMatchStdMap()
 {
     for (std::uint64_t seed = 1; seed <= 20; ++seed)
     {
         std::mt19937_64 rng(seed);
         KeySource nextKey(rng);
-        Map map;
+        MapT map;
         Model model;
-        std::vector<std::pair<Map, Model>> snapshots;
+        std::vector<std::pair<MapT, Model>> snapshots;
 
         for (int step = 0; step < 4000; ++step)
         {
@@ -217,6 +231,23 @@ TEST(ShardedCowMap, random_operations_match_std_map)
         for (auto const& [copy, copyModel] : snapshots)
             expectSame(copy, copyModel);
     }
+}
+
+}  // namespace
+
+TEST(ShardedCowMap, random_operations_match_std_map)
+{
+    randomOperationsMatchStdMap<Map>();
+}
+
+TEST(ShardedCowMap, random_operations_match_std_map_split_early)
+{
+    randomOperationsMatchStdMap<SplitEarly>();
+}
+
+TEST(ShardedCowMap, random_operations_match_std_map_always_sharded)
+{
+    randomOperationsMatchStdMap<AlwaysSharded>();
 }
 
 TEST(ShardedCowMap, mutating_a_copy_leaves_the_original_unchanged)
@@ -301,16 +332,66 @@ TEST(ShardedCowMap, copy_shares_untouched_shards)
 
 TEST(ShardedCowMap, erasing_the_last_key_of_a_shard_empties_it)
 {
-    Map map;
+    AlwaysSharded map;
     uint256 key;
     key.data()[0] = 0x42;
     map.try_emplace(key, 1);
-    EXPECT_NE(map.shard(Map::shardOf(key)), nullptr);
+    EXPECT_TRUE(map.sharded());
+    EXPECT_NE(map.shard(AlwaysSharded::shardOf(key)), nullptr);
     EXPECT_EQ(map.erase(key), 1u);
-    EXPECT_EQ(map.shard(Map::shardOf(key)), nullptr);
+    EXPECT_EQ(map.shard(AlwaysSharded::shardOf(key)), nullptr);
     EXPECT_TRUE(map.empty());
     EXPECT_EQ(map.begin(), map.end());
     EXPECT_EQ(map.erase(key), 0u);
+}
+
+TEST(ShardedCowMap, starts_whole_and_splits_past_the_threshold)
+{
+    std::mt19937_64 rng(5);
+    KeySource nextKey(rng);
+    SplitEarly map;
+    Model model;
+    while (model.size() < 8)
+    {
+        auto const key = nextKey();
+        map.try_emplace(key, model.size());
+        model.try_emplace(key, model.size());
+    }
+    EXPECT_FALSE(map.sharded());
+    for (std::size_t i = 0; i < SplitEarly::kShardCount; ++i)
+        EXPECT_EQ(map.shard(i), nullptr);
+    expectSame(map, model);
+
+    // A copy taken before the split keeps its contents and stays whole.
+    SplitEarly const before(map);
+    Model const beforeModel(model);
+    while (model.size() < 9)
+    {
+        auto const key = nextKey();
+        map.try_emplace(key, model.size());
+        model.try_emplace(key, model.size());
+    }
+    EXPECT_TRUE(map.sharded());
+    EXPECT_FALSE(before.sharded());
+    expectSame(map, model);
+    expectSame(before, beforeModel);
+
+    // Erasing back below the threshold keeps the shards.
+    while (!model.empty())
+    {
+        EXPECT_EQ(map.erase(model.begin()->first), 1u);
+        model.erase(model.begin());
+    }
+    EXPECT_TRUE(map.sharded());
+    expectSame(map, model);
+
+    // A whole map erased to empty holds nothing.
+    SplitEarly small;
+    small.try_emplace(nextKey(), 1);
+    small.erase(small.begin()->first);
+    EXPECT_TRUE(small.empty());
+    EXPECT_EQ(small.begin(), small.end());
+    EXPECT_FALSE(small.sharded());
 }
 
 TEST(ShardedCowMap, move_keeps_the_contents)
