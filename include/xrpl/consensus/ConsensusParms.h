@@ -94,6 +94,14 @@ struct ConsensusParms
     std::chrono::milliseconds const ledgerMinClose = std::chrono::seconds{2};
 
     /**
+     * Minimum time a ledger stays open unless more than half of the previous
+     * proposers already closed it. Close times and validation sign times have
+     * one second resolution and must increase from one ledger to the next, so
+     * ledgers cannot close faster than one per second.
+     */
+    std::chrono::milliseconds const ledgerMinOpen = std::chrono::seconds{1};
+
+    /**
      * How often the heartbeat checks state or changes positions. Peer
      * proposals and acquired transaction sets also trigger checks, so this
      * bounds how long a check waits only when no message arrives.

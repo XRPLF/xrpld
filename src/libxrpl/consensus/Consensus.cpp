@@ -38,6 +38,22 @@ shouldCloseLedger(
                << ", idleInterval: " << idleInterval.count() << "ms"
                << ", ledgerMIN_CLOSE: " << parms.ledgerMinClose.count() << "ms"
                << ". ";
+    if (proposersClosed > (prevProposers / 2))
+    {
+        // If more than half of the network has closed, we close
+        JLOG(j.trace()) << "Others have closed";
+        CLOG(clog) << "closing ledger because enough others have already. ";
+        return ConsensusOpenEnd::PeersClosedOrValidated;
+    }
+
+    // Close times and validation sign times have one second resolution and
+    // must increase from one ledger to the next
+    if (openTime < parms.ledgerMinOpen)
+    {
+        CLOG(clog) << "not closing because under ledgerMinOpen. ";
+        return std::nullopt;
+    }
+
     using namespace std::chrono_literals;
     if ((prevRoundTime < -1s) || (prevRoundTime > 10min) || (timeSincePrevClose > 10min))
     {
@@ -54,9 +70,10 @@ shouldCloseLedger(
 
     if ((proposersClosed + proposersValidated) > (prevProposers / 2))
     {
-        // If more than half of the network has closed, we close
-        JLOG(j.trace()) << "Others have closed";
-        CLOG(clog) << "closing ledger because enough others have already. ";
+        // More than half of the network has closed or validated the previous
+        // ledger
+        JLOG(j.trace()) << "Others have closed or validated";
+        CLOG(clog) << "closing ledger because enough others have closed or validated. ";
         return ConsensusOpenEnd::PeersClosedOrValidated;
     }
 
@@ -188,6 +205,7 @@ checkConsensus(
     std::chrono::milliseconds previousAgreeTime,
     std::chrono::milliseconds currentAgreeTime,
     bool stalled,
+    bool minConsensusWaived,
     ConsensusParms const& parms,
     bool proposing,
     beast::Journal j,
@@ -204,6 +222,22 @@ checkConsensus(
 
     if (currentAgreeTime <= parms.ledgerMinConsensus)
     {
+        // The floor gives every proposer time to take a position; once the
+        // positions it waits for are in, waiting adds no participant.
+        if (minConsensusWaived &&
+            checkConsensusReached(
+                currentAgree,
+                currentProposers,
+                proposing,
+                parms.minConsensusPct,
+                false,
+                false,
+                clog))
+        {
+            JLOG(j.debug()) << "consensus before ledgerMinConsensus";
+            CLOG(clog) << "reached before ledgerMinConsensus. ";
+            return ConsensusState::Yes;
+        }
         CLOG(clog) << "Not reached. ";
         return ConsensusState::No;
     }

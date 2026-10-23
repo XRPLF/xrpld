@@ -88,6 +88,7 @@ checkConsensus(
         previousAgreeTime,
         currentAgreeTime,
         stalled,
+        false,
         parms,
         proposing,
         journal(),
@@ -374,7 +375,7 @@ TEST(ConsensusTest, slow_peers)
         // Fast and slow network connections
         fast.connect(fast, round<milliseconds>(0.2 * parms.ledgerGRANULARITY));
 
-        slow.connect(network, round<milliseconds>(1.1 * parms.ledgerGRANULARITY));
+        slow.connect(network, round<milliseconds>(1.1 * parms.ledgerMinOpen));
 
         // All peers submit their own ID as a transaction
         for (Peer* peer : network)
@@ -427,7 +428,7 @@ TEST(ConsensusTest, slow_peers)
             // Fast and slow network connections
             fast.connect(fast, round<milliseconds>(0.2 * parms.ledgerGRANULARITY));
 
-            slow.connect(network, round<milliseconds>(1.1 * parms.ledgerGRANULARITY));
+            slow.connect(network, round<milliseconds>(1.1 * parms.ledgerMinOpen));
 
             for (Peer* peer : slow)
                 peer->runAsValidator = isParticipant;

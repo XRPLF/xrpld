@@ -273,7 +273,13 @@ TEST(ConsensusTimingTest, close_reasons)
     };
 
     EXPECT_EQ(close(true, 10, 0, 0, -10s, 10s, 1s), ConsensusOpenEnd::Unexpected);
+    EXPECT_EQ(close(true, 10, 0, 0, -10s, 10s, 999ms), std::nullopt);
     EXPECT_EQ(close(true, 10, 3, 3, 3s, 3s, 1s), ConsensusOpenEnd::PeersClosedOrValidated);
+    // A ledger stays open for ledgerMinOpen unless more than half of the
+    // previous proposers already closed.
+    EXPECT_EQ(close(true, 10, 3, 3, 3s, 3s, 999ms), std::nullopt);
+    EXPECT_EQ(close(false, 10, 0, 6, 3s, 3s, 999ms), std::nullopt);
+    EXPECT_EQ(close(true, 10, 6, 0, 3s, 3s, 1ms), ConsensusOpenEnd::PeersClosedOrValidated);
     EXPECT_EQ(close(false, 10, 0, 0, 3s, 15s, 1s), ConsensusOpenEnd::Idle);
     EXPECT_EQ(close(false, 10, 0, 0, 3s, 14s, 14s), std::nullopt);
     EXPECT_EQ(close(true, 10, 0, 0, 3s, 3s, 1s), std::nullopt);
@@ -376,9 +382,9 @@ TEST(ConsensusTimingTest, perf_line_fields)
         EXPECT_EQ(first.at("open_ended_by"), "unexpected");
         EXPECT_EQ(asInt(first, "proposers_prev"), 0);
         EXPECT_EQ(asInt(second, "proposers_prev"), 4);
-        // All peers agree on the first check after close, so the wait for
-        // the consensus floor is what ends establish.
-        EXPECT_EQ(second.at("establish_ended_by"), "minconsensus_floor");
+        // Every proposer of the first round agrees, so establish ends
+        // without waiting for ledgerMinConsensus.
+        EXPECT_EQ(second.at("establish_ended_by"), "consensus");
         EXPECT_EQ(second.at("avalanche"), "init");
         EXPECT_EQ(asInt(second, "avalanche_pct"), 50);
     }
@@ -548,6 +554,115 @@ TEST(ConsensusTimingTest, partition_heals)
         ASSERT_FALSE(log.validated[p->id].empty());
         EXPECT_GE(log.validated[p->id].back() + 1, last) << p->id;
     }
+}
+
+// When every proposer of the previous round has a position and 80 percent
+// agree, establish ends without waiting for ledgerMinConsensus.
+TEST(ConsensusTimingTest, all_present_skips_floor)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    ConsensusParms const parms{};
+    Sim sim;
+    PeerGroup peers = sim.createGroup(7);
+    peers.trustAndConnect(peers, 20ms);
+    RoundLog log;
+    sim.collectors.add(log);
+
+    auto selector =
+        makeSelector(peers.begin(), peers.end(), std::vector<double>(peers.size(), 1.), sim.rng);
+    auto const load = submitLoad(sim, selector, sim.scheduler.now() + 30s);
+    sim.run(30s);
+    recordTiming(log, peers);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    EXPECT_TRUE(log.identicalValidatedLedgers());
+    for (Peer const* p : peers)
+    {
+        EXPECT_TRUE(log.everyRoundValidated(p->id, 10)) << p->id;
+        // The first round has no previous proposers.
+        for (std::size_t i = 1; i < p->consensusLines.size(); ++i)
+        {
+            auto const fields = parseConsensusLine(p->consensusLines[i]);
+            SCOPED_TRACE(p->consensusLines[i]);
+            EXPECT_LT(asInt(fields, "establish_ms"), parms.ledgerMinConsensus.count());
+            EXPECT_EQ(fields.at("establish_ended_by"), "consensus");
+        }
+    }
+}
+
+// A round missing one of the previous round's proposers still waits for
+// ledgerMinConsensus.
+TEST(ConsensusTimingTest, missing_proposer_keeps_floor)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    ConsensusParms const parms{};
+    Sim sim;
+    PeerGroup others = sim.createGroup(6);
+    PeerGroup gone = sim.createGroup(1);
+    PeerGroup network = others + gone;
+    network.trustAndConnect(network, 20ms);
+    RoundLog log;
+    sim.collectors.add(log);
+
+    auto selector =
+        makeSelector(others.begin(), others.end(), std::vector<double>(others.size(), 1.), sim.rng);
+    auto const load = submitLoad(sim, selector, sim.scheduler.now() + 30s);
+    sim.scheduler.in(10s, [&] { gone.disconnect(others); });
+    sim.run(30s);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    std::size_t waited = 0;
+    for (Peer const* p : others)
+    {
+        for (auto const& line : p->consensusLines)
+        {
+            auto const fields = parseConsensusLine(line);
+            if (asInt(fields, "proposers_prev") == 6 &&
+                asInt(fields, "peer_positions_at_accept") == 5)
+            {
+                SCOPED_TRACE(line);
+                ++waited;
+                EXPECT_GE(asInt(fields, "establish_ms"), parms.ledgerMinConsensus.count());
+                EXPECT_EQ(fields.at("establish_ended_by"), "minconsensus_floor");
+            }
+        }
+    }
+    EXPECT_GE(waited, others.size());
+}
+
+// Two validators whose UNL is the other two plus three of the majority build
+// a different ledger and fall behind. While they only observe they wait for
+// 3/4 of the previous proposers, not ledgerMinConsensus, so they catch up
+// with a network that closes ledgers faster than ledgerMinConsensus.
+TEST(ConsensusTimingTest, behind_observer_catches_up)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    Sim sim;
+    PeerGroup minority = sim.createGroup(2);
+    PeerGroup majorityA = sim.createGroup(3);
+    PeerGroup majorityB = sim.createGroup(5);
+    PeerGroup majority = majorityA + majorityB;
+    minority.trustAndConnect(minority + majorityA, 50ms);
+    majority.trustAndConnect(majority, 50ms);
+
+    sim.run(1);
+    for (Peer* peer : (minority + majorityA))
+        peer->openTxs.insert(Tx{0});
+    for (Peer* peer : majorityB)
+        peer->openTxs.insert(Tx{1});
+    sim.run(30s);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    auto const majoritySeq = majority[0]->fullyValidatedLedger.seq();
+    EXPECT_GE(majoritySeq, Ledger::Seq{10});
+    for (Peer const* p : minority)
+        EXPECT_GE(p->fullyValidatedLedger.seq() + Ledger::Seq{1}, majoritySeq) << p->id;
 }
 
 }  // namespace xrpl::test
