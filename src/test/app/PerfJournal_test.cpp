@@ -16,12 +16,14 @@
 #include <boost/algorithm/string/predicate.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -267,6 +269,7 @@ class PerfJournal_test : public beast::unit_test::Suite
                  "validate_us",
                  "consensusbuilt_us",
                  "disputes_us",
+                 "round_ms",
                  "lock_us",
                  "openledger_us",
                  "feechange_us",
@@ -274,6 +277,17 @@ class PerfJournal_test : public beast::unit_test::Suite
                  "total_us"}));
             BEAST_EXPECT(fl.at("seq") == seq);
             BEAST_EXPECT(fl.at("txs") == "3");
+        }
+
+        auto const closes = events("close");
+        if (BEAST_EXPECT(closes.size() == 1))
+        {
+            auto const& fl = closes.front();
+            BEAST_EXPECT(
+                hasCounts(fl, {"seq", "close_ms", "open_ms", "txs", "close_resolution_s"}));
+            BEAST_EXPECT(fl.at("seq") == seq);
+            BEAST_EXPECT(fl.at("txs") == "3");
+            BEAST_EXPECT(fl.at("close_resolution_s") != "0");
         }
 
         auto const advances = events("advance");
@@ -303,6 +317,47 @@ class PerfJournal_test : public beast::unit_test::Suite
         BEAST_EXPECT(published);
     }
 
+    void
+    testCloseTimes()
+    {
+        testcase("close line carries wall-clock close and open time");
+        using namespace jtx;
+        using namespace std::chrono;
+        auto env = makeEnv();
+        env->app().getJobQueue().rendezvous();
+
+        auto const msSinceEpoch = [] {
+            return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        };
+
+        auto const before = msSinceEpoch();
+        env->close();
+        auto const after = msSinceEpoch();
+        auto closes = events("close");
+        if (BEAST_EXPECT(closes.size() == 1))
+        {
+            auto const& fl = closes.front();
+            BEAST_EXPECT(
+                hasCounts(fl, {"seq", "close_ms", "open_ms", "txs", "close_resolution_s"}));
+            BEAST_EXPECT(fl.at("seq") == std::to_string(env->closed()->seq()));
+            auto const closeMs = std::stoll(fl.at("close_ms"));
+            BEAST_EXPECT(closeMs >= before && closeMs <= after);
+            BEAST_EXPECT(fl.at("open_ms") == "0");
+            BEAST_EXPECT(fl.at("txs") == "0");
+        }
+
+        std::this_thread::sleep_for(milliseconds{20});
+        clearLines();
+        env->close();
+        closes = events("close");
+        if (BEAST_EXPECT(closes.size() == 1))
+        {
+            auto const& fl = closes.front();
+            BEAST_EXPECT(fl.at("seq") == std::to_string(env->closed()->seq()));
+            BEAST_EXPECT(hasCounts(fl, {"open_ms"}) && std::stoll(fl.at("open_ms")) >= 20);
+        }
+    }
+
 public:
     void
     run() override
@@ -310,6 +365,7 @@ public:
         testRpcStartup();
         testSubmit();
         testClose();
+        testCloseTimes();
     }
 };
 

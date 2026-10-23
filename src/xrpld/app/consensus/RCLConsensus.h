@@ -87,6 +87,9 @@ class RCLConsensus
         CensorshipDetector<TxID, LedgerIndex> censorshipDetector_;
         NegativeUNLVote nUnlVote_;
 
+        // When this node last closed a ledger; read and written only in onClose.
+        std::optional<std::chrono::steady_clock::time_point> lastClose_;
+
     public:
         using LedgerT = RCLCxLedger;
         using NodeIDT = NodeID;

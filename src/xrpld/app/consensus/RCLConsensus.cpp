@@ -332,6 +332,13 @@ RCLConsensus::Adaptor::onClose(
     bool const wrongLCL = mode == ConsensusMode::WrongLedger;
     bool const proposing = mode == ConsensusMode::Proposing;
 
+    auto const closeWall = std::chrono::system_clock::now();
+    auto const closeSteady = std::chrono::steady_clock::now();
+    auto const openMs = lastClose_
+        ? std::chrono::duration_cast<std::chrono::milliseconds>(closeSteady - *lastClose_).count()
+        : 0;
+    lastClose_ = closeSteady;
+
     notify(protocol::neCLOSING_LEDGER, ledger, !wrongLCL);
 
     auto const& prevLedger = ledger.ledger;
@@ -386,6 +393,22 @@ RCLConsensus::Adaptor::onClose(
 
     // Now we need an immutable snapshot
     initialSet = initialSet->snapShot(false);
+
+    // Counting the position's transactions walks the set, so only when Perf logs it.
+    if (perfJ_.active(beast::Severity::Info))
+    {
+        std::size_t initialTxs = 0;
+        initialSet->visitLeaves([&initialTxs](auto const&) { ++initialTxs; });
+        // The close time resolution Consensus uses for this round.
+        auto const closeResolution = getNextLedgerTimeResolution(
+            ledger.closeTimeResolution(), ledger.closeAgree(), ledger.seq() + 1);
+        JLOG(perfJ_.info()) << "close seq=" << ledger.seq() + 1 << " close_ms="
+                            << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   closeWall.time_since_epoch())
+                                   .count()
+                            << " open_ms=" << openMs << " txs=" << initialTxs
+                            << " close_resolution_s=" << closeResolution.count();
+    }
 
     if (!wrongLCL)
     {
@@ -746,7 +769,8 @@ RCLConsensus::Adaptor::doAccept(
                         << " notify_us=" << notifyUs << " censorship_us=" << censorshipUs
                         << " validate_us=" << validateUs
                         << " consensusbuilt_us=" << consensusBuiltUs
-                        << " disputes_us=" << disputesUs << " lock_us=" << lockUs
+                        << " disputes_us=" << disputesUs
+                        << " round_ms=" << result.roundTime.read().count() << " lock_us=" << lockUs
                         << " openledger_us=" << openLedgerUs << " feechange_us=" << feeChangeUs
                         << " switchlcl_us=" << switchLclUs
                         << " total_us=" << perf::elapsedUs(start);
