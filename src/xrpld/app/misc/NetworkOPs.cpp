@@ -559,7 +559,7 @@ public:
     getBookSubscribersCount() override;
 
     bool
-    hasPublishListeners() override;
+    hasTxListeners() override;
 
     //
     // Monitoring: publisher side.
@@ -813,28 +813,11 @@ private:
         TER result);
 
     /**
-     * Whether a transactions, real-time transactions, book, account,
-     * account-history or MPT subscription exists. Takes streamLock_,
-     * bookLock_, accountLock_ and mptLock_ in turn.
-     */
-    bool
-    hasTxListeners();
-
-    /**
-     * The AcceptedLedger for a ledger, from the cache or built and cached.
-     */
-    std::shared_ptr<AcceptedLedger>
-    acceptedLedger(std::shared_ptr<ReadView const> const& lpAccepted);
-
-    /**
      * Send the ledgerClosed and book-changes stream updates for a ledger.
-     * Takes streamLock_ only. A null alpAccepted is built here if a ledger
-     * subscriber needs its transaction count.
+     * Takes streamLock_ only.
      */
     void
-    publishLedgerStreams(
-        std::shared_ptr<ReadView const> const& lpAccepted,
-        std::shared_ptr<AcceptedLedger const> const& alpAccepted);
+    publishLedgerStreams(std::shared_ptr<ReadView const> const& lpAccepted);
 
     /**
      * On the first published ledger only, start the delayed account-history
@@ -3418,16 +3401,7 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
 
     // Per-transaction work is done only for a listener or the trace log.
     bool const txListeners = hasTxListeners();
-    bool ledgerListeners = false;
-    {
-        std::scoped_lock const sl(streamLock_);
-        ledgerListeners = !streamMaps_[SLedger].empty();
-    }
     auto const trace = journal_.trace();
-
-    std::shared_ptr<AcceptedLedger> alpAccepted;
-    if (txListeners || ledgerListeners || trace)
-        alpAccepted = acceptedLedger(lpAccepted);
 
     JLOG(journal_.debug()) << "Publishing ledger " << lpAccepted->header().seq << " "
                            << lpAccepted->header().hash;
@@ -3435,11 +3409,24 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
     // Stream updates and the account-history kick-off touch different lock
     // domains; each helper takes only its own lock, so the two are never held
     // together.
-    publishLedgerStreams(lpAccepted, alpAccepted);
+    publishLedgerStreams(lpAccepted);
     kickoffAccountHistory(lpAccepted);
 
     if (!txListeners && !trace)
         return;
+
+    std::shared_ptr<AcceptedLedger> alpAccepted =
+        registry_.get().getAcceptedLedgerCache().fetch(lpAccepted->header().hash);
+    if (!alpAccepted)
+    {
+        alpAccepted = std::make_shared<AcceptedLedger>(lpAccepted);
+        registry_.get().getAcceptedLedgerCache().canonicalizeReplaceClient(
+            lpAccepted->header().hash, alpAccepted);
+    }
+
+    XRPL_ASSERT(
+        alpAccepted->getLedger().get() == lpAccepted.get(),
+        "xrpl::NetworkOPsImp::pubLedger : accepted input");
 
     // Don't lock since pubAcceptedTransaction is locking.
     for (auto const& accTx : *alpAccepted)
@@ -3452,28 +3439,8 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
     }
 }
 
-std::shared_ptr<AcceptedLedger>
-NetworkOPsImp::acceptedLedger(std::shared_ptr<ReadView const> const& lpAccepted)
-{
-    std::shared_ptr<AcceptedLedger> alpAccepted =
-        registry_.get().getAcceptedLedgerCache().fetch(lpAccepted->header().hash);
-    if (!alpAccepted)
-    {
-        alpAccepted = std::make_shared<AcceptedLedger>(lpAccepted);
-        registry_.get().getAcceptedLedgerCache().canonicalizeReplaceClient(
-            lpAccepted->header().hash, alpAccepted);
-    }
-
-    XRPL_ASSERT(
-        alpAccepted->getLedger().get() == lpAccepted.get(),
-        "xrpl::NetworkOPsImp::acceptedLedger : accepted input");
-    return alpAccepted;
-}
-
 void
-NetworkOPsImp::publishLedgerStreams(
-    std::shared_ptr<ReadView const> const& lpAccepted,
-    std::shared_ptr<AcceptedLedger const> const& alpAccepted)
+NetworkOPsImp::publishLedgerStreams(std::shared_ptr<ReadView const> const& lpAccepted)
 {
     // Hold each locked subscriber alive until after streamLock_ is released; a
     // last-reference ~InfoSub would otherwise re-acquire this non-recursive
@@ -3507,9 +3474,9 @@ NetworkOPsImp::publishLedgerStreams(
             jvObj[jss::gas_price] = lpAccepted->fees().gasPrice;
         }
 
-        // A subscriber that arrived after pubLedger looked has no AcceptedLedger yet.
+        // Counts the transaction map's entries without deserializing any.
         jvObj[jss::txn_count] =
-            json::UInt((alpAccepted ? alpAccepted : acceptedLedger(lpAccepted))->size());
+            static_cast<json::UInt>(std::distance(lpAccepted->txs.begin(), lpAccepted->txs.end()));
 
         if (mode_ >= OperatingMode::SYNCING)
         {
@@ -3640,17 +3607,6 @@ NetworkOPsImp::hasTxListeners()
     }
     std::scoped_lock const sl(mptLock_);
     return !subMPT_.empty();
-}
-
-bool
-NetworkOPsImp::hasPublishListeners()
-{
-    {
-        std::scoped_lock const sl(streamLock_);
-        if (!streamMaps_[SLedger].empty() || !streamMaps_[SBookChanges].empty())
-            return true;
-    }
-    return hasTxListeners();
 }
 
 // This routine should only be used to publish accepted or validated

@@ -2041,9 +2041,11 @@ LedgerMaster::doAdvance(std::unique_lock<std::recursive_mutex>& sl)
                     ScopeUnlock const sul{sl};
                     JLOG(journal_.debug()) << "tryAdvance publishing seq " << ledger->header().seq;
                     stepStart = SteadyClock::now();
-                    // Subscribers may query the database on publication, so
-                    // the save completes first only when one exists.
-                    setFullLedger(ledger, app_.getOPs().hasPublishListeners(), true);
+                    // A transaction listener may query the database on
+                    // publication, so the save completes first only when one
+                    // exists; ledger and book-changes messages carry nothing
+                    // the save writes.
+                    setFullLedger(ledger, app_.getOPs().hasTxListeners(), true);
                     setFullLedgerUs += perf::elapsedUs(stepStart);
                 }
 

@@ -36,6 +36,7 @@
 #include <ostream>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -363,14 +364,15 @@ class LedgerMaster_test : public beast::unit_test::Suite
         return false;
     }
 
-    // Publish a ledger through checkAccept and doAdvance and check whether
-    // publication waited for the save. The save is registered as scheduled
-    // beforehand, so a publication that does not save it itself leaves it
-    // pending until the test saves it.
+    // Publish a ledger through checkAccept and doAdvance with a subscriber to
+    // stream, if any, and check whether publication waited for the save. The
+    // save is registered as scheduled beforehand, so a publication that does
+    // not save it itself leaves it pending until the test saves it.
     void
-    testPublishSave(FeatureBitset features, bool subscribed, bool preScheduled)
+    testPublishSave(FeatureBitset features, std::string const& stream, bool preScheduled)
     {
-        testcase << "publish and save, " << (subscribed ? "ledger subscriber" : "no subscriber")
+        testcase << "publish and save, "
+                 << (stream.empty() ? "no subscriber" : stream + " subscriber")
                  << (preScheduled ? ", save scheduled before" : "");
 
         using namespace test::jtx;
@@ -382,12 +384,12 @@ class LedgerMaster_test : public beast::unit_test::Suite
         env.app().getJobQueue().rendezvous();
 
         auto wsc = makeWSClient(env.app().config());
-        if (subscribed)
+        if (!stream.empty())
         {
-            json::Value stream;
-            stream[jss::streams] = json::ValueType::Array;
-            stream[jss::streams].append("ledger");
-            auto const jv = wsc->invoke("subscribe", stream);
+            json::Value params;
+            params[jss::streams] = json::ValueType::Array;
+            params[jss::streams].append(stream);
+            auto const jv = wsc->invoke("subscribe", params);
             BEAST_EXPECT(jv[jss::status] == "success");
         }
 
@@ -404,10 +406,11 @@ class LedgerMaster_test : public beast::unit_test::Suite
 
         if (preScheduled)
         {
-            // A subscriber may query the database on publication, so the
-            // save completes first; otherwise publication leaves it to the
-            // job that scheduled it.
-            BEAST_EXPECT(saves.pending(seq) == !subscribed);
+            // A transaction subscriber may query the database on
+            // publication, so the save completes first; a ledger message
+            // carries nothing the save writes, so publication leaves it to
+            // the job that scheduled it.
+            BEAST_EXPECT(saves.pending(seq) == (stream != "transactions"));
             BEAST_EXPECT(pendSaveValidated(env.app(), next, true, true));
         }
 
@@ -430,9 +433,10 @@ public:
     {
         testTxnIdFromIndex(features);
         testCompleteLedgerRange(features);
-        testPublishSave(features, false, true);
-        testPublishSave(features, false, false);
-        testPublishSave(features, true, true);
+        testPublishSave(features, "", true);
+        testPublishSave(features, "", false);
+        testPublishSave(features, "ledger", true);
+        testPublishSave(features, "transactions", true);
     }
 };
 

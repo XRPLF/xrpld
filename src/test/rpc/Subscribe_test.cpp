@@ -2607,6 +2607,62 @@ public:
         }));
     }
 
+    // A ledger subscriber's txn_count counts every transaction in the ledger,
+    // a Batch's inner transactions included, as the AcceptedLedger does, and
+    // pubLedger builds no AcceptedLedger for it. With tx tables off nothing
+    // else builds one.
+    void
+    testPubLedgerLedgerSubscriber()
+    {
+        testcase("pubLedger with only a ledger subscriber");
+
+        using namespace std::chrono_literals;
+        using namespace jtx;
+        std::string logs;
+        Env env(
+            *this,
+            envconfig([](std::unique_ptr<Config> cfg) {
+                cfg->setUseTxTables(false);
+                return singleThreadIo(std::move(cfg));
+            }),
+            std::make_unique<CaptureLogs>(&logs),
+            beast::Severity::Error);
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        auto& cache = env.app().getAcceptedLedgerCache();
+
+        env.fund(XRP(10'000), alice, bob);
+        env.close();
+
+        auto wsc = makeWSClient(env.app().config());
+        json::Value stream;
+        stream[jss::streams] = json::ValueType::Array;
+        stream[jss::streams].append("ledger");
+        BEAST_EXPECT(wsc->invoke("subscribe", stream)[jss::status] == "success");
+
+        auto const seq = env.seq(alice);
+        auto const batchFee = batch::calcBatchFee(env, 0, 2);
+        env(batch::outer(alice, seq, batchFee, tfAllOrNothing),
+            batch::Inner(pay(alice, bob, XRP(1)), seq + 1),
+            batch::Inner(pay(alice, bob, XRP(2)), seq + 2));
+        env(noop(bob));
+        env.close();
+        env.app().getJobQueue().rendezvous();
+
+        auto const closed = env.closed();
+        auto const hash = closed->header().hash;
+        BEAST_EXPECT(env.app().getLedgerMaster().getPublishedLedger()->header().hash == hash);
+        BEAST_EXPECT(cache.fetch(hash) == nullptr);
+
+        // The Batch, its two inner transactions and the noop.
+        std::uint32_t const expected = 4;
+        BEAST_EXPECT(AcceptedLedger(closed).size() == expected);
+        BEAST_EXPECT(wsc->findMsg(5s, [&](auto const& jv) {
+            return jv[jss::type] == "ledgerClosed" && jv[jss::ledger_hash] == to_string(hash) &&
+                jv[jss::txn_count].asUInt() == expected;
+        }));
+    }
+
     // Every field of a validated transaction message, checked against the
     // closed ledger it was published from.
     void
@@ -2703,6 +2759,7 @@ public:
         testTransactionsAPIv2();
         testTransactionsProposed();
         testPubLedgerNoListeners();
+        testPubLedgerLedgerSubscriber();
         testValidatedTransactionMessage(1);
         testValidatedTransactionMessage(2);
         testManifests();
