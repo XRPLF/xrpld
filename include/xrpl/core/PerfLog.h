@@ -169,6 +169,17 @@ makePerfLog(
     beast::Journal journal,
     std::function<void()>&& signalStop);
 
+/**
+ * Microseconds elapsed on std::chrono::steady_clock since `start`.
+ */
+inline std::int64_t
+elapsedUs(std::chrono::steady_clock::time_point start)
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now() - start)
+        .count();
+}
+
 template <typename Func, class Rep, class Period>
 auto
 measureDurationAndLog(

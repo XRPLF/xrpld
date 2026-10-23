@@ -319,6 +319,7 @@ public:
         beast::insight::Collector::Ptr const& collector)
         : registry_(registry)
         , journal_(journal)
+        , perfJournal_(registry.getJournal("Perf"))
         , localTX_(makeLocalTxs())
         , mode_(startValid ? OperatingMode::FULL : OperatingMode::DISCONNECTED)
         , heartbeatTimer_(ioCtx)
@@ -937,6 +938,7 @@ private:
 
     std::reference_wrapper<ServiceRegistry> registry_;
     beast::Journal journal_;
+    beast::Journal perfJournal_;
 
     std::unique_ptr<LocalTxs> localTX_;
 
@@ -1703,9 +1705,14 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
     {
         std::unique_lock masterLock{registry_.get().getApp().getMasterMutex(), std::defer_lock};
         bool changed = false;
+        std::int64_t lockUs = 0;
+        std::int64_t modifyUs = 0;
         {
             std::unique_lock ledgerLock{ledgerMaster_.peekMutex(), std::defer_lock};
+            auto const lockStart = std::chrono::steady_clock::now();
             std::lock(masterLock, ledgerLock);
+            lockUs = perf::elapsedUs(lockStart);
+            auto const modifyStart = std::chrono::steady_clock::now();
             registry_.get().getOpenLedger().modify([&](OpenView& view, beast::Journal j) {
                 for (TransactionStatus& e : transactions)
                 {
@@ -1725,9 +1732,12 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 }
                 return changed;
             });
+            modifyUs = perf::elapsedUs(modifyStart);
         }
         if (changed)
             reportFeeChange();
+
+        auto const postStart = std::chrono::steady_clock::now();
 
         std::optional<LedgerIndex> validatedLedgerIndex;
         if (auto const l = ledgerMaster_.getValidatedLedger())
@@ -1922,6 +1932,14 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 }
             }
         }
+
+        JLOG(perfJournal_.info()) << "txbatch n=" << transactions.size() << " applied="
+                                  << std::ranges::count_if(
+                                         transactions,
+                                         [](TransactionStatus const& e) { return e.applied; })
+                                  << " modify_us=" << modifyUs << " lock_us=" << lockUs
+                                  << " post_us=" << perf::elapsedUs(postStart)
+                                  << " open_txs=" << newOL->txCount();
     }
 
     batchLock.lock();

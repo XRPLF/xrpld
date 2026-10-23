@@ -34,6 +34,7 @@
 #include <xrpl/consensus/ConsensusTypes.h>
 #include <xrpl/core/HashRouter.h>
 #include <xrpl/core/Job.h>
+#include <xrpl/core/PerfLog.h>
 #include <xrpl/crypto/csprng.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/json/json_writer.h>
@@ -122,6 +123,7 @@ RCLConsensus::Adaptor::Adaptor(
     , localTxs_(localTxs)
     , inboundTransactions_{inboundTransactions}
     , j_(journal)
+    , perfJ_(app.getJournal("Perf"))
     , validatorKeys_(validatorKeys)
     , valCookie_(1 + randInt(cryptoPrng(), std::numeric_limits<std::uint64_t>::max() - 1))
     , nUnlVote_(validatorKeys_.nodeID, j_)
@@ -460,6 +462,8 @@ RCLConsensus::Adaptor::doAccept(
     ConsensusMode const& mode,
     json::Value&& consensusJson)
 {
+    using SteadyClock = std::chrono::steady_clock;
+    auto const start = SteadyClock::now();
     prevProposers_ = result.proposers;
     prevRoundTime_ = result.roundTime.read();
 
@@ -503,8 +507,11 @@ RCLConsensus::Adaptor::doAccept(
 
     JLOG(j_.debug()) << "Building canonical tx set: " << retriableTxs.key();
 
+    auto stepStart = SteadyClock::now();
+    std::size_t txCount = 0;
     for (auto const& item : *result.txns.map)
     {
+        ++txCount;
         try
         {
             retriableTxs.insert(std::make_shared<STTx const>(SerialIter{item.slice()}));
@@ -516,7 +523,9 @@ RCLConsensus::Adaptor::doAccept(
             JLOG(j_.warn()) << "    Tx: " << item.key() << " throws: " << ex.what();
         }
     }
+    auto const canonicalUs = perf::elapsedUs(stepStart);
 
+    stepStart = SteadyClock::now();
     auto const built = buildLCL(
         prevLedger,
         retriableTxs,
@@ -525,12 +534,17 @@ RCLConsensus::Adaptor::doAccept(
         closeResolution,
         result.roundTime.read(),
         failed);
+    auto const buildUs = perf::elapsedUs(stepStart);
 
     auto const newLCLHash = built.id();
     JLOG(j_.debug()) << "Built ledger #" << built.seq() << ": " << newLCLHash;
 
     // Tell directly connected peers that we have a new LCL
+    stepStart = SteadyClock::now();
     notify(protocol::neACCEPTED_LEDGER, built, haveCorrectLCL);
+    auto const notifyUs = perf::elapsedUs(stepStart);
+
+    stepStart = SteadyClock::now();
 
     // As long as we're in sync with the network, attempt to detect attempts
     // at censorship of transaction by tracking which ones don't make it in
@@ -570,7 +584,9 @@ RCLConsensus::Adaptor::doAccept(
                 return false;
             });
     }
+    auto const censorshipUs = perf::elapsedUs(stepStart);
 
+    stepStart = SteadyClock::now();
     if (validating_)
         validating_ = ledgerMaster_.isCompatible(*built.ledger, j_.warn(), "Not validating");
 
@@ -583,9 +599,17 @@ RCLConsensus::Adaptor::doAccept(
     {
         JLOG(j_.info()) << "CNF buildLCL " << newLCLHash;
     }
+    auto const validateUs = perf::elapsedUs(stepStart);
 
     // See if we can accept a ledger as fully-validated
+    stepStart = SteadyClock::now();
     ledgerMaster_.consensusBuilt(built.ledger, result.txns.id(), std::move(consensusJson));
+    auto const consensusBuiltUs = perf::elapsedUs(stepStart);
+
+    std::int64_t disputesUs = 0;
+    std::int64_t lockUs = 0;
+    std::int64_t openLedgerUs = 0;
+    std::int64_t feeChangeUs = 0;
 
     //-------------------------------------------------------------------------
     {
@@ -600,6 +624,7 @@ RCLConsensus::Adaptor::doAccept(
         // ordered logically "sooner" than transactions not mentioned
         // in the previous consensus round.
         //
+        stepStart = SteadyClock::now();
         bool anyDisputes = false;
         for (auto const& [_, dispute] : result.disputes)
         {
@@ -633,10 +658,14 @@ RCLConsensus::Adaptor::doAccept(
             }
         }
 
+        disputesUs = perf::elapsedUs(stepStart);
+
         // Build new open ledger
         std::unique_lock lock{app_.getMasterMutex(), std::defer_lock};
         std::unique_lock sl{ledgerMaster_.peekMutex(), std::defer_lock};
+        stepStart = SteadyClock::now();
         std::lock(lock, sl);
+        lockUs = perf::elapsedUs(stepStart);
 
         auto const lastVal = ledgerMaster_.getValidatedLedger();
         std::optional<Rules> rules;
@@ -648,6 +677,7 @@ RCLConsensus::Adaptor::doAccept(
         {
             rules.emplace(app_.config().features);
         }
+        stepStart = SteadyClock::now();
         app_.getOpenLedger().accept(
             app_,
             *rules,
@@ -661,15 +691,21 @@ RCLConsensus::Adaptor::doAccept(
                 // Stuff the ledger with transactions from the queue.
                 return app_.getTxQ().accept(app_, view);
             });
+        openLedgerUs = perf::elapsedUs(stepStart);
 
         // Signal a potential fee change to subscribers after the open ledger
         // is created
+        stepStart = SteadyClock::now();
         app_.getOPs().reportFeeChange();
+        feeChangeUs = perf::elapsedUs(stepStart);
     }
 
     //-------------------------------------------------------------------------
+    std::int64_t switchLclUs = 0;
     {
+        stepStart = SteadyClock::now();
         ledgerMaster_.switchLCL(built.ledger);
+        switchLclUs = perf::elapsedUs(stepStart);
 
         // Do these need to exist?
         XRPL_ASSERT(
@@ -702,6 +738,16 @@ RCLConsensus::Adaptor::doAccept(
 
         app_.getTimeKeeper().adjustCloseTime(offset);
     }
+
+    JLOG(perfJ_.info()) << "accept seq=" << built.seq() << " txs=" << txCount
+                        << " canonical_us=" << canonicalUs << " build_us=" << buildUs
+                        << " notify_us=" << notifyUs << " censorship_us=" << censorshipUs
+                        << " validate_us=" << validateUs
+                        << " consensusbuilt_us=" << consensusBuiltUs
+                        << " disputes_us=" << disputesUs << " lock_us=" << lockUs
+                        << " openledger_us=" << openLedgerUs << " feechange_us=" << feeChangeUs
+                        << " switchlcl_us=" << switchLclUs
+                        << " total_us=" << perf::elapsedUs(start);
 }
 
 void

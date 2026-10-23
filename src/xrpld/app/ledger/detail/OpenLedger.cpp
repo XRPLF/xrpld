@@ -9,6 +9,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/core/HashRouter.h>
+#include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
@@ -27,6 +28,7 @@
 
 #include <xrpl.pb.h>
 
+#include <chrono>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -41,8 +43,9 @@ namespace xrpl {
 OpenLedger::OpenLedger(
     std::shared_ptr<Ledger const> const& ledger,
     CachedSLEs& cache,
-    beast::Journal journal)
-    : j_(journal), cache_(cache), current_(create(ledger->rules(), ledger))
+    beast::Journal journal,
+    beast::Journal perfJournal)
+    : j_(journal), perfJ_(perfJournal), cache_(cache), current_(create(ledger->rules(), ledger))
 {
 }
 
@@ -63,14 +66,23 @@ OpenLedger::current() const
 bool
 OpenLedger::modify(ModifyType const& f)
 {
+    auto const start = std::chrono::steady_clock::now();
     std::scoped_lock const lock1(modifyMutex_);
+    auto const lockUs = perf::elapsedUs(start);
+    auto const baseTxs = current_->txCount();
+    auto const copyStart = std::chrono::steady_clock::now();
     auto next = std::make_shared<OpenView>(*current_);
+    auto const copyUs = perf::elapsedUs(copyStart);
+    auto const fStart = std::chrono::steady_clock::now();
     auto const changed = f(*next, j_);
+    auto const fUs = perf::elapsedUs(fStart);
     if (changed)
     {
         std::scoped_lock const lock2(currentMutex_);
         current_ = std::move(next);
     }
+    JLOG(perfJ_.info()) << "modify lock_us=" << lockUs << " copy_us=" << copyUs << " f_us=" << fUs
+                        << " base_txs=" << baseTxs << " changed=" << (changed ? 1 : 0);
     return changed;
 }
 

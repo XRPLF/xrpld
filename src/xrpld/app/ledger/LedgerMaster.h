@@ -884,6 +884,11 @@ private:
     beast::Journal journal_;
 
     /**
+     * Log sink for the per-pass timing line of doAdvance().
+     */
+    beast::Journal perfJournal_;
+
+    /**
      * Guards pubLedger_, pathLedger_, lastValidLedger_, the held transactions
      * and the job flags other than the atomic gotFetchPackThread_.
      * closedLedger_ and validLedger_ lock themselves for reads and are changed

@@ -34,6 +34,7 @@
 #include <xrpl/beast/utility/Zero.h>
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/core/Job.h>
+#include <xrpl/core/PerfLog.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/AmendmentTable.h>
 #include <xrpl/ledger/Ledger.h>
@@ -151,6 +152,7 @@ LedgerMaster::LedgerMaster(
     beast::Journal journal)
     : app_(app)
     , journal_(journal)
+    , perfJournal_(app.getJournal("Perf"))
     , ledgerHistory_(collector, app)
     , standalone_(app_.config().standalone())
     , fetchDepth_(app_.getSHAMapStore().clampFetchDepth(app_.config().fetchDepth))
@@ -1957,12 +1959,24 @@ LedgerMaster::fetchForHistory(
 void
 LedgerMaster::doAdvance(std::unique_lock<std::recursive_mutex>& sl)
 {
+    using SteadyClock = std::chrono::steady_clock;
     do
     {
+        auto const passStart = SteadyClock::now();
+        std::int64_t prevMissingUs = 0;
+        std::int64_t fetchForHistoryUs = 0;
+        std::int64_t setFullLedgerUs = 0;
+        std::int64_t setPubLedgerUs = 0;
+        std::int64_t pubLedgerUs = 0;
+        std::int64_t newPFWorkUs = 0;
+        LedgerIndex pubSeq = 0;
+
         advanceWork_ = false;  // If there's work to do, we'll make progress
         bool progress = false;
 
+        auto stepStart = SteadyClock::now();
         auto const pubLedgers = findNewLedgersToPublish(sl);
+        auto const findUs = perf::elapsedUs(stepStart);
         if (pubLedgers.empty())
         {
             if (!standalone_ && !app_.getFeeTrack().isLoadedLocal() &&
@@ -1974,6 +1988,7 @@ LedgerMaster::doAdvance(std::unique_lock<std::recursive_mutex>& sl)
                 // We are in sync, so can acquire
                 InboundLedger::Reason const reason = InboundLedger::Reason::HISTORY;
                 std::optional<std::uint32_t> missing;
+                stepStart = SteadyClock::now();
                 {
                     std::scoped_lock const sll(completeLock_);
                     missing = prevMissing(
@@ -1981,6 +1996,7 @@ LedgerMaster::doAdvance(std::unique_lock<std::recursive_mutex>& sl)
                         pubLedger_->header().seq,
                         app_.getNodeStore().earliestLedgerSeq());
                 }
+                prevMissingUs = perf::elapsedUs(stepStart);
                 if (missing)
                 {
                     JLOG(journal_.trace()) << "tryAdvance discovered missing " << *missing;
@@ -2001,7 +2017,9 @@ LedgerMaster::doAdvance(std::unique_lock<std::recursive_mutex>& sl)
                 }
                 if (missing)
                 {
+                    stepStart = SteadyClock::now();
                     fetchForHistory(*missing, progress, reason, sl);
+                    fetchForHistoryUs = perf::elapsedUs(stepStart);
                     if (validLedgerSeq_ != pubLedgerSeq_)
                     {
                         JLOG(journal_.debug()) << "tryAdvance found last valid changed";
@@ -2024,20 +2042,37 @@ LedgerMaster::doAdvance(std::unique_lock<std::recursive_mutex>& sl)
                 {
                     ScopeUnlock const sul{sl};
                     JLOG(journal_.debug()) << "tryAdvance publishing seq " << ledger->header().seq;
+                    stepStart = SteadyClock::now();
                     setFullLedger(ledger, true, true);
+                    setFullLedgerUs += perf::elapsedUs(stepStart);
                 }
 
+                stepStart = SteadyClock::now();
                 setPubLedger(ledger);
+                setPubLedgerUs += perf::elapsedUs(stepStart);
 
                 {
                     ScopeUnlock const sul{sl};
+                    stepStart = SteadyClock::now();
                     app_.getOPs().pubLedger(ledger);
+                    pubLedgerUs += perf::elapsedUs(stepStart);
                 }
+                pubSeq = ledger->header().seq;
             }
 
             app_.getOPs().clearNeedNetworkLedger();
+            stepStart = SteadyClock::now();
             progress = newPFWork("PthFindNewLed", sl);
+            newPFWorkUs = perf::elapsedUs(stepStart);
         }
+        JLOG(perfJournal_.info()) << "advance published=" << pubLedgers.size() << " seq=" << pubSeq
+                                  << " find_us=" << findUs << " prevmissing_us=" << prevMissingUs
+                                  << " fetchforhistory_us=" << fetchForHistoryUs
+                                  << " setfullledger_us=" << setFullLedgerUs
+                                  << " setpubledger_us=" << setPubLedgerUs
+                                  << " publedger_us=" << pubLedgerUs
+                                  << " newpfwork_us=" << newPFWorkUs
+                                  << " total_us=" << perf::elapsedUs(passStart);
         if (progress)
             advanceWork_ = true;
     } while (advanceWork_);

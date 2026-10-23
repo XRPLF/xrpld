@@ -1714,7 +1714,7 @@ ApplicationImp::startGenesisLedger()
         logicError("startGenesisLedger: genesis ledger map is invalid");
         // LCOV_EXCL_STOP
     }
-    openLedger_.emplace(next, cachedSLEs_, logs_->journal("OpenLedger"));
+    openLedger_.emplace(next, cachedSLEs_, logs_->journal("OpenLedger"), logs_->journal("Perf"));
     ledgerMaster_->storeLedger(next);
     ledgerMaster_->switchLCL(next);
 }
@@ -2075,7 +2075,8 @@ ApplicationImp::loadOldLedger(
         ledgerMaster_->switchLCL(loadLedger);
         loadLedger->setValidated();
         ledgerMaster_->setFullLedger(loadLedger, true, false);
-        openLedger_.emplace(loadLedger, cachedSLEs_, logs_->journal("OpenLedger"));
+        openLedger_.emplace(
+            loadLedger, cachedSLEs_, logs_->journal("OpenLedger"), logs_->journal("Perf"));
 
         if (replay)
         {

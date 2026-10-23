@@ -43,6 +43,7 @@ class OpenLedger
 {
 private:
     beast::Journal const j_;
+    beast::Journal const perfJ_;
     CachedSLEs& cache_;
     std::mutex mutable modifyMutex_;
     std::mutex mutable currentMutex_;
@@ -72,11 +73,13 @@ public:
      * Create a new open ledger object.
      *
      * @param ledger A closed ledger
+     * @param perfJournal journal for the per-call timing line of modify()
      */
     explicit OpenLedger(
         std::shared_ptr<Ledger const> const& ledger,
         CachedSLEs& cache,
-        beast::Journal journal);
+        beast::Journal journal,
+        beast::Journal perfJournal);
 
     /**
      * Returns `true` if there are no transactions.

@@ -1,0 +1,318 @@
+#include <test/jtx/Account.h>
+#include <test/jtx/Env.h>
+#include <test/jtx/amount.h>
+#include <test/jtx/envconfig.h>
+#include <test/jtx/pay.h>
+
+#include <xrpld/core/Config.h>
+
+#include <xrpl/basics/Log.h>
+#include <xrpl/beast/unit_test/suite.h>
+#include <xrpl/beast/utility/Journal.h>
+#include <xrpl/config/Constants.h>
+#include <xrpl/core/JobQueue.h>
+#include <xrpl/tx/Schedule.h>
+
+#include <boost/algorithm/string/predicate.hpp>
+
+#include <algorithm>
+#include <cstdlib>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace xrpl::test {
+
+/**
+ * Logs that keep every line written to the "Perf" partition and drop the rest.
+ */
+class PerfLines : public Logs
+{
+public:
+    struct Store
+    {
+        std::mutex mutex;
+        std::vector<std::string> lines;
+    };
+
+private:
+    std::shared_ptr<Store> store_;
+
+    class PerfSink : public beast::Journal::Sink
+    {
+        std::shared_ptr<Store> store_;
+
+    public:
+        PerfSink(beast::Severity threshold, std::shared_ptr<Store> store)
+            : beast::Journal::Sink(threshold, false), store_(std::move(store))
+        {
+        }
+
+        void
+        write(beast::Severity, std::string const& text) override
+        {
+            std::scoped_lock const lock(store_->mutex);
+            store_->lines.push_back(text);
+        }
+
+        void
+        writeAlways(beast::Severity level, std::string const& text) override
+        {
+            write(level, text);
+        }
+    };
+
+    class NullSink : public beast::Journal::Sink
+    {
+    public:
+        explicit NullSink(beast::Severity threshold) : beast::Journal::Sink(threshold, false)
+        {
+        }
+
+        void
+        write(beast::Severity, std::string const&) override
+        {
+        }
+
+        void
+        writeAlways(beast::Severity, std::string const&) override
+        {
+        }
+    };
+
+public:
+    explicit PerfLines(std::shared_ptr<Store> store)
+        : Logs(beast::Severity::Error), store_(std::move(store))
+    {
+    }
+
+    std::unique_ptr<beast::Journal::Sink>
+    makeSink(std::string const& partition, beast::Severity threshold) override
+    {
+        if (boost::iequals(partition, "Perf"))
+            return std::make_unique<PerfSink>(threshold, store_);
+        return std::make_unique<NullSink>(threshold);
+    }
+};
+
+class PerfJournal_test : public beast::unit_test::Suite
+{
+    using Fields = std::map<std::string, std::string>;
+
+    std::shared_ptr<PerfLines::Store> store_;
+
+    // An Env whose [rpc_startup] turns the Perf partition up to info.
+    std::unique_ptr<jtx::Env>
+    makeEnv()
+    {
+        store_ = std::make_shared<PerfLines::Store>();
+        auto cfg = jtx::envconfig();
+        cfg->section(Sections::kRpcStartup)
+            .append(R"({ "command": "log_level", "partition": "Perf", "severity": "info" })");
+        return std::make_unique<jtx::Env>(
+            *this, std::move(cfg), std::make_unique<PerfLines>(store_));
+    }
+
+    void
+    clearLines()
+    {
+        std::scoped_lock const lock(store_->mutex);
+        store_->lines.clear();
+    }
+
+    // Field maps of every captured line whose first token is `event`.
+    std::vector<Fields>
+    events(std::string const& event)
+    {
+        std::vector<std::string> lines;
+        {
+            std::scoped_lock const lock(store_->mutex);
+            lines = store_->lines;
+        }
+        std::vector<Fields> out;
+        for (auto const& line : lines)
+        {
+            std::istringstream in(line);
+            std::string token;
+            if (!(in >> token) || token != event)
+                continue;
+            Fields f;
+            while (in >> token)
+            {
+                auto const eq = token.find('=');
+                if (eq != std::string::npos)
+                    f[token.substr(0, eq)] = token.substr(eq + 1);
+            }
+            out.push_back(std::move(f));
+        }
+        return out;
+    }
+
+    // True when every key is present with an unsigned decimal value.
+    static bool
+    hasCounts(Fields const& f, std::vector<std::string> const& keys)
+    {
+        return std::ranges::all_of(keys, [&](std::string const& k) {
+            auto const it = f.find(k);
+            return it != f.end() && !it->second.empty() &&
+                std::ranges::all_of(it->second, [](char c) { return c >= '0' && c <= '9'; });
+        });
+    }
+
+    void
+    testRpcStartup()
+    {
+        testcase("rpc_startup enables Perf at info");
+        auto env = makeEnv();
+        BEAST_EXPECT(env->app().getLogs().get("Perf").threshold() == beast::Severity::Info);
+        BEAST_EXPECT(env->app().getLogs().get("NetworkOPs").threshold() == beast::Severity::Error);
+    }
+
+    void
+    testSubmit()
+    {
+        testcase("txbatch and modify on submit");
+        using namespace jtx;
+        auto env = makeEnv();
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env->fund(XRP(10'000), alice, bob);
+        env->close();
+        env->app().getJobQueue().rendezvous();
+
+        clearLines();
+        (*env)(pay(alice, bob, XRP(10)));
+        env->app().getJobQueue().rendezvous();
+
+        auto const batches = events("txbatch");
+        if (BEAST_EXPECT(batches.size() == 1))
+        {
+            auto const& f = batches.front();
+            BEAST_EXPECT(
+                hasCounts(f, {"n", "applied", "modify_us", "lock_us", "post_us", "open_txs"}));
+            BEAST_EXPECT(f.at("n") == "1");
+            BEAST_EXPECT(f.at("applied") == "1");
+            BEAST_EXPECT(f.at("open_txs") == "1");
+        }
+
+        auto const modifies = events("modify");
+        if (BEAST_EXPECT(modifies.size() == 1))
+        {
+            auto const& f = modifies.front();
+            BEAST_EXPECT(hasCounts(f, {"lock_us", "copy_us", "f_us", "base_txs", "changed"}));
+            BEAST_EXPECT(f.at("base_txs") == "0");
+            BEAST_EXPECT(f.at("changed") == "1");
+        }
+    }
+
+    void
+    testClose()
+    {
+        testcase("build, accept and advance on close");
+        using namespace jtx;
+        auto env = makeEnv();
+        Account const a{"a"}, b{"b"}, c{"c"}, d{"d"}, e{"e"}, f{"f"};
+        env->fund(XRP(10'000), a, b, c, d, e, f);
+        env->close();
+
+        (*env)(pay(a, b, XRP(10)));
+        (*env)(pay(c, d, XRP(10)));
+        (*env)(pay(e, f, XRP(10)));
+        env->app().getJobQueue().rendezvous();
+        clearLines();
+        env->close();
+        env->app().getJobQueue().rendezvous();
+
+        auto const seq = std::to_string(env->closed()->seq());
+        bool const parallel = parallelApplyEnabledFrom(std::getenv("XRPL_PARALLEL_APPLY"));
+
+        auto const builds = events("build");
+        if (BEAST_EXPECT(builds.size() == 1))
+        {
+            auto const& fl = builds.front();
+            BEAST_EXPECT(hasCounts(
+                fl,
+                {"seq",
+                 "txs",
+                 "scheduled",
+                 "groups",
+                 "largest",
+                 "workers",
+                 "pass0_us",
+                 "passes",
+                 "total_us"}));
+            BEAST_EXPECT(fl.at("seq") == seq);
+            BEAST_EXPECT(fl.at("txs") == "3");
+            BEAST_EXPECT(fl.at("scheduled") == (parallel ? "1" : "0"));
+            BEAST_EXPECT(fl.at("groups") == (parallel ? "3" : "0"));
+            BEAST_EXPECT(fl.at("largest") == (parallel ? "1" : "0"));
+        }
+
+        auto const accepts = events("accept");
+        if (BEAST_EXPECT(accepts.size() == 1))
+        {
+            auto const& fl = accepts.front();
+            BEAST_EXPECT(hasCounts(
+                fl,
+                {"seq",
+                 "txs",
+                 "canonical_us",
+                 "build_us",
+                 "notify_us",
+                 "censorship_us",
+                 "validate_us",
+                 "consensusbuilt_us",
+                 "disputes_us",
+                 "lock_us",
+                 "openledger_us",
+                 "feechange_us",
+                 "switchlcl_us",
+                 "total_us"}));
+            BEAST_EXPECT(fl.at("seq") == seq);
+            BEAST_EXPECT(fl.at("txs") == "3");
+        }
+
+        auto const advances = events("advance");
+        BEAST_EXPECT(!advances.empty());
+        bool published = false;
+        for (auto const& fl : advances)
+        {
+            BEAST_EXPECT(hasCounts(
+                fl,
+                {"published",
+                 "seq",
+                 "find_us",
+                 "prevmissing_us",
+                 "fetchforhistory_us",
+                 "setfullledger_us",
+                 "setpubledger_us",
+                 "publedger_us",
+                 "newpfwork_us",
+                 "total_us"}));
+            if (fl.contains("published") && fl.at("published") != "0")
+            {
+                published = true;
+                BEAST_EXPECT(fl.at("published") == "1");
+                BEAST_EXPECT(fl.at("seq") == seq);
+            }
+        }
+        BEAST_EXPECT(published);
+    }
+
+public:
+    void
+    run() override
+    {
+        testRpcStartup();
+        testSubmit();
+        testClose();
+    }
+};
+
+BEAST_DEFINE_TESTSUITE(PerfJournal, app, xrpl);
+
+}  // namespace xrpl::test

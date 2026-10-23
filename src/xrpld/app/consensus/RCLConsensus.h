@@ -62,6 +62,7 @@ class RCLConsensus
         LocalTxs& localTxs_;
         InboundTransactions& inboundTransactions_;
         beast::Journal const j_;
+        beast::Journal const perfJ_;
 
         // If the server is validating, the necessary keying information:
         ValidatorKeys const& validatorKeys_;

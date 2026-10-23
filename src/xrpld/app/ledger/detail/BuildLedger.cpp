@@ -9,6 +9,7 @@
 #include <xrpl/basics/contract.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/instrumentation.h>
+#include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
@@ -25,7 +26,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <memory>
@@ -134,6 +137,22 @@ parallelApplyWorkers()
 }
 
 /**
+ * What a scheduled first pass did.
+ */
+struct ScheduledPass
+{
+    int applied = 0;
+    /**
+     * Independent groups applied; 1 when the merge fell back to serial.
+     */
+    std::size_t groups = 0;
+    /**
+     * Transactions in the largest group.
+     */
+    std::size_t largest = 0;
+};
+
+/**
  * The first apply pass of applyTransactions, run through the access-set
  * scheduler.
  *
@@ -141,11 +160,10 @@ parallelApplyWorkers()
  * outcome the serial first pass would give it, and is erased from `txns`
  * (applied or failed) or left there (retry) exactly as that pass would.
  *
- * @return the number of transactions applied, or std::nullopt when the set has
- *         to apply serially; `txns` then holds every transaction not already
- *         in `built`.
+ * @return what the pass did, or std::nullopt when the set has to apply
+ *         serially; `txns` then holds every transaction not already in `built`.
  */
-std::optional<int>
+std::optional<ScheduledPass>
 applyFirstPassScheduled(
     Application& app,
     std::shared_ptr<Ledger const> const& built,
@@ -201,7 +219,16 @@ applyFirstPassScheduled(
 
     JLOG(j.debug()) << "Parallel apply: " << res.applied << " applied across " << res.groupCount
                     << " group(s)";
-    return static_cast<int>(res.applied);
+
+    std::size_t largest = ordered.size();
+    if (!res.fullySerial)
+    {
+        largest = 0;
+        for (auto const& g : sched.groups)
+            largest = std::max(largest, g.txns.size());
+    }
+    return ScheduledPass{
+        .applied = static_cast<int>(res.applied), .groups = res.groupCount, .largest = largest};
 }
 
 }  // namespace
@@ -225,24 +252,32 @@ applyTransactions(
     OpenView& view,
     beast::Journal j)
 {
+    auto const start = std::chrono::steady_clock::now();
+    auto const inputTxs = txns.size();
+    std::optional<ScheduledPass> scheduled;
+    std::int64_t pass0Us = 0;
+    int passes = 0;
+
     bool certainRetry = true;
     std::size_t count = 0;
 
     // Attempt to apply all of the retriable transactions
     for (int pass = 0; pass < LEDGER_TOTAL_PASSES; ++pass)
     {
+        auto const passStart = std::chrono::steady_clock::now();
+        ++passes;
         JLOG(j.debug()) << (certainRetry ? "Pass: " : "Final pass: ") << pass << " begins ("
                         << txns.size() << " transactions)";
         int changes = 0;
 
-        std::optional<int> scheduled;
         if (pass == 0 && parallelApplyEnabled())
             scheduled = applyFirstPassScheduled(app, built, txns, failed, view, j);
-        if (scheduled)
-            changes = *scheduled;
+        bool const scheduledPass = pass == 0 && scheduled;
+        if (scheduledPass)
+            changes = scheduled->applied;
 
         // A scheduled first pass has already applied every transaction it could.
-        auto it = scheduled ? txns.end() : txns.begin();
+        auto it = scheduledPass ? txns.end() : txns.begin();
 
         while (it != txns.end())
         {
@@ -282,6 +317,8 @@ applyTransactions(
 
         JLOG(j.debug()) << (certainRetry ? "Pass: " : "Final pass: ") << pass << " completed ("
                         << changes << " changes)";
+        if (pass == 0)
+            pass0Us = perf::elapsedUs(passStart);
 
         // Accumulate changes.
         count += changes;
@@ -298,6 +335,15 @@ applyTransactions(
     // If there are any transactions left, we must have
     // tried them in at least one final pass
     XRPL_ASSERT(txns.empty() || !certainRetry, "xrpl::applyTransactions : retry transactions");
+
+    auto const perfJ = app.getJournal("Perf");
+    JLOG(perfJ.info()) << "build seq=" << built->header().seq << " txs=" << inputTxs
+                       << " scheduled=" << (scheduled ? 1 : 0)
+                       << " groups=" << (scheduled ? scheduled->groups : 0)
+                       << " largest=" << (scheduled ? scheduled->largest : 0)
+                       << " workers=" << (parallelApplyEnabled() ? parallelApplyWorkers() : 0)
+                       << " pass0_us=" << pass0Us << " passes=" << passes
+                       << " total_us=" << perf::elapsedUs(start);
     return count;
 }
 
