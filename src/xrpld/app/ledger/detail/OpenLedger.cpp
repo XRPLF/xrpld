@@ -124,9 +124,15 @@ OpenLedger::accept(
     // Call the modifier
     if (f)
         f(*next, j_);
-    // Apply local tx
+    // Apply local tx; one already in the closed ledger or the new open view would fail
     for (auto const& item : locals)
     {
+        auto const txId = item.second->getTransactionID();
+        if (ledger->txExists(txId) || next->txExists(txId))
+        {
+            ++counts.localsSkipped;
+            continue;
+        }
         ++counts.localsApplied;
         app.getTxQ().apply(app, *next, item.second, flags, j_);
     }

@@ -227,11 +227,44 @@ class OpenLedger_test : public beast::unit_test::Suite
         BEAST_EXPECT(open->txExists(t3->getTransactionID()));
     }
 
+    void
+    testLocalsSkipped()
+    {
+        testcase("local transactions in the closed ledger or the new open view are not reapplied");
+        Fixture fx(*this);
+        auto const& base = *fx.base;
+        // t1: open and closed. t2: closed only. t3: open only. t4: local only.
+        auto const t1 = fx.payment(fx.alice, fx.bob, Fixture::seqIn(base, fx.alice), 1'000);
+        auto const t2 = fx.payment(fx.carol, fx.bob, Fixture::seqIn(base, fx.carol), 1'000);
+        auto const t3 = fx.payment(fx.dave, fx.bob, Fixture::seqIn(base, fx.dave), 1'000);
+        auto const t4 = fx.payment(fx.bob, fx.alice, Fixture::seqIn(base, fx.bob), 1'000);
+        BEAST_EXPECT(fx.submit(t1) && fx.submit(t3));
+
+        auto const built = fx.build(fx.base, {t1, t2});
+        BEAST_EXPECT(built->txExists(t2->getTransactionID()));
+
+        OrderedTxs locals(uint256{});
+        for (auto const& tx : {t1, t2, t3, t4})
+            locals.insert(tx);
+        OrderedTxs retries(uint256{});
+        fx.accept(built, locals, false, retries);
+
+        auto const f = fx.openAccept();
+        BEAST_EXPECT(field(f, "locals_skipped") == "3");
+        BEAST_EXPECT(field(f, "locals_applied") == "1");
+
+        auto const open = fx.ol->current();
+        BEAST_EXPECT(open->txCount() == 2);
+        BEAST_EXPECT(open->txExists(t3->getTransactionID()));
+        BEAST_EXPECT(open->txExists(t4->getTransactionID()));
+    }
+
 public:
     void
     run() override
     {
         testSkippedNotDeserialized();
+        testLocalsSkipped();
     }
 };
 
