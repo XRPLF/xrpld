@@ -3,17 +3,22 @@
 #include <test/jtx/amount.h>
 #include <test/jtx/envconfig.h>
 #include <test/jtx/pay.h>
+#include <test/overlay/CapturePeer.h>
 
 #include <xrpld/core/Config.h>
+#include <xrpld/overlay/Message.h>
 
 #include <xrpl/basics/Log.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
 #include <xrpl/core/JobQueue.h>
+#include <xrpl/protocol/Serializer.h>
 #include <xrpl/tx/Schedule.h>
 
 #include <boost/algorithm/string/predicate.hpp>
+
+#include <xrpl.pb.h>
 
 #include <algorithm>
 #include <chrono>
@@ -413,6 +418,85 @@ class PerfJournal_test : public beast::unit_test::Suite
         }
     }
 
+    void
+    testPeerTx()
+    {
+        testcase("peertx on close splits the peer transaction receive path");
+        using namespace jtx;
+        auto env = makeEnv();
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env->fund(XRP(10'000), alice, bob);
+        env->close();
+        env->app().getJobQueue().rendezvous();
+
+        auto const first = makeCapturePeer(*env);
+        auto const second = makeCapturePeer(*env);
+        auto const stx = env->jt(pay(alice, bob, XRP(1))).stx;
+        Serializer s;
+        stx->add(s);
+        auto const msg = std::make_shared<protocol::TMTransaction>();
+        msg->set_status(protocol::tsNEW);
+        msg->set_rawtransaction(s.data(), s.size());
+
+        // The first copy is checked; the same transaction from a second peer is a duplicate.
+        clearLines();
+        first->onMessage(msg);
+        env->app().getJobQueue().rendezvous();
+        second->onMessage(msg);
+        env->close();
+        env->app().getJobQueue().rendezvous();
+
+        std::vector<std::string> const keys{
+            "seq",
+            "msgs",
+            "bytes",
+            "handle_us",
+            "parse_us",
+            "route_us",
+            "dup",
+            "dup_us",
+            "queued",
+            "unqueued",
+            "checked",
+            "wait_us",
+            "sigs",
+            "sig_us",
+            "local_us",
+            "process_us",
+            "check_us"};
+        auto lines = events("peertx");
+        if (BEAST_EXPECT(lines.size() == 1) && BEAST_EXPECT(hasCounts(lines.front(), keys)))
+        {
+            auto const& f = lines.front();
+            auto const n = [&f](std::string const& k) { return std::stoull(f.at(k)); };
+            BEAST_EXPECT(f.at("seq") == std::to_string(env->closed()->seq()));
+            BEAST_EXPECT(n("msgs") == 2);
+            BEAST_EXPECT(n("bytes") == 2 * Message::messageSize(*msg));
+            BEAST_EXPECT(n("dup") == 1);
+            BEAST_EXPECT(n("queued") == 1);
+            BEAST_EXPECT(n("unqueued") == 0);
+            BEAST_EXPECT(n("checked") == 1);
+            BEAST_EXPECT(n("sigs") == 1);
+            BEAST_EXPECT(n("sig_us") > 0);
+            // Each part is timed inside the total it belongs to.
+            BEAST_EXPECT(n("parse_us") + n("route_us") <= n("handle_us"));
+            BEAST_EXPECT(n("dup_us") <= n("handle_us"));
+            BEAST_EXPECT(n("sig_us") + n("local_us") + n("process_us") <= n("check_us"));
+        }
+
+        // The next close carries only what arrived after the previous line.
+        clearLines();
+        env->close();
+        env->app().getJobQueue().rendezvous();
+        lines = events("peertx");
+        if (BEAST_EXPECT(lines.size() == 1) && BEAST_EXPECT(hasCounts(lines.front(), keys)))
+        {
+            BEAST_EXPECT(lines.front().at("msgs") == "0");
+            BEAST_EXPECT(lines.front().at("checked") == "0");
+        }
+    }
+
 public:
     void
     run() override
@@ -421,6 +505,7 @@ public:
         testSubmit();
         testClose();
         testCloseTimes();
+        testPeerTx();
     }
 };
 

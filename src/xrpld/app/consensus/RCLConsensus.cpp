@@ -430,6 +430,10 @@ RCLConsensus::Adaptor::onClose(
                             << " young_deferred=" << youngDeferred;
     }
 
+    // The peer transaction receive totals since the previous close; taking them resets them.
+    auto const peerTx = app_.getOverlay().peerTxStats().take();
+    JLOG(perfJ_.info()) << "peertx seq=" << ledger.seq() + 1 << ' ' << peerTx;
+
     if (!wrongLCL)
     {
         LedgerIndex const seq = prevLedger->header().seq + 1;

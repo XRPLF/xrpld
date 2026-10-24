@@ -1,6 +1,7 @@
 #pragma once
 
 #include <xrpld/overlay/Peer.h>
+#include <xrpld/overlay/PeerTxStats.h>
 
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/net/IPAddress.h>
@@ -223,6 +224,12 @@ public:
     incPeerDisconnectCharges() = 0;
     [[nodiscard]] virtual std::uint64_t
     getPeerDisconnectCharges() const = 0;
+
+    /**
+     * @return The totals of the peer transaction receive path behind the Perf `peertx` line.
+     */
+    virtual PeerTxStats&
+    peerTxStats() = 0;
 
     /**
      * Returns the ID of the network this server is configured for, if any.

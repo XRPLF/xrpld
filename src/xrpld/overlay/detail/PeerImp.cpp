@@ -12,6 +12,7 @@
 #include <xrpld/overlay/Cluster.h>
 #include <xrpld/overlay/ClusterNode.h>
 #include <xrpld/overlay/Peer.h>
+#include <xrpld/overlay/PeerTxStats.h>
 #include <xrpld/overlay/ReduceRelayCommon.h>
 #include <xrpld/overlay/detail/Handshake.h>
 #include <xrpld/overlay/detail/OverlayImpl.h>
@@ -31,6 +32,7 @@
 #include <xrpl/basics/chrono.h>
 #include <xrpl/basics/random.h>
 #include <xrpl/basics/safe_cast.h>
+#include <xrpl/basics/scope.h>
 #include <xrpl/basics/strHex.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/Zero.h>
@@ -1298,6 +1300,15 @@ PeerImp::handleTransaction(
     bool batch)
 {
     XRPL_ASSERT(eraseTxQueue != batch, ("xrpl::PeerImp::handleTransaction : valid inputs"));
+
+    // Totals for the Perf peertx line; the handle time covers every return below.
+    using Receive = PeerTxStats::Receive;
+    auto& stats = overlay_.peerTxStats();
+    auto const start = PeerTxStats::Clock::now();
+    stats.add(Receive::Msgs, 1);
+    stats.add(Receive::Bytes, Message::messageSize(*m));
+    ScopeExit const handled([&stats, start]() noexcept { stats.addSince(Receive::Handle, start); });
+
     if (tracking_.load() == Tracking::Diverged)
         return;
 
@@ -1309,12 +1320,14 @@ PeerImp::handleTransaction(
         return;
     }
 
+    auto const parseStart = PeerTxStats::Clock::now();
     SerialIter sit(makeSlice(m->rawtransaction()));
 
     try
     {
         auto const stx = std::make_shared<STTx const>(sit);
         UInt256 const txID = stx->getTransactionID();
+        stats.addSince(Receive::Parse, parseStart);
 
         // Charge strongly for attempting to relay a txn with tfInnerBatchTxn
         // LCOV_EXCL_START
@@ -1346,9 +1359,13 @@ PeerImp::handleTransaction(
         HashRouterFlags flags = HashRouterFlags::UNDEFINED;
         static constexpr std::chrono::seconds kTxInterval = 10s;
 
-        if (!app_.getHashRouter().shouldProcess(txID, id_, flags, kTxInterval))
+        auto const routeStart = PeerTxStats::Clock::now();
+        bool const fresh = app_.getHashRouter().shouldProcess(txID, id_, flags, kTxInterval);
+        stats.addSince(Receive::Route, routeStart);
+        if (!fresh)
         {
             // we have seen this transaction recently
+            stats.add(Receive::Dup, 1);
             if (any(flags & HashRouterFlags::BAD))
             {
                 fee_.update(resource::kFeeUselessData, "known bad");
@@ -1365,6 +1382,7 @@ PeerImp::handleTransaction(
             overlay_.reportInboundTraffic(
                 TrafficCount::Category::TransactionDuplicate, Message::messageSize(*m));
 
+            stats.addSince(Receive::DupTime, start);
             return;
         }
 
@@ -1392,10 +1410,12 @@ PeerImp::handleTransaction(
 
         if (app_.getLedgerMaster().getValidatedLedgerAge() > 4min)
         {
+            stats.add(Receive::Unqueued, 1);
             JLOG(pJournal_.trace()) << "No new transactions until synchronized";
         }
         else if (app_.getJobQueue().getJobCount(JtTransaction) > app_.config().maxTransactions)
         {
+            stats.add(Receive::Unqueued, 1);
             overlay_.incJqTransOverflow();
             JLOG(pJournal_.info()) << "Transaction queue is full";
         }
@@ -1408,7 +1428,8 @@ PeerImp::handleTransaction(
                 std::chrono::system_clock::now(),
                 m->has_firstseen() ? std::optional{txSeenFromMs(m->firstseen())} : std::nullopt,
                 kMaxBack);
-            app_.getJobQueue().addJob(
+            auto const queuedAt = PeerTxStats::Clock::now();
+            bool const queued = app_.getJobQueue().addJob(
                 JtTransaction,
                 "RcvCheckTx",
                 [weak = std::weak_ptr<PeerImp>(shared_from_this()),
@@ -1416,10 +1437,15 @@ PeerImp::handleTransaction(
                  checkSignature,
                  batch,
                  stx,
-                 firstSeen] {
+                 firstSeen,
+                 queuedAt] {
                     if (auto const peer = weak.lock())
+                    {
+                        peer->overlay_.peerTxStats().addSince(PeerTxStats::Check::Wait, queuedAt);
                         peer->checkTransaction(flags, checkSignature, stx, batch, firstSeen);
+                    }
                 });
+            stats.add(queued ? Receive::Queued : Receive::Unqueued, 1);
         }
     }
     catch (std::exception const& ex)
@@ -3046,6 +3072,15 @@ PeerImp::checkTransaction(
     bool batch,
     std::chrono::system_clock::time_point firstSeen)
 {
+    // Totals for the Perf peertx line; the check time covers every return below.
+    using Check = PeerTxStats::Check;
+    auto& stats = overlay_.peerTxStats();
+    auto const start = PeerTxStats::Clock::now();
+    stats.add(Check::Checked, 1);
+    ScopeExit const checked(
+        [&stats, start]() noexcept { stats.addSince(Check::CheckTime, start); });
+    std::uint64_t sigNs = 0;
+
     // VFALCO TODO Rewrite to not use exceptions
     try
     {
@@ -3125,9 +3160,12 @@ PeerImp::checkTransaction(
         {
             // Check the signature before handing off to the job queue.
             auto const& validatedRules = app_.getLedgerMaster().getValidatedRules();
-            if (auto [valid, validReason] =
-                    checkValidity(app_.getHashRouter(), *stx, validatedRules);
-                valid != Validity::Valid)
+            auto const sigStart = PeerTxStats::Clock::now();
+            auto const [valid, validReason] =
+                checkValidity(app_.getHashRouter(), *stx, validatedRules);
+            sigNs = stats.addSince(Check::Sig, sigStart);
+            stats.add(Check::Sigs, 1);
+            if (valid != Validity::Valid)
             {
                 if (!validReason.empty())
                 {
@@ -3173,7 +3211,10 @@ PeerImp::checkTransaction(
         }
 
         bool const trusted = any(flags & HashRouterFlags::TRUSTED);
+        auto const processStart = PeerTxStats::Clock::now();
+        stats.add(Check::Local, PeerTxStats::nanos(processStart - start) - sigNs);
         app_.getOPs().processTransaction(tx, trusted, false, NetworkOPs::FailHard::No);
+        stats.addSince(Check::Process, processStart);
     }
     catch (std::exception const& ex)
     {

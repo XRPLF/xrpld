@@ -5,6 +5,7 @@
 #include <xrpld/overlay/Message.h>
 #include <xrpld/overlay/Overlay.h>
 #include <xrpld/overlay/Peer.h>
+#include <xrpld/overlay/PeerTxStats.h>
 #include <xrpld/overlay/Slot.h>
 #include <xrpld/overlay/detail/Handshake.h>
 #include <xrpld/overlay/detail/TrafficCount.h>
@@ -129,6 +130,7 @@ private:
     std::atomic<uint64_t> jqTransOverflow_{0};
     std::atomic<uint64_t> peerDisconnects_{0};
     std::atomic<uint64_t> peerDisconnectsCharges_{0};
+    PeerTxStats peerTxStats_;
 
     reduce_relay::Slots<UptimeClock> slots_;
 
@@ -352,6 +354,12 @@ public:
 
     void
     reportOutboundTraffic(TrafficCount::Category cat, int bytes);
+
+    PeerTxStats&
+    peerTxStats() override
+    {
+        return peerTxStats_;
+    }
 
     void
     incJqTransOverflow() override
