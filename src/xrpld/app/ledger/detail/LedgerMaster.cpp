@@ -503,11 +503,19 @@ LedgerMaster::applyHeldTransactions()
 }
 
 std::shared_ptr<STTx const>
-LedgerMaster::popAcctTransaction(std::shared_ptr<STTx const> const& tx)
+LedgerMaster::popAcctTransaction(std::shared_ptr<STTx const> const& tx, PopTimes* times)
 {
+    using Clock = std::chrono::steady_clock;
+    auto const start = times != nullptr ? Clock::now() : Clock::time_point{};
     std::scoped_lock const sl(mutex_);
+    if (times == nullptr)
+        return heldTransactions_.popAcctTransaction(tx);
 
-    return heldTransactions_.popAcctTransaction(tx);
+    auto const locked = Clock::now();
+    auto next = heldTransactions_.popAcctTransaction(tx);
+    times->wait += locked - start;
+    times->held += Clock::now() - locked;
+    return next;
 }
 
 void

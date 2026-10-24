@@ -122,6 +122,16 @@ class LedgerMaster : public AbstractFetchPackContainer
 {
 public:
     /**
+     * Time popAcctTransaction calls spent acquiring and holding the lock on the
+     * held transactions, summed over the calls given it.
+     */
+    struct PopTimes
+    {
+        std::chrono::steady_clock::duration wait{};
+        std::chrono::steady_clock::duration held{};
+    };
+
+    /**
      * Constructs the tracker; reads history and fetch limits from the config.
      *
      * @param app Owning application, used to reach every other subsystem.
@@ -352,11 +362,12 @@ public:
      *
      * @param tx Transaction that was just applied; its account and sequence
      * select the successor.
+     * @param times When set, this call's lock wait and hold time are added to it.
      * @return The held transaction that directly follows tx (sequence + 1, or
      * one using a ticket), removed from the held set; null if none.
      */
     std::shared_ptr<STTx const>
-    popAcctTransaction(std::shared_ptr<STTx const> const& tx);
+    popAcctTransaction(std::shared_ptr<STTx const> const& tx, PopTimes* times = nullptr);
 
     /**
      * Get a ledger's hash by sequence number using the cache
