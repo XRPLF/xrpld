@@ -242,7 +242,7 @@ private:
         beast::Journal j);
 
     /**
-     * Relay each transaction of `view` the HashRouter has not relayed recently.
+     * Hand each transaction of `view` the HashRouter has not relayed recently to the TxRelay job.
      *
      * A transaction is deserialized only when it is due for relay.
      */

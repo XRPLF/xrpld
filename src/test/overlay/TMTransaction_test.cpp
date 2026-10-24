@@ -9,7 +9,6 @@
 
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/Transaction.h>
-#include <xrpld/overlay/Message.h>
 #include <xrpld/overlay/detail/Handshake.h>
 
 #include <xrpl/basics/Slice.h>
@@ -38,34 +37,6 @@
 namespace xrpl::test {
 
 using namespace jtx;
-
-/**
- * A `CapturePeer` that also records the thread each send runs on.
- */
-class ThreadPeer : public CapturePeer
-{
-public:
-    using CapturePeer::CapturePeer;
-
-    void
-    send(std::shared_ptr<Message> const& m) override
-    {
-        threads_.push_back(std::this_thread::get_id());
-        CapturePeer::send(m);
-    }
-
-    /**
-     * @return The thread of every send, in order.
-     */
-    std::vector<std::thread::id> const&
-    threads() const
-    {
-        return threads_;
-    }
-
-private:
-    std::vector<std::thread::id> threads_;
-};
 
 class TMTransaction_test : public beast::unit_test::Suite
 {
@@ -171,18 +142,26 @@ class TMTransaction_test : public beast::unit_test::Suite
         return out;
     }
 
+    // True when every send to `peer` ran on a thread other than this one.
+    static bool
+    sentOffThisThread(ThreadPeer const& peer)
+    {
+        auto const self = std::this_thread::get_id();
+        return !peer.threads().empty() &&
+            std::ranges::none_of(peer.threads(), [self](std::thread::id t) { return t == self; });
+    }
+
     // Submit `tx` locally, so its batch applies on this thread, and expect one relay from another.
     void
     expectRelayedAfterBatch(
         Env& env,
         ThreadPeer const& peer,
         std::shared_ptr<Transaction> tx,
-        TER expected,
         TxSeenTime seen)
     {
         auto const id = tx->getID();
         env.app().getOPs().processTransaction(tx, false, true, NetworkOPs::FailHard::No);
-        BEAST_EXPECT(tx->getResult() == expected);
+        BEAST_EXPECT(tx->getResult() == tesSUCCESS);
         BEAST_EXPECT(tx->getSubmitResult().broadcast);
         env.app().getJobQueue().rendezvous();
 
@@ -190,12 +169,9 @@ class TMTransaction_test : public beast::unit_test::Suite
         if (BEAST_EXPECT(relays.size() == 1))
         {
             BEAST_EXPECT(relays.front().firstseen() == txSeenMs(seen));
-            BEAST_EXPECT(relays.front().deferred() == (expected == terQUEUED));
+            BEAST_EXPECT(!relays.front().deferred());
         }
-        auto const self = std::this_thread::get_id();
-        BEAST_EXPECT(!peer.threads().empty());
-        BEAST_EXPECT(
-            std::ranges::none_of(peer.threads(), [self](std::thread::id t) { return t == self; }));
+        BEAST_EXPECT(sentOffThisThread(peer));
     }
 
     void
@@ -213,14 +189,14 @@ class TMTransaction_test : public beast::unit_test::Suite
 
         auto const peer = makeCapturePeer<ThreadPeer>(env);
         auto const t0 = std::chrono::system_clock::now() - 1h;
-        expectRelayedAfterBatch(
-            env, *peer, makeSeenTransaction(env, alice, bob, t0), tesSUCCESS, t0);
+        expectRelayedAfterBatch(env, *peer, makeSeenTransaction(env, alice, bob, t0), t0);
     }
 
     void
-    testRelayQueuedDeferred()
+    testQueuedRelayedOnDequeue()
     {
-        testcase("A queued local submit is relayed deferred by a job after its batch returns");
+        testcase(
+            "A queued local submit is relayed once, when a close moves it into the open ledger");
         using namespace std::chrono_literals;
 
         // Four funding payments fill the three-transaction open ledger, so the next is queued.
@@ -235,9 +211,33 @@ class TMTransaction_test : public beast::unit_test::Suite
         auto const peer = makeCapturePeer<ThreadPeer>(env);
         auto const t0 = std::chrono::system_clock::now() - 1h;
         std::string reason;
-        auto const tx = std::make_shared<Transaction>(env.jt(noop(alice)).stx, reason, env.app());
+        auto tx = std::make_shared<Transaction>(env.jt(noop(alice)).stx, reason, env.app());
         tx->setFirstSeen(t0);
-        expectRelayedAfterBatch(env, *peer, tx, terQUEUED, t0);
+        auto const id = tx->getID();
+        env.app().getOPs().processTransaction(tx, false, true, NetworkOPs::FailHard::No);
+        BEAST_EXPECT(tx->getResult() == terQUEUED);
+        BEAST_EXPECT(tx->getSubmitResult().queued);
+        BEAST_EXPECT(!tx->getSubmitResult().broadcast);
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(relaysOf(*peer, id).empty());
+
+        // The close empties the open ledger, so TxQ::accept applies the queued transaction.
+        env.close();
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(env.current()->txExists(id));
+        BEAST_EXPECT(env.current()->txSeen(id) == t0);
+        auto const relays = relaysOf(*peer, id);
+        if (BEAST_EXPECT(relays.size() == 1))
+        {
+            BEAST_EXPECT(relays.front().firstseen() == txSeenMs(t0));
+            BEAST_EXPECT(!relays.front().deferred());
+        }
+        BEAST_EXPECT(sentOffThisThread(*peer));
+
+        env.close();
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(env.closed()->txExists(id));
+        BEAST_EXPECT(relaysOf(*peer, id).size() == 1);
     }
 
     void
@@ -319,7 +319,7 @@ class TMTransaction_test : public beast::unit_test::Suite
         testRelayedFirstSeenRecorded();
         testNetworkOPsRelayCarriesFirstSeen();
         testRelayLocalAfterBatch();
-        testRelayQueuedDeferred();
+        testQueuedRelayedOnDequeue();
         testRelayInSequenceOrder();
         testRequestedTransactionCarriesFirstSeen();
     }

@@ -3,6 +3,7 @@
 #include <test/jtx/Env.h>
 
 #include <xrpld/app/main/Application.h>
+#include <xrpld/overlay/Compression.h>
 #include <xrpld/overlay/Message.h>
 #include <xrpld/overlay/Peer.h>
 #include <xrpld/overlay/detail/OverlayImpl.h>
@@ -29,11 +30,13 @@
 
 #include <xrpl.pb.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -175,6 +178,34 @@ public:
 
 private:
     std::vector<std::shared_ptr<Message>> sent_;
+};
+
+/**
+ * A `CapturePeer` that also records the thread each send runs on.
+ */
+class ThreadPeer : public CapturePeer
+{
+public:
+    using CapturePeer::CapturePeer;
+
+    void
+    send(std::shared_ptr<Message> const& m) override
+    {
+        threads_.push_back(std::this_thread::get_id());
+        CapturePeer::send(m);
+    }
+
+    /**
+     * @return The thread of every send, in order.
+     */
+    std::vector<std::thread::id> const&
+    threads() const
+    {
+        return threads_;
+    }
+
+private:
+    std::vector<std::thread::id> threads_;
 };
 
 namespace detail {

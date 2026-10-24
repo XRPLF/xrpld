@@ -2,8 +2,6 @@
 
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/TxQ.h>
-#include <xrpld/core/TimeKeeper.h>
-#include <xrpld/overlay/Overlay.h>
 
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/Slice.h>
@@ -22,10 +20,9 @@
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/TxFlags.h>
+#include <xrpl/server/NetworkOPs.h>
 #include <xrpl/shamap/SHAMap.h>
 #include <xrpl/tx/apply.h>
-
-#include <xrpl.pb.h>
 
 #include <chrono>
 #include <cstddef>
@@ -38,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace xrpl {
 
@@ -205,22 +203,23 @@ OpenLedger::accept(
 void
 OpenLedger::relay(Application& app, OpenView const& view, AcceptCounts& counts) const
 {
+    std::vector<NetworkOPs::TxRelay> relays;
     // If we didn't relay this transaction recently, relay it to all peers
     view.visitTxs([&](uint256 const& txId, Slice txn, TxSeenTime seen) {
-        auto const toSkip = app.getHashRouter().shouldRelay(txId);
+        auto toSkip = app.getHashRouter().shouldRelay(txId);
         if (!toSkip)
             return;
 
         ++counts.relayDeserialized;
         SerialIter sit(txn);
-        STTx const tx(sit);
+        auto tx = std::make_shared<STTx const>(sit);
 
         // skip batch txns
         // The flag should only be settable if Batch feature is enabled. If
         // Batch is not enabled, the flag is always invalid, so don't relay it
         // regardless.
         // LCOV_EXCL_START
-        if (tx.isFlag(tfInnerBatchTxn))
+        if (tx->isFlag(tfInnerBatchTxn))
         {
             XRPL_ASSERT(
                 [&] {
@@ -233,14 +232,17 @@ OpenLedger::relay(Application& app, OpenView const& view, AcceptCounts& counts) 
         // LCOV_EXCL_STOP
 
         JLOG(j_.debug()) << "Relaying recovered tx " << txId;
-        protocol::TMTransaction msg;
-        msg.set_rawtransaction(txn.data(), txn.size());
-        msg.set_status(protocol::tsNEW);
-        msg.set_receivetimestamp(app.getTimeKeeper().now().time_since_epoch().count());
-        msg.set_firstseen(txSeenMs(seen));
-        app.getOverlay().relay(txId, msg, *toSkip);
+        relays.push_back({
+            .tx = std::move(tx),
+            .firstSeenMs = txSeenMs(seen),
+            .deferred = false,
+            .toSkip = std::move(*toSkip),
+        });
         ++counts.relayed;
     });
+    // The TxRelay job sends, so accept does not wait on the overlay.
+    if (!relays.empty())
+        app.getOPs().relayTransactions(std::move(relays));
 }
 
 //------------------------------------------------------------------------------

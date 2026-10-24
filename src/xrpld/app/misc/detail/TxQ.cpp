@@ -141,6 +141,7 @@ class TxQApplyImpl
     // Passed in by the caller forwarded to the helpers (preflight, tryDirectApply...).
     beast::Journal jExt_;
     std::shared_ptr<STTx const> const& tx_;
+    TxSeenTime const firstSeen_;
 
     AccountID const accID_;
     Keylet const accKey_;
@@ -180,7 +181,8 @@ public:
         OpenView& view,
         std::shared_ptr<STTx const> const& tx,
         ApplyFlags flags,
-        beast::Journal j)
+        beast::Journal j,
+        TxSeenTime firstSeen)
         : txq_(txq)
         , app_(app)
         , view_(view)
@@ -188,6 +190,7 @@ public:
         , j_(txq_.j_)
         , jExt_(j)
         , tx_(tx)
+        , firstSeen_(firstSeen)
         , accID_(tx_->at(sfAccount))
         , accKey_(keylet::account(accID_))
         , txID_(tx_->getTransactionID())
@@ -804,7 +807,7 @@ TxQApplyImpl::addTxToQueue()
     flags_ &= ~TapRetry;
 
     auto& candidate =
-        byAccountIter_->second.add({tx_, txID_, feeLevelPaid_, flags_, preflightRes_});
+        byAccountIter_->second.add({tx_, txID_, feeLevelPaid_, flags_, preflightRes_, firstSeen_});
 
     // Then index it into the byFee lookup.
     txq_.byFee_.insert(candidate);
@@ -1025,13 +1028,15 @@ TxQ::MaybeTx::MaybeTx(
     TxID const& txId,
     FeeLevel64 feeLevel,
     ApplyFlags const flags,
-    PreflightResult const& pfResult)
+    PreflightResult const& pfResult,
+    TxSeenTime firstSeen)
     : txn(txn)
     , feeLevel(feeLevel)
     , txID(txId)
     , account(txn->getAccountID(sfAccount))
     , lastValid(getLastLedgerSequence(*txn))
     , seqProxy(txn->getSeqProxy())
+    , firstSeen(firstSeen)
     , flags(flags)
     , pfResult(pfResult)
 {
@@ -1478,9 +1483,11 @@ TxQ::apply(
     OpenView& view,
     std::shared_ptr<STTx const> const& tx,
     ApplyFlags flags,
-    beast::Journal j)
+    beast::Journal j,
+    std::optional<TxSeenTime> firstSeen)
 {
-    TxQApplyImpl impl(*this, app, view, tx, flags, j);
+    TxQApplyImpl impl(
+        *this, app, view, tx, flags, j, firstSeen.value_or(std::chrono::system_clock::now()));
     return impl.apply();
 }
 
@@ -1817,6 +1824,8 @@ TxQ::accept(Application& app, OpenView& view)
                                  << " applied successfully with " << transToken(txnResult)
                                  << ". Remove from queue.";
 
+                // Keep the first-seen time it was queued with, not the insert time.
+                view.keepTxSeen(candidateIter->txID, candidateIter->firstSeen);
                 candidateIter = eraseAndAdvance(candidateIter);
                 ledgerChanged = true;
             }

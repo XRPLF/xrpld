@@ -2,6 +2,7 @@
 
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/clock/abstract_clock.h>
+#include <xrpl/core/HashRouter.h>
 #include <xrpl/core/ServiceRegistry.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/protocol/AccountID.h>
@@ -17,8 +18,10 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace xrpl {
 
@@ -141,6 +144,29 @@ public:
      */
     virtual void
     processTransactionSet(CanonicalTXSet const& set) = 0;
+
+    /**
+     * A transaction to relay, with the peers that already have it.
+     */
+    struct TxRelay
+    {
+        std::shared_ptr<STTx const> tx;
+        // When the network first saw it, in ms since the Unix epoch (txSeenMs).
+        std::uint64_t firstSeenMs;
+        // Whether the sender queued it rather than applied it.
+        bool deferred;
+        std::set<HashRouter::PeerShortID> toSkip;
+    };
+
+    /**
+     * Relay transactions from the TxRelay job, after every relay handed over before them.
+     *
+     * The caller has already claimed each relay with HashRouter::shouldRelay.
+     *
+     * @param relays the transactions, in the order to send them
+     */
+    virtual void
+    relayTransactions(std::vector<TxRelay>&& relays) = 0;
 
     //--------------------------------------------------------------------------
     //

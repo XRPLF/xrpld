@@ -371,6 +371,8 @@ public:
      * Add a new transaction to the open ledger, hold it in the queue,
      * or reject it.
      *
+     * @param firstSeen When the network first saw `tx`, kept with it while queued; now if
+     *     unseated.
      * @return A pair with the `TER` and a `bool` indicating
      *         whether or not the transaction was applied to
      *         the open ledger. If the transaction is queued,
@@ -382,10 +384,13 @@ public:
         OpenView& view,
         std::shared_ptr<STTx const> const& tx,
         ApplyFlags flags,
-        beast::Journal j);
+        beast::Journal j,
+        std::optional<TxSeenTime> firstSeen = std::nullopt);
 
     /**
      * Fill the new open ledger with transactions from the queue.
+     *
+     * Each transaction applied keeps the first-seen time it was queued with.
      *
      * @note As more transactions are applied to the ledger, the
      * required fee may increase. The required fee may rise above
@@ -702,6 +707,11 @@ private:
          */
         SeqProxy const seqProxy;
         /**
+         * When the network first saw the transaction, recorded in the open
+         * ledger when it leaves the queue.
+         */
+        TxSeenTime const firstSeen;
+        /**
          * A transaction at the front of the queue will be given
          * several attempts to succeed before being dropped from
          * the queue. If dropped, one of the account's penalty
@@ -772,7 +782,8 @@ private:
             TxID const& txID,
             FeeLevel64 feeLevel,
             ApplyFlags const flags,
-            PreflightResult const& pfResult);
+            PreflightResult const& pfResult,
+            TxSeenTime firstSeen);
 
         /**
          * Attempt to apply the queued transaction to the open ledger.

@@ -19,6 +19,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/xor_shift_engine.h>
 #include <xrpl/core/HashRouter.h>
+#include <xrpl/core/JobQueue.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
@@ -33,6 +34,7 @@
 #include <xrpl/server/NetworkOPs.h>
 #include <xrpl/tx/apply.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +46,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -317,7 +320,7 @@ class OpenLedger_test : public beast::unit_test::Suite
     void
     testRelayCarriesFirstSeen()
     {
-        testcase("relay sends a recovered transaction with its first-seen time");
+        testcase("relay sends a recovered transaction with its first-seen time from a job");
         using namespace std::chrono_literals;
         Fixture fx(*this);
         auto const& base = *fx.base;
@@ -331,16 +334,25 @@ class OpenLedger_test : public beast::unit_test::Suite
             return applied;
         });
 
-        auto const peer = makeCapturePeer(fx.env);
+        auto const peer = makeCapturePeer<ThreadPeer>(fx.env);
         auto const built = fx.build(fx.base, {});
         OrderedTxs const locals(uint256{});
         OrderedTxs retries(uint256{});
         fx.accept(built, locals, false, retries);
+        fx.env.app().getJobQueue().rendezvous();
 
         auto const sent = peer->sentTransactions();
         BEAST_EXPECT(sent.size() == 1);
         if (!sent.empty())
+        {
             BEAST_EXPECT(sent.front().firstseen() == txSeenMs(t0));
+            BEAST_EXPECT(!sent.front().deferred());
+        }
+        // The TxRelay job sends, not the thread that accepted.
+        auto const self = std::this_thread::get_id();
+        BEAST_EXPECT(peer->threads().size() == 1);
+        BEAST_EXPECT(
+            std::ranges::none_of(peer->threads(), [self](std::thread::id t) { return t == self; }));
     }
 
     void
