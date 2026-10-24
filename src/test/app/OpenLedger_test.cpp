@@ -4,6 +4,7 @@
 #include <test/jtx/fee.h>
 #include <test/jtx/pay.h>
 #include <test/jtx/seq.h>
+#include <test/overlay/CapturePeer.h>
 
 #include <xrpld/app/ledger/BuildLedger.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
@@ -311,6 +312,35 @@ class OpenLedger_test : public beast::unit_test::Suite
         BEAST_EXPECT(relayedFrom == std::vector<LedgerIndex>{built->header().seq + 1});
         BEAST_EXPECT(fx.ol->current()->txCount() == 2);
         BEAST_EXPECT(!fx.env.app().getHashRouter().shouldRelay(t3->getTransactionID()));
+    }
+
+    void
+    testRelayCarriesFirstSeen()
+    {
+        testcase("relay sends a recovered transaction with its first-seen time");
+        using namespace std::chrono_literals;
+        Fixture fx(*this);
+        auto const& base = *fx.base;
+        auto const t3 = fx.payment(fx.dave, fx.bob, Fixture::seqIn(base, fx.dave), 1'000);
+
+        // Insert t3 with a first-seen time long before its insert.
+        auto const t0 = std::chrono::system_clock::now() - 1h;
+        fx.ol->modify([&](OpenView& view, beast::Journal j) {
+            auto const applied = xrpl::apply(fx.env.app(), view, *t3, TapNone, j).applied;
+            view.keepTxSeen(t3->getTransactionID(), t0);
+            return applied;
+        });
+
+        auto const peer = makeCapturePeer(fx.env);
+        auto const built = fx.build(fx.base, {});
+        OrderedTxs const locals(uint256{});
+        OrderedTxs retries(uint256{});
+        fx.accept(built, locals, false, retries);
+
+        auto const sent = peer->sentTransactions();
+        BEAST_EXPECT(sent.size() == 1);
+        if (!sent.empty())
+            BEAST_EXPECT(sent.front().firstseen() == txSeenMs(t0));
     }
 
     void
@@ -676,6 +706,7 @@ public:
         testSkippedNotDeserialized();
         testLocalsSkipped();
         testRelayAfterSwap();
+        testRelayCarriesFirstSeen();
         testSubmitDuringAccept();
         testRandomizedEquivalence();
         testSeenKeptOverAccept();

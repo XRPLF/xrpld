@@ -27,6 +27,8 @@
 #include <boost/beast/core/tcp_stream.hpp>
 #include <boost/beast/ssl/ssl_stream.hpp>
 
+#include <xrpl.pb.h>
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -115,6 +117,40 @@ public:
     sent() const
     {
         return sent_;
+    }
+
+    /**
+     * @return Every transaction carried by a sent mtTRANSACTION or mtTRANSACTIONS message, in
+     *         order.
+     */
+    std::vector<protocol::TMTransaction>
+    sentTransactions() const
+    {
+        // Message header: 4 bytes of size and flags, then 2 bytes of message type.
+        constexpr std::size_t kHeaderBytes = 6;
+        std::vector<protocol::TMTransaction> out;
+        for (auto const& m : sent_)
+        {
+            auto const& buffer = m->getBuffer(compression::Compressed::Off);
+            if (buffer.size() <= kHeaderBytes)
+                continue;
+            auto const type = (buffer[4] << 8) | buffer[5];
+            auto const* const body = buffer.data() + kHeaderBytes;
+            auto const size = static_cast<int>(buffer.size() - kHeaderBytes);
+            if (type == protocol::mtTRANSACTION)
+            {
+                protocol::TMTransaction tx;
+                if (tx.ParseFromArray(body, size))
+                    out.push_back(std::move(tx));
+            }
+            else if (type == protocol::mtTRANSACTIONS)
+            {
+                protocol::TMTransactions txs;
+                if (txs.ParseFromArray(body, size))
+                    out.insert(out.end(), txs.transactions().begin(), txs.transactions().end());
+            }
+        }
+        return out;
     }
 
     /**
