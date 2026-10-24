@@ -177,7 +177,9 @@ public:
         /**
          * Transactions per second the network admits from clients (R),
          * shared among the nodes that take client submits. 0 turns
-         * admission off.
+         * admission off. When set, `setupTxQ` caps `minimumTxnInLedger`,
+         * `minimumTxnInLedgerSA`, `targetTxnInLedger` and `maximumTxnInLedger`
+         * at R x C, C being `ConsensusParms::ledgerMinClose`.
          */
         std::uint32_t admissionRate = 0;
         /**

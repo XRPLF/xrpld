@@ -4825,6 +4825,50 @@ public:
             BEAST_EXPECT(defaults.admissionRate == 0);
             BEAST_EXPECT(defaults.admissionNodes == 0);
         }
+
+        auto rigConfig = [](char const* rate) {
+            Config config;
+            auto& section = config.section(Sections::kTransactionQueue);
+            section.set(Keys::kMinimumTxnInLedger, "100000");
+            section.set(Keys::kMinimumTxnInLedgerStandalone, "100000");
+            section.set(Keys::kTargetTxnInLedger, "100000");
+            if (rate != nullptr)
+                section.set(Keys::kAdmissionRate, rate);
+            return config;
+        };
+
+        {
+            // R = 10,000 tx/s and C = ledgerMinClose (2 s) cap the open
+            // ledger's fee-free count at R x C = 20,000.
+            auto const setup = setupTxQ(rigConfig("10000"));
+            BEAST_EXPECT(setup.minimumTxnInLedger == 20'000);
+            BEAST_EXPECT(setup.minimumTxnInLedgerSA == 20'000);
+            BEAST_EXPECT(setup.targetTxnInLedger == 20'000);
+            BEAST_EXPECT(setup.maximumTxnInLedger == 20'000);
+        }
+
+        {
+            // Without admission the configured counts stand.
+            auto const setup = setupTxQ(rigConfig(nullptr));
+            BEAST_EXPECT(setup.minimumTxnInLedger == 100'000);
+            BEAST_EXPECT(setup.minimumTxnInLedgerSA == 100'000);
+            BEAST_EXPECT(setup.targetTxnInLedger == 100'000);
+            BEAST_EXPECT(!setup.maximumTxnInLedger);
+        }
+
+        {
+            // Configured counts under R x C stand, so fees still escalate
+            // below it as they would without admission.
+            Config config;
+            auto& section = config.section(Sections::kTransactionQueue);
+            section.set(Keys::kAdmissionRate, "10000");
+            section.set(Keys::kMaximumTxnInLedger, "5000");
+            auto const setup = setupTxQ(config);
+            BEAST_EXPECT(setup.minimumTxnInLedger == TxQ::Setup{}.minimumTxnInLedger);
+            BEAST_EXPECT(setup.minimumTxnInLedgerSA == TxQ::Setup{}.minimumTxnInLedgerSA);
+            BEAST_EXPECT(setup.targetTxnInLedger == TxQ::Setup{}.targetTxnInLedger);
+            BEAST_EXPECT(setup.maximumTxnInLedger == 5'000);
+        }
     }
 
     void

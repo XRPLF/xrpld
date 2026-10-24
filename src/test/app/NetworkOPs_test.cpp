@@ -38,6 +38,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <future>
 #include <iterator>
 #include <latch>
@@ -47,6 +49,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace xrpl::test {
 
@@ -174,6 +177,7 @@ public:
         testCurrentLedgerStateOnlyForLocal();
         testAdmissionLimitsClientSubmits();
         testAdmissionOffChangesNothing();
+        testAdmissionBoundsOpenLedger();
     }
 
     void
@@ -614,6 +618,99 @@ public:
             cfg->section(Sections::kTransactionQueue).set(Keys::kAdmissionRate, "0");
             return cfg;
         }));
+    }
+
+    void
+    testAdmissionBoundsOpenLedger()
+    {
+        // With admission on, the open ledger escalates its fee past R x C
+        // transactions, so relayed and admitted client submits beyond it are
+        // queued for later ledgers; with admission off they all apply at once.
+        testcase("Admission bounds the open ledger at R x C");
+
+        using namespace jtx;
+        struct Outcome
+        {
+            std::vector<TER> relayed;
+            std::vector<std::string> submitted;
+            std::size_t openTxs = 0;
+            std::size_t nextOpenTxs = 0;
+        };
+
+        auto run = [this](std::unique_ptr<Config> cfg) {
+            Env env{*this, std::move(cfg)};
+            Account const alice{"alice"};
+            Account const bob{"bob"};
+            env.memoize(alice);
+            env.memoize(bob);
+
+            auto relay = [&env](JTx const& jt) {
+                std::string reason;
+                auto transaction = std::make_shared<Transaction>(jt.stx, reason, env.app());
+                env.app().getOPs().processTransaction(
+                    transaction, false, false, NetworkOPs::FailHard::No);
+                env.app().getJobQueue().rendezvous();
+                return transaction->getResult();
+            };
+
+            BEAST_EXPECT(relay(env.jt(pay(env.master, alice, XRP(10'000)))) == tesSUCCESS);
+            BEAST_EXPECT(relay(env.jt(pay(env.master, bob, XRP(10'000)))) == tesSUCCESS);
+            env.close();
+
+            Outcome out;
+            auto const aliceSeq = env.seq(alice);
+            for (std::uint32_t i = 0; i < 22; ++i)
+                out.relayed.push_back(relay(env.jt(noop(alice), Seq(aliceSeq + i))));
+
+            // Three client submits fit this node's admission share of 5.
+            auto const bobSeq = env.seq(bob);
+            for (std::uint32_t i = 0; i < 3; ++i)
+            {
+                auto const jt = env.jt(noop(bob), Seq(bobSeq + i));
+                auto const result =
+                    env.rpc("submit", strHex(jt.stx->getSerializer().slice()))[jss::result];
+                out.submitted.push_back(result[jss::engine_result].asString());
+            }
+            out.openTxs = env.current()->txCount();
+
+            env.close();
+            out.nextOpenTxs = env.current()->txCount();
+
+            // Nothing is dropped: queued transactions apply in the next ledger.
+            env.close();
+            BEAST_EXPECT(env.seq(alice) == aliceSeq + 22);
+            BEAST_EXPECT(env.seq(bob) == bobSeq + 3);
+            return out;
+        };
+
+        {
+            // R = 10 tx/s over 2 nodes and C = 2 s: 20 transactions per ledger
+            // at the base fee, one more before escalation, the rest queued.
+            auto const out = run(envconfig([](std::unique_ptr<Config> cfg) {
+                auto& section = cfg->section(Sections::kTransactionQueue);
+                section.set(Keys::kAdmissionRate, "10");
+                section.set(Keys::kAdmissionNodes, "2");
+                return cfg;
+            }));
+            for (std::size_t i = 0; i < 21; ++i)
+                BEAST_EXPECT(out.relayed[i] == tesSUCCESS);
+            BEAST_EXPECT(out.relayed[21] == terQUEUED);
+            for (auto const& ter : out.submitted)
+                BEAST_EXPECT(ter == "terQUEUED");
+            BEAST_EXPECT(out.openTxs == 21);
+            BEAST_EXPECT(out.nextOpenTxs == 4);
+        }
+
+        {
+            // Admission off: every transaction applies to the open ledger.
+            auto const out = run(envconfig());
+            for (auto const ter : out.relayed)
+                BEAST_EXPECT(ter == tesSUCCESS);
+            for (auto const& ter : out.submitted)
+                BEAST_EXPECT(ter == "tesSUCCESS");
+            BEAST_EXPECT(out.openTxs == 25);
+            BEAST_EXPECT(out.nextOpenTxs == 0);
+        }
     }
 };
 

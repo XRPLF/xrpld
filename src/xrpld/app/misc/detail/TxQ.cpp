@@ -12,6 +12,7 @@
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/config/BasicConfig.h>
 #include <xrpl/config/Constants.h>
+#include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/ApplyViewImpl.h>
@@ -2318,6 +2319,19 @@ setupTxQ(Config const& config)
     set(setup.minimumLastLedgerBuffer, Keys::kMinimumLastLedgerBuffer, section);
     set(setup.admissionRate, Keys::kAdmissionRate, section);
     set(setup.admissionNodes, Keys::kAdmissionNodes, section);
+    if (setup.admissionRate != 0)
+    {
+        // Fees escalate past R x C transactions (C = ledgerMinClose): one ledger of admitted load.
+        auto const intervalMs = ConsensusParms{}.ledgerMinClose.count();
+        auto const perLedger = std::min<std::uint64_t>(
+            std::uint64_t{setup.admissionRate} * intervalMs / 1000,
+            std::numeric_limits<std::uint32_t>::max());
+        auto const cap = static_cast<std::uint32_t>(perLedger);
+        setup.minimumTxnInLedger = std::min(setup.minimumTxnInLedger, cap);
+        setup.minimumTxnInLedgerSA = std::min(setup.minimumTxnInLedgerSA, cap);
+        setup.targetTxnInLedger = std::min(setup.targetTxnInLedger, cap);
+        setup.maximumTxnInLedger = std::min(setup.maximumTxnInLedger.value_or(cap), cap);
+    }
 
     setup.standAlone = config.standalone();
     return setup;
