@@ -86,6 +86,8 @@ struct Keys
     static constexpr auto kAdmin = "admin";
     static constexpr auto kAdminPassword = "admin_password";
     static constexpr auto kAdminUser = "admin_user";
+    static constexpr auto kAdmissionNodes = "admission_nodes";
+    static constexpr auto kAdmissionRate = "admission_rate";
     static constexpr auto kAdvisoryDelete = "advisory_delete";
     static constexpr auto kAgeThresholdSeconds = "age_threshold_seconds";
     static constexpr auto kBackOff = "backOff";

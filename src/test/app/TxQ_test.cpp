@@ -4735,6 +4735,99 @@ public:
     }
 
     void
+    testAdmission()
+    {
+        // Admission at the edge: a client-submit token bucket refilled at this
+        // node's share of admission_rate and holding one second of it.
+        testcase("admission");
+        using namespace std::chrono_literals;
+
+        BEAST_EXPECT(TxQ::admissionShare(10'000, 2, 0) == 5'000.0);
+        BEAST_EXPECT(TxQ::admissionShare(10'000, 0, 0) == 10'000.0);
+        BEAST_EXPECT(TxQ::admissionShare(14'000, 0, 7) == 2'000.0);
+        BEAST_EXPECT(TxQ::admissionShare(10'000, 4, 7) == 2'500.0);
+        BEAST_EXPECT(TxQ::admissionShare(0, 2, 7) == 0.0);
+
+        beast::Journal const j{beast::Journal::getNullSink()};
+        std::chrono::steady_clock::time_point const t0{std::chrono::seconds{1'000}};
+        auto admitted = [](TxQ& txq,
+                           std::size_t validators,
+                           std::chrono::steady_clock::time_point now,
+                           int attempts) {
+            int n = 0;
+            for (int i = 0; i < attempts; ++i)
+            {
+                if (txq.admit(validators, now))
+                    ++n;
+            }
+            return n;
+        };
+
+        {
+            // Off: every submit is admitted.
+            TxQ::Setup const setup;
+            BEAST_EXPECT(setup.admissionRate == 0);
+            BEAST_EXPECT(setup.admissionNodes == 0);
+            TxQ txq(setup, j);
+            BEAST_EXPECT(!txq.admissionEnabled());
+            BEAST_EXPECT(admitted(txq, 7, t0, 10'000) == 10'000);
+        }
+
+        {
+            // A hub sharing R = 10 with one other: 5 per second, burst 5.
+            TxQ::Setup setup;
+            setup.admissionRate = 10;
+            setup.admissionNodes = 2;
+            TxQ txq(setup, j);
+            BEAST_EXPECT(txq.admissionEnabled());
+            BEAST_EXPECT(admitted(txq, 0, t0, 100) == 5);
+            BEAST_EXPECT(!txq.admit(0, t0 + 100ms));
+            BEAST_EXPECT(admitted(txq, 0, t0 + 450ms, 100) == 2);
+            BEAST_EXPECT(admitted(txq, 0, t0 + 10s, 100) == 5);
+        }
+
+        {
+            // A validator with no configured node count shares R among the
+            // validators that signed the parent ledger: 14 / 7 = 2 per second.
+            TxQ::Setup setup;
+            setup.admissionRate = 14;
+            TxQ txq(setup, j);
+            BEAST_EXPECT(admitted(txq, 7, t0, 100) == 2);
+            BEAST_EXPECT(admitted(txq, 7, t0 + 600ms, 100) == 1);
+
+            // Two validators gone: 14 / 5 per second from now on, burst 2.8.
+            BEAST_EXPECT(admitted(txq, 5, t0 + 1'200ms, 100) == 1);
+            BEAST_EXPECT(admitted(txq, 5, t0 + 2'200ms, 100) == 2);
+        }
+
+        {
+            // A share under one per second still admits one at a time.
+            TxQ::Setup setup;
+            setup.admissionRate = 1;
+            setup.admissionNodes = 4;
+            TxQ txq(setup, j);
+            BEAST_EXPECT(admitted(txq, 0, t0, 100) == 1);
+            BEAST_EXPECT(admitted(txq, 0, t0 + 3s, 100) == 0);
+            BEAST_EXPECT(admitted(txq, 0, t0 + 4'500ms, 100) == 1);
+        }
+
+        {
+            // Both keys are read from [transaction_queue].
+            Config config;
+            auto& section = config.section(Sections::kTransactionQueue);
+            section.set(Keys::kAdmissionRate, "10000");
+            section.set(Keys::kAdmissionNodes, "2");
+            auto const setup = setupTxQ(config);
+            BEAST_EXPECT(setup.admissionRate == 10'000);
+            BEAST_EXPECT(setup.admissionNodes == 2);
+
+            auto const defaults = setupTxQ(Config{});
+            BEAST_EXPECT(defaults.admissionRate == 0);
+            BEAST_EXPECT(defaults.admissionNodes == 0);
+        }
+    }
+
+    void
     run() override
     {
         testQueueSeq();
@@ -4756,6 +4849,7 @@ public:
         testSponsorTxCannotQueue();
         testDelegateTxCannotQueue();
         testConsequences();
+        testAdmission();
     }
 
     void

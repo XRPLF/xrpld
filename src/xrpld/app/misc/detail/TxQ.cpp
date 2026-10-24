@@ -39,6 +39,7 @@
 #include <boost/function/function_base.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -2211,6 +2212,54 @@ TxQ::doRPC(Application& app) const
     return ret;
 }
 
+namespace {
+
+// Nodes sharing the admission rate: the configured count, else the validators.
+std::size_t
+admissionDivisor(std::uint32_t nodes, std::size_t validators)
+{
+    return nodes != 0 ? nodes : std::max<std::size_t>(validators, 1);
+}
+
+}  // namespace
+
+double
+TxQ::admissionShare(std::uint32_t rate, std::uint32_t nodes, std::size_t validators)
+{
+    return static_cast<double>(rate) / static_cast<double>(admissionDivisor(nodes, validators));
+}
+
+bool
+TxQ::admissionEnabled() const
+{
+    return setup_.admissionRate != 0;
+}
+
+bool
+TxQ::admit(std::size_t validators, std::chrono::steady_clock::time_point now)
+{
+    if (!admissionEnabled())
+        return true;
+
+    auto const divisor = admissionDivisor(setup_.admissionNodes, validators);
+    auto const share = admissionShare(setup_.admissionRate, setup_.admissionNodes, validators);
+    // One second of the share, and at least one token so a share under one
+    // per second still admits.
+    auto const burst = std::max(share, 1.0);
+
+    std::scoped_lock const lock(admissionMutex_);
+    if (!admission_)
+    {
+        admission_.emplace(share, burst, now);
+    }
+    else if (divisor != admissionDivisor_)
+    {
+        admission_->setRate(share, burst, now);
+    }
+    admissionDivisor_ = divisor;
+    return admission_->consume(now);
+}
+
 //////////////////////////////////////////////////////////////////////////
 
 TxQ::Setup
@@ -2267,6 +2316,8 @@ setupTxQ(Config const& config)
 
     set(setup.maximumTxnPerAccount, Keys::kMaximumTxnPerAccount, section);
     set(setup.minimumLastLedgerBuffer, Keys::kMinimumLastLedgerBuffer, section);
+    set(setup.admissionRate, Keys::kAdmissionRate, section);
+    set(setup.admissionNodes, Keys::kAdmissionNodes, section);
 
     setup.standAlone = config.standalone();
     return setup;

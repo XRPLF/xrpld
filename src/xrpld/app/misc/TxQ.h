@@ -1,5 +1,6 @@
 #pragma once
 
+#include <xrpl/basics/TokenBucket.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/Zero.h>
 #include <xrpl/json/json_value.h>
@@ -21,6 +22,7 @@
 #include <boost/circular_buffer.hpp>
 #include <boost/intrusive/set.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -173,6 +175,18 @@ public:
          */
         std::uint32_t minimumLastLedgerBuffer = 2;
         /**
+         * Transactions per second the network admits from clients (R),
+         * shared among the nodes that take client submits. 0 turns
+         * admission off.
+         */
+        std::uint32_t admissionRate = 0;
+        /**
+         * Number of nodes sharing `admissionRate` with this one. 0 means the
+         * trusted validators that signed the parent of the last validated
+         * ledger when this node validates, and 1 otherwise.
+         */
+        std::uint32_t admissionNodes = 0;
+        /**
          * Use standalone mode behavior.
          */
         bool standAlone = false;
@@ -319,6 +333,37 @@ public:
      * Destructor
      */
     virtual ~TxQ();
+
+    /**
+     * Transactions per second one node admits from clients.
+     *
+     * @param rate The network's admission rate R; 0 is off.
+     * @param nodes Nodes sharing R; 0 defers to `validators`.
+     * @param validators Validators sharing R when `nodes` is 0; 0 counts as 1.
+     * @return R divided by the number of nodes sharing it.
+     */
+    static double
+    admissionShare(std::uint32_t rate, std::uint32_t nodes, std::size_t validators);
+
+    /**
+     * Whether `admissionRate` is configured.
+     */
+    [[nodiscard]] bool
+    admissionEnabled() const;
+
+    /**
+     * Admit or refuse one transaction a client submitted to this node.
+     *
+     * A token bucket refilled at this node's share of `admissionRate` and
+     * holding one second of it (at least one token) decides.
+     *
+     * @param validators Validators sharing the rate when `admissionNodes` is 0.
+     * @param now The time of the submit.
+     * @return true when admitted or admission is off; false when the client
+     *     should get `telCAN_NOT_QUEUE`.
+     */
+    bool
+    admit(std::size_t validators, std::chrono::steady_clock::time_point now);
 
     /**
      * Add a new transaction to the open ledger, hold it in the queue,
@@ -962,6 +1007,14 @@ private:
      * but use this mutex for the RPC "fee" command, which isn't.
      */
     std::mutex mutable mutex_;
+
+    /**
+     * The client-submit token bucket, created by the first `admit`, and the
+     * divisor its rate was set from; both guarded by admissionMutex_.
+     */
+    std::optional<TokenBucket> admission_;
+    std::size_t admissionDivisor_ = 0;
+    std::mutex admissionMutex_;
 
 private:
     /**

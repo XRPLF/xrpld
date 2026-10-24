@@ -7,6 +7,7 @@
 #include <test/jtx/envconfig.h>
 #include <test/jtx/fee.h>
 #include <test/jtx/jtx_json.h>
+#include <test/jtx/noop.h>
 #include <test/jtx/pay.h>
 #include <test/jtx/seq.h>
 #include <test/jtx/ter.h>
@@ -16,9 +17,11 @@
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/Transaction.h>
+#include <xrpld/app/misc/TxQ.h>
 
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
+#include <xrpl/config/Constants.h>
 #include <xrpl/core/HashRouter.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/ledger/OpenView.h>
@@ -30,6 +33,7 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <iterator>
 #include <latch>
 #include <memory>
 #include <mutex>
@@ -158,6 +162,8 @@ public:
         testHeldTransactionReachesLedger();
         testProposedTransactionWithoutSubscribers();
         testCurrentLedgerStateOnlyForLocal();
+        testAdmissionLimitsClientSubmits();
+        testAdmissionOffChangesNothing();
     }
 
     void
@@ -385,6 +391,115 @@ public:
         BEAST_EXPECT(result.isMember(jss::account_sequence_available));
         BEAST_EXPECT(result.isMember(jss::open_ledger_cost));
         BEAST_EXPECT(result.isMember(jss::validated_ledger_index));
+    }
+
+    void
+    testAdmissionLimitsClientSubmits()
+    {
+        // With admission on, client submits above this node's share get
+        // telCAN_NOT_QUEUE and are neither applied, held nor relayed, while
+        // transactions relayed from peers are applied without limit.
+        testcase("Admission limits client submits, not relayed transactions");
+
+        using namespace jtx;
+        // A share of 1 / 1000 tx/s: the bucket's one starting token, then no
+        // refill within the test.
+        Env env{*this, envconfig([](std::unique_ptr<Config> cfg) {
+                    auto& section = cfg->section(Sections::kTransactionQueue);
+                    section.set(Keys::kAdmissionRate, "1");
+                    section.set(Keys::kAdmissionNodes, "1000");
+                    return cfg;
+                })};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.memoize(alice);
+        env.memoize(bob);
+
+        auto relay = [&env](JTx const& jt) {
+            std::string reason;
+            auto transaction = std::make_shared<Transaction>(jt.stx, reason, env.app());
+            env.app().getOPs().processTransaction(
+                transaction, false, false, NetworkOPs::FailHard::No);
+            env.app().getJobQueue().rendezvous();
+            return transaction->getResult();
+        };
+
+        // Relayed transactions fund both accounts without using the bucket.
+        BEAST_EXPECT(relay(env.jt(pay(env.master, alice, XRP(10'000)))) == tesSUCCESS);
+        BEAST_EXPECT(relay(env.jt(pay(env.master, bob, XRP(10'000)))) == tesSUCCESS);
+        env.close();
+        env.require(Balance(alice, XRP(10'000)));
+
+        // The first client submit takes the one token.
+        env(noop(alice));
+
+        // The next is refused before it reaches the open ledger.
+        auto const seq = env.seq(alice);
+        auto const refused = env.jt(pay(alice, bob, XRP(1)));
+        auto const result =
+            env.rpc("submit", strHex(refused.stx->getSerializer().slice()))[jss::result];
+        BEAST_EXPECT(result[jss::engine_result] == "telCAN_NOT_QUEUE");
+        BEAST_EXPECT(result[jss::applied] == false);
+        BEAST_EXPECT(result[jss::queued] == false);
+        BEAST_EXPECT(result[jss::kept] == false);
+        BEAST_EXPECT(result[jss::broadcast] == false);
+        BEAST_EXPECT(env.seq(alice) == seq);
+        BEAST_EXPECT(!env.current()->txExists(refused.stx->getTransactionID()));
+
+        // Sign-and-submit is a client submit too.
+        env.signAndSubmit(env.jt(noop(bob), Ter(telCAN_NOT_QUEUE)));
+        BEAST_EXPECT(env.ter() == telCAN_NOT_QUEUE);
+
+        // A relayed transaction still applies with the bucket empty.
+        auto const relayed = env.jt(noop(alice), Fee(11));
+        BEAST_EXPECT(relay(relayed) == tesSUCCESS);
+        BEAST_EXPECT(env.seq(alice) == seq + 1);
+
+        // The refused transaction is not held: later ledgers never include it.
+        env.close();
+        BEAST_EXPECT(env.closed()->txExists(relayed.stx->getTransactionID()));
+        env.close();
+        auto const closed = env.closed();
+        auto& ledgerMaster = env.app().getLedgerMaster();
+        for (auto s = closed->seq() - 1; s <= closed->seq(); ++s)
+        {
+            auto const ledger = ledgerMaster.getLedgerBySeq(s);
+            if (BEAST_EXPECT(ledger))
+                BEAST_EXPECT(!ledger->txExists(refused.stx->getTransactionID()));
+        }
+        env.require(Balance(bob, XRP(10'000)));
+    }
+
+    void
+    testAdmissionOffChangesNothing()
+    {
+        // admission_rate absent or 0 admits every client submit.
+        testcase("Admission off changes nothing");
+
+        using namespace jtx;
+        auto check = [this](std::unique_ptr<Config> cfg) {
+            Env env{*this, std::move(cfg)};
+            Account const alice{"alice"};
+            Account const bob{"bob"};
+            env.fund(XRP(10'000), alice, bob);
+            env.close();
+            auto const seq = env.seq(alice);
+            for (int i = 0; i < 50; ++i)
+                env(pay(alice, bob, XRP(1)));
+            env.signAndSubmit(env.jt(noop(bob)));
+            BEAST_EXPECT(env.ter() == tesSUCCESS);
+            env.close();
+            BEAST_EXPECT(env.seq(alice) == seq + 50);
+            auto const closed = env.closed();
+            BEAST_EXPECT(std::distance(closed->txs.begin(), closed->txs.end()) == 51);
+            BEAST_EXPECT(!env.app().getTxQ().admissionEnabled());
+        };
+
+        check(envconfig());
+        check(envconfig([](std::unique_ptr<Config> cfg) {
+            cfg->section(Sections::kTransactionQueue).set(Keys::kAdmissionRate, "0");
+            return cfg;
+        }));
     }
 };
 
