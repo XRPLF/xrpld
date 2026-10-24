@@ -11,11 +11,13 @@
 
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
+#include <xrpl/core/JobQueue.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SecretKey.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/server/Handoff.h>
+#include <xrpl/server/NetworkOPs.h>
 
 #include <xrpl.pb.h>
 
@@ -26,6 +28,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -91,10 +94,61 @@ class tx_reduce_relay_test : public beast::unit_test::Suite
             test(false, false, 20, 25);
             test(false, false, 20, 0, false);
             test(false, false, 20, 101, false);
-            test(false, false, 9, 10, false);
+            test(true, true, 2, 25);
+            test(false, false, 9, 10);
+            test(false, false, 1, 10);
+            test(false, false, 0, 10, false);
             test(false, false, 10, 9, false);
+
+            // A negative count is rejected, not wrapped to a huge unsigned one.
+            Config c;
+            except<std::runtime_error>(
+                [&] { c.loadFromString("[reduce_relay]\ntx_enable=1\ntx_min_peers=-1\n"); });
         });
     }
+
+    /**
+     * Load the `[reduce_relay]` tx values into `config` through the config
+     * parser, so a value the parser rejects fails the relay test too.
+     *
+     * @return Whether the parser accepted the values.
+     */
+    static bool
+    loadTxReduceRelay(
+        Config& config,
+        bool enable,
+        std::uint16_t minPeers,
+        std::uint16_t relayPercentage)
+    {
+        std::stringstream str;
+        str << "[reduce_relay]\n"
+            << "tx_enable=" << static_cast<int>(enable) << "\n"
+            << "tx_min_peers=" << minPeers << "\n"
+            << "tx_relay_percentage=" << relayPercentage << "\n";
+        Config parsed;
+        try
+        {
+            parsed.loadFromString(str.str());
+        }
+        catch (std::exception const&)
+        {
+            return false;
+        }
+        config.txReduceRelayEnable = parsed.txReduceRelayEnable;
+        config.txReduceRelayMinPeers = parsed.txReduceRelayMinPeers;
+        config.txRelayPercentage = parsed.txRelayPercentage;
+        return true;
+    }
+
+    /**
+     * How `testRelay` hands the transaction to the overlay.
+     */
+    enum class RelayPath {
+        // Overlay::relay, called directly.
+        Overlay,
+        // NetworkOPs::relayTransactions, whose TxRelay job calls Overlay::relay.
+        TxRelayJob,
+    };
 
     /**
      * Counts queued transaction hashes. Relayed messages are counted through
@@ -172,6 +226,7 @@ class tx_reduce_relay_test : public beast::unit_test::Suite
      * @param expectRelay  The expected number of peers relayed to.
      * @param expectQueue  The expected number of peers queued for.
      * @param nSkip      How many of the first-built peers to skip.
+     * @param path       How the transaction reaches the overlay.
      */
     void
     testRelay(
@@ -183,16 +238,17 @@ class tx_reduce_relay_test : public beast::unit_test::Suite
         std::uint16_t relayPercentage,
         std::uint16_t expectRelay,
         std::uint16_t expectQueue,
-        std::size_t nSkip = 0)
+        std::size_t nSkip = 0,
+        RelayPath path = RelayPath::Overlay)
     {
         testcase(test);
         jtx::Env env(*this);
         std::vector<std::shared_ptr<TxReducePeer>> peers;
         // `PeerImp` decides `txReduceRelayEnabled()` in its constructor, from
         // the config and the handshake header, so set these first.
-        env.app().config().txReduceRelayEnable = txRREnabled;
-        env.app().config().txReduceRelayMinPeers = minPeers;
-        env.app().config().txRelayPercentage = relayPercentage;
+        if (!BEAST_EXPECT(
+                loadTxReduceRelay(env.app().config(), txRREnabled, minPeers, relayPercentage)))
+            return;
         for (int i = 0; i < nPeers; i++)
             addPeer(env, peers, nDisabled);
 
@@ -216,7 +272,18 @@ class tx_reduce_relay_test : public beast::unit_test::Suite
             m.set_rawtransaction(s.data(), s.size());
             m.set_deferred(false);
             m.set_status(protocol::TransactionStatus::tsNEW);
-            env.app().getOverlay().relay(UInt256{0}, m, toSkip);
+            if (path == RelayPath::Overlay)
+            {
+                env.app().getOverlay().relay(UInt256{0}, m, toSkip);
+            }
+            else
+            {
+                std::vector<NetworkOPs::TxRelay> relays;
+                relays.push_back(
+                    {.tx = jtx.stx, .firstSeenMs = 0, .deferred = false, .toSkip = toSkip});
+                env.app().getOPs().relayTransactions(std::move(relays));
+                env.app().getJobQueue().rendezvous();
+            }
 
             std::size_t sendTx = 0;
             std::size_t queueTx = 0;
@@ -308,6 +375,16 @@ class tx_reduce_relay_test : public beast::unit_test::Suite
         // - skip (10+2+0.25*(20-10-2)-14=0), queue the rest, skip counts
         // towards relayed (20-14=6)
         testRelay("disabled & skip, no relay", true, 20, 2, 10, 25, 0, 6, 14);
+        // 8-peer full mesh: relay to minPeers + 25% of (nPeers - minPeers)
+        // (2+0.25*(8-2)=3), queue the rest (5)
+        testRelay("full mesh", true, 8, 0, 2, 25, 3, 5);
+        // the peer the tx came from counts towards the 3, so relay 2, queue 5
+        testRelay("full mesh & skip", true, 8, 0, 2, 25, 2, 5, 1);
+        // the floor: relay to minPeers + 25% of (nPeers - minPeers) rounded
+        // down (1+1=2), queue the rest (6)
+        testRelay("min peers 1", true, 8, 0, 1, 25, 2, 6);
+        // the TxRelay job calls the same relay(), so it splits the same way
+        testRelay("full mesh, TxRelay job", true, 8, 0, 2, 25, 3, 5, 0, RelayPath::TxRelayJob);
         // nothing to send, so nothing is queued either
         testQueueOnly("queue only, feature disabled", false, 10, 0, 0);
         // queue every peer, since all of them negotiated the feature

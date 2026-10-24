@@ -839,15 +839,17 @@ Config::loadFromString(std::string const& fileContents)
 
         txReduceRelayEnable = sec.valueOr(Keys::kTxEnable, false);
         txReduceRelayMetrics = sec.valueOr(Keys::kTxMetrics, false);
-        txReduceRelayMinPeers = sec.valueOr(Keys::kTxMinPeers, 20);
+        // Signed, so a negative count is rejected instead of wrapping to a huge unsigned one.
+        auto const txMinPeers = sec.valueOr<std::int64_t>(Keys::kTxMinPeers, 20);
         txRelayPercentage = sec.valueOr(Keys::kTxRelayPercentage, 25);
-        if (txRelayPercentage < 10 || txRelayPercentage > 100 || txReduceRelayMinPeers < 10)
+        if (txRelayPercentage < 10 || txRelayPercentage > 100 || txMinPeers < 1)
         {
             Throw<std::runtime_error>(std::format(
-                "Invalid {}, tx_min_peers must be greater than or equal to 10, tx_relay_percentage "
+                "Invalid {}, tx_min_peers must be greater than or equal to 1, tx_relay_percentage "
                 "must be greater than or equal to 10 and less than or equal to 100",
                 Sections::kReduceRelay));
         }
+        txReduceRelayMinPeers = static_cast<std::size_t>(txMinPeers);
     }
 
     if (getSingleSection(secConfig, Sections::kMaxTransactions, strTemp, j_))
