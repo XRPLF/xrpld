@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <map>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace xrpl {
@@ -93,9 +94,25 @@ struct ConsensusParms
     std::chrono::milliseconds const ledgerMinClose = std::chrono::seconds{2};
 
     /**
-     * How often we check state or change positions
+     * Minimum time a ledger stays open unless more than half of the previous
+     * proposers already closed it. Close times and validation sign times have
+     * one second resolution and must increase from one ledger to the next, so
+     * ledgers cannot close faster than one per second.
      */
-    std::chrono::milliseconds const ledgerGRANULARITY = std::chrono::seconds{1};
+    std::chrono::milliseconds const ledgerMinOpen = std::chrono::seconds{1};
+
+    /**
+     * How often the heartbeat checks state or changes positions. Peer
+     * proposals and acquired transaction sets also trigger checks, so this
+     * bounds how long a check waits only when no message arrives.
+     */
+    std::chrono::milliseconds const ledgerGRANULARITY = std::chrono::milliseconds{250};
+
+    /**
+     * Minimum time between the starts of two checks triggered by peer
+     * proposals or acquired transaction sets
+     */
+    std::chrono::milliseconds const eventCheckInterval = std::chrono::milliseconds{50};
 
     /**
      * How long to wait before completely abandoning consensus
@@ -111,23 +128,24 @@ struct ConsensusParms
     std::chrono::milliseconds const ledgerAbandonConsensus = std::chrono::seconds{120};
 
     /**
-     * The minimum amount of time to consider the previous round
-     * to have taken.
-     *
-     * The minimum amount of time to consider the previous round
-     * to have taken. This ensures that there is an opportunity
-     * for a round at each avalanche threshold even if the
-     * previous consensus was very fast. This should be at least
-     * twice the interval between proposals (0.7s) divided by
-     * the interval between mid and late consensus ([85-50]/100).
+     * Avalanche rounds that make up 100 percent of the expected length of
+     * establish. The avalanche percentage is the completed rounds times 100
+     * over this number.
      */
-    std::chrono::milliseconds const avMinConsensusTime = std::chrono::seconds{5};
+    std::size_t const avExpectedRounds = 4;
+
+    /**
+     * Longest an avalanche round lasts. A round ends early when the median
+     * proposal sequence of the proposers, us included, rises: that is, when
+     * most of them have exchanged a new position.
+     */
+    std::chrono::milliseconds const avRoundTimeout = std::chrono::seconds{1};
 
     //------------------------------------------------------------------------------
     // Avalanche tuning
-    // As a function of the percent this round's duration is of the prior round,
-    // we increase the threshold for yes votes to add a transaction to our
-    // position.
+    // As a function of how many avalanche rounds this establish phase has
+    // completed, we increase the threshold for yes votes to add a transaction
+    // to our position.
     enum class AvalancheState { Init, Mid, Late, Stuck };
     struct AvalancheCutoff
     {
@@ -136,10 +154,10 @@ struct ConsensusParms
         AvalancheState const next;
     };
     /**
-     * Map the consensus requirement avalanche state to the amount of time that
-     * must pass before moving to that state, the agreement percentage required
-     * at that state, and the next state. "stuck" loops back on itself because
-     * once we're stuck, we're stuck.
+     * Map the consensus requirement avalanche state to the avalanche percentage
+     * that must pass before moving to that state, the agreement percentage
+     * required at that state, and the next state. "stuck" loops back on itself
+     * because once we're stuck, we're stuck.
      * This structure allows for "looping" of states if needed.
      */
     std::map<AvalancheState, AvalancheCutoff> const avalancheCutoffs{
@@ -149,18 +167,19 @@ struct ConsensusParms
             AvalancheState::Init,
             {.consensusTime = 0, .consensusPct = 50, .next = AvalancheState::Mid},
         },
-        // mid-consensus starts after 50% of the previous round time, and
+        // mid-consensus starts after 50% of the expected rounds, and
         // requires 65% yes
         {
             AvalancheState::Mid,
             {.consensusTime = 50, .consensusPct = 65, .next = AvalancheState::Late},
         },
-        // late consensus starts after 85% time, and requires 70% yes
+        // late consensus starts after 85% of the expected rounds, and
+        // requires 70% yes
         {
             AvalancheState::Late,
             {.consensusTime = 85, .consensusPct = 70, .next = AvalancheState::Stuck},
         },
-        // we're stuck after 2x time, requires 95% yes votes
+        // we're stuck after 2x the expected rounds, requires 95% yes votes
         {
             AvalancheState::Stuck,
             {.consensusTime = 200, .consensusPct = 95, .next = AvalancheState::Stuck},
@@ -185,6 +204,37 @@ struct ConsensusParms
      */
     std::size_t const avStalledRounds = 4;
 };
+
+inline std::string
+to_string(ConsensusParms::AvalancheState s)
+{
+    switch (s)
+    {
+        case ConsensusParms::AvalancheState::Init:
+            return "init";
+        case ConsensusParms::AvalancheState::Mid:
+            return "mid";
+        case ConsensusParms::AvalancheState::Late:
+            return "late";
+        case ConsensusParms::AvalancheState::Stuck:
+            return "stuck";
+        default:
+            return "unknown";
+    }
+}
+
+/**
+ * The avalanche percentage after a number of completed avalanche rounds.
+ *
+ * @param rounds Avalanche rounds completed in this establish phase
+ * @param p Consensus parameters
+ * @return rounds * 100 / avExpectedRounds
+ */
+inline int
+avalanchePercent(std::size_t rounds, ConsensusParms const& p)
+{
+    return static_cast<int>(rounds * 100 / p.avExpectedRounds);
+}
 
 inline std::pair<std::size_t, std::optional<ConsensusParms::AvalancheState>>
 getNeededWeight(

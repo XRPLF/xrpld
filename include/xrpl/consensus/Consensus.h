@@ -25,6 +25,7 @@
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace xrpl {
 
@@ -47,8 +48,9 @@ namespace xrpl {
  * @param parms        Consensus constant parameters
  * @param j            journal for logging
  * @param clog         log object to which to append
+ * @return The rule that closes the ledger now, or nothing to keep it open
  */
-bool
+std::optional<ConsensusOpenEnd>
 shouldCloseLedger(
     bool anyTransactions,
     std::size_t prevProposers,
@@ -61,6 +63,38 @@ shouldCloseLedger(
     ConsensusParms const& parms,
     beast::Journal j,
     std::unique_ptr<std::stringstream> const& clog = {});
+
+/**
+ * Whether agreeing proposers reach the consensus percentage.
+ *
+ * @param agreeing   proposers who agree with us (not including us)
+ * @param total      proposers (not including us)
+ * @param countSelf  whether to count ourselves
+ * @param minConsensusPct percentage needed
+ * @param reachedMax whether ledgerMaxConsensus has passed, which alone allows
+ *                   consensus with no proposers
+ * @param stalled    whether every dispute stalled, which allows consensus
+ * @param clog       log object to which to append
+ */
+bool
+checkConsensusReached(
+    std::size_t agreeing,
+    std::size_t total,
+    bool countSelf,
+    std::size_t minConsensusPct,
+    bool reachedMax,
+    bool stalled,
+    std::unique_ptr<std::stringstream> const& clog);
+
+/**
+ * The Perf journal line for an accepted round.
+ *
+ * @param seq   sequence of the accepted ledger
+ * @param stats the round's timing and outcome
+ * @return "consensus seq=... open_ms=... establish_ended_by=..."
+ */
+std::string
+consensusPerfLine(std::uint32_t seq, ConsensusRoundStats const& stats);
 
 /**
  * Determine whether the network reached consensus and whether we joined.
@@ -77,6 +111,8 @@ shouldCloseLedger(
  *        neither we nor our peers have changed their vote on any disputes in a
  *        while. This is undesirable, and should be rare, and will cause us to
  *        end consensus without 80% agreement.
+ * @param minConsensusWaived agreement need not wait for ledgerMinConsensus,
+ *        because the positions it waits for are already in
  * @param parms            Consensus constant parameters
  * @param proposing        whether we should count ourselves
  * @param j                journal for logging
@@ -91,6 +127,7 @@ checkConsensus(
     std::chrono::milliseconds previousAgreeTime,
     std::chrono::milliseconds currentAgreeTime,
     bool stalled,
+    bool minConsensusWaived,
     ConsensusParms const& parms,
     bool proposing,
     beast::Journal j,
@@ -533,12 +570,38 @@ private:
     void
     closeLedger(std::unique_ptr<std::stringstream> const& clog);
 
-    // Adjust our positions to try to agree with other validators.
+    // Adjust our positions to try to agree with other validators. Only a new
+    // avalanche round advances the rounds each dispute has lasted.
     void
-    updateOurPositions(std::unique_ptr<std::stringstream> const& clog);
+    updateOurPositions(bool newRound, std::unique_ptr<std::stringstream> const& clog);
+
+    // Start a new avalanche round if the median proposal sequence rose or
+    // avRoundTimeout passed; returns whether one started.
+    bool
+    startAvalancheRound();
+
+    // The median proposal sequence of the current peer positions and ours.
+    [[nodiscard]] std::uint32_t
+    medianProposeSeq() const;
 
     bool
     haveConsensus(std::unique_ptr<std::stringstream> const& clog);
+
+    // Peer positions that agree and disagree with our position.
+    [[nodiscard]] std::pair<std::size_t, std::size_t>
+    countAgreement() const;
+
+    // Whether our position has the consensus percentage, ignoring every wait.
+    [[nodiscard]] bool
+    agreementReached() const;
+
+    // Whether every proposer of the previous round has a position this round.
+    [[nodiscard]] bool
+    prevProposersPresent() const;
+
+    // Whether establish may end before ledgerMinConsensus.
+    [[nodiscard]] bool
+    minConsensusWaived() const;
 
     // Create disputes between our position and the provided one.
     void
@@ -568,9 +631,18 @@ private:
 
     ClockType const& clock_;
 
-    // How long the consensus convergence has taken, expressed as
-    // a percentage of the time that we expected it to take.
+    // How far consensus convergence has come, as the completed avalanche
+    // rounds over the rounds we expect it to take, in percent.
     int convergePercent_{0};
+
+    // Avalanche rounds completed in this establish phase
+    std::size_t avalancheRounds_ = 0;
+
+    // The median proposal sequence when the current avalanche round started
+    std::uint32_t avalancheRoundSeq_ = 0;
+
+    // When the current avalanche round started
+    ClockType::time_point avalancheRoundStart_;
 
     // How long has this round been open
     ConsensusTimer openTime_;
@@ -604,12 +676,18 @@ private:
     std::optional<Result> result_;
     ConsensusCloseTimes rawCloseTimes_;
 
-    // The number of calls to phaseEstablish where none of our peers
-    // have changed any votes on disputed transactions.
+    // The number of avalanche rounds where none of our peers have changed
+    // any votes on disputed transactions.
     std::size_t peerUnchangedCounter_ = 0;
 
-    // The total number of times we have called phaseEstablish
+    // The number of avalanche rounds in this establish phase
     std::size_t establishCounter_ = 0;
+
+    // The number of calls to phaseEstablish in this establish phase
+    std::size_t establishChecks_ = 0;
+
+    // The last wait that held back a round whose position already had agreement
+    std::optional<ConsensusEstablishEnd> establishWait_;
 
     //-------------------------------------------------------------------------
     // Peer related consensus data
@@ -623,6 +701,9 @@ private:
 
     // The number of proposers who participated in the last consensus round
     std::size_t prevProposers_ = 0;
+
+    // The proposers who participated in the last consensus round
+    HashSet<NodeIDT> prevProposerIds_;
 
     // nodes that have bowed out of this consensus process
     HashSet<NodeIDT> deadNodes_;
@@ -661,7 +742,10 @@ Consensus<Adaptor>::startRound(
     }
 
     for (NodeIDT const& n : nowUntrusted)
+    {
         recentPeerPositions_.erase(n);
+        prevProposerIds_.erase(n);
+    }
 
     ConsensusMode startMode = proposing ? ConsensusMode::Proposing : ConsensusMode::Observing;
 
@@ -945,6 +1029,9 @@ Consensus<Adaptor>::simulate(
     // NOLINTBEGIN(bugprone-unchecked-optional-access) closeLedger sets result_
     result_->roundTime.tick(consensusDelay.value_or(100ms));
     result_->proposers = prevProposers_ = currPeerPositions_.size();
+    prevProposerIds_.clear();
+    for (auto const& [nodeId, _] : currPeerPositions_)
+        prevProposerIds_.insert(nodeId);
     prevRoundTime_ = result_->roundTime.read();
     phase_ = ConsensusPhase::Accepted;
     adaptor_.onForceAccept(
@@ -1204,7 +1291,7 @@ Consensus<Adaptor>::phaseOpen(std::unique_ptr<std::stringstream> const& clog)
                << previousLedger_.closeTimeResolution().count() << "ms. ";
 
     // Decide if we should close the ledger
-    if (shouldCloseLedger(
+    if (auto const reason = shouldCloseLedger(
             anyTransactions,
             prevProposers_,
             proposersClosed,
@@ -1219,6 +1306,8 @@ Consensus<Adaptor>::phaseOpen(std::unique_ptr<std::stringstream> const& clog)
     {
         CLOG(clog) << "closing ledger. ";
         closeLedger(clog);
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access) closeLedger sets result_
+        result_->stats.openEnd = *reason;
     }
 }
 
@@ -1356,8 +1445,7 @@ Consensus<Adaptor>::phaseEstablish(std::unique_ptr<std::stringstream> const& clo
     XRPL_ASSERT(result_, "xrpl::Consensus::phaseEstablish : result is set");
     // NOLINTBEGIN(bugprone-unchecked-optional-access) assert above
 
-    ++peerUnchangedCounter_;
-    ++establishCounter_;
+    ++establishChecks_;
 
     using namespace std::chrono;
     ConsensusParms const& parms = adaptor_.parms();
@@ -1365,23 +1453,28 @@ Consensus<Adaptor>::phaseEstablish(std::unique_ptr<std::stringstream> const& clo
     result_->roundTime.tick(clock_.now());
     result_->proposers = currPeerPositions_.size();
 
-    convergePercent_ = result_->roundTime.read() * 100 /
-        std::max<milliseconds>(prevRoundTime_, parms.avMinConsensusTime);
-    CLOG(clog) << "convergePercent_ " << convergePercent_
-               << " is based on round duration so far: " << result_->roundTime.read().count()
-               << "ms, "
-               << "previous round duration: " << prevRoundTime_.count() << "ms, "
-               << "avMIN_CONSENSUS_TIME: " << parms.avMinConsensusTime.count() << "ms. ";
-
-    // Give everyone a chance to take an initial position
-    if (result_->roundTime.read() < parms.ledgerMinConsensus)
+    // Give everyone a chance to take an initial position, unless every
+    // previous proposer already has one (see minConsensusWaived)
+    if (result_->roundTime.read() < parms.ledgerMinConsensus && !minConsensusWaived())
     {
         CLOG(clog) << "ledgerMIN_CONSENSUS not reached: " << parms.ledgerMinConsensus.count()
                    << "ms. ";
+        if (agreementReached())
+            establishWait_ = ConsensusEstablishEnd::MinConsensusFloor;
         return;
     }
 
-    updateOurPositions(clog);
+    bool const newRound = startAvalancheRound();
+    if (newRound)
+    {
+        ++peerUnchangedCounter_;
+        ++establishCounter_;
+    }
+    convergePercent_ = avalanchePercent(avalancheRounds_, parms);
+    CLOG(clog) << "convergePercent_ " << convergePercent_ << " after " << avalancheRounds_
+               << " avalanche rounds" << (newRound ? ", new round" : "") << ". ";
+
+    updateOurPositions(newRound, clog);
 
     // Nothing to do if too many laggards or we don't have consensus.
     if (shouldPause(clog) || !haveConsensus(clog))
@@ -1398,7 +1491,21 @@ Consensus<Adaptor>::phaseEstablish(std::unique_ptr<std::stringstream> const& clo
     CLOG(clog) << "Converge cutoff (" << currPeerPositions_.size()
                << " participants). Transitioned to ConsensusPhase::Accepted. ";
     adaptor_.updateOperatingMode(currPeerPositions_.size());
+    auto& stats = result_->stats;
+    stats.establishTime = result_->roundTime.read();
+    stats.establishTicks = establishChecks_;
+    stats.avalancheRounds = avalancheRounds_;
+    stats.peerPositions = currPeerPositions_.size();
+    stats.prevProposers = prevProposers_;
+    stats.convergePercent = convergePercent_;
+    stats.avalanche = closeTimeAvalancheState_;
+    stats.avalanchePct = parms.avalancheCutoffs.at(closeTimeAvalancheState_).consensusPct;
+    stats.closeTimeAgree = result_->position.closeTime() != NetClock::time_point{};
+    stats.disputes = result_->disputes.size();
     prevProposers_ = currPeerPositions_.size();
+    prevProposerIds_.clear();
+    for (auto const& [nodeId, _] : currPeerPositions_)
+        prevProposerIds_.insert(nodeId);
     prevRoundTime_ = result_->roundTime.read();
     phase_ = ConsensusPhase::Accepted;
     JLOG(j_.debug()) << "transitioned to ConsensusPhase::Accepted";
@@ -1425,9 +1532,14 @@ Consensus<Adaptor>::closeLedger(std::unique_ptr<std::stringstream> const& clog)
     rawCloseTimes_.self = now_;
     peerUnchangedCounter_ = 0;
     establishCounter_ = 0;
+    establishChecks_ = 0;
+    avalancheRounds_ = 0;
+    avalancheRoundSeq_ = 0;
+    establishWait_.reset();
 
     result_.emplace(adaptor_.onClose(previousLedger_, now_, mode_.get()));
     result_->roundTime.reset(clock_.now());
+    result_->stats.openTime = openTime_.read();
     // Share the newly created transaction set if we haven't already
     // received it from a peer
     if (acquired_.emplace(result_->txns.id(), result_->txns).second)
@@ -1471,8 +1583,43 @@ participantsNeeded(int participants, int percent)
 }
 
 template <class Adaptor>
+bool
+Consensus<Adaptor>::startAvalancheRound()
+{
+    auto const now = clock_.now();
+    auto const seq = medianProposeSeq();
+    if (avalancheRounds_ != 0 && seq <= avalancheRoundSeq_ &&
+        now - avalancheRoundStart_ < adaptor_.parms().avRoundTimeout)
+        return false;
+    ++avalancheRounds_;
+    avalancheRoundSeq_ = std::max(avalancheRoundSeq_, seq);
+    avalancheRoundStart_ = now;
+    return true;
+}
+
+template <class Adaptor>
+std::uint32_t
+Consensus<Adaptor>::medianProposeSeq() const
+{
+    std::vector<std::uint32_t> seqs;
+    seqs.reserve(currPeerPositions_.size() + 1);
+    for (auto const& [_, peerPos] : currPeerPositions_)
+        seqs.push_back(peerPos.proposal().proposeSeq());
+    if (result_ && mode_.get() == ConsensusMode::Proposing)
+        seqs.push_back(result_->position.proposeSeq());
+    if (seqs.empty())
+        return 0;
+    // The lower median, so one proposer cannot raise it alone.
+    auto const mid = seqs.begin() + ((seqs.size() - 1) / 2);
+    std::ranges::nth_element(seqs, mid);
+    return *mid;
+}
+
+template <class Adaptor>
 void
-Consensus<Adaptor>::updateOurPositions(std::unique_ptr<std::stringstream> const& clog)
+Consensus<Adaptor>::updateOurPositions(
+    bool newRound,
+    std::unique_ptr<std::stringstream> const& clog)
 {
     // We must have a position if we are updating it
     XRPL_ASSERT(result_, "xrpl::Consensus::updateOurPositions : result is set");
@@ -1521,7 +1668,7 @@ Consensus<Adaptor>::updateOurPositions(std::unique_ptr<std::stringstream> const&
             // Because the threshold for inclusion increases,
             //  time can change our position on a dispute
             if (dispute.updateVote(
-                    convergePercent_, mode_.get() == ConsensusMode::Proposing, parms))
+                    convergePercent_, mode_.get() == ConsensusMode::Proposing, parms, newRound))
             {
                 if (!mutableSet)
                     mutableSet.emplace(result_->txns);
@@ -1653,7 +1800,10 @@ Consensus<Adaptor>::updateOurPositions(std::unique_ptr<std::stringstream> const&
 
         // Share our new position if we are still participating this round
         if (!result_->position.isBowOut() && (mode_.get() == ConsensusMode::Proposing))
+        {
             adaptor_.propose(result_->position);
+            ++result_->stats.positionUpdates;
+        }
     }
     // NOLINTEND(bugprone-unchecked-optional-access)
 }
@@ -1666,26 +1816,7 @@ Consensus<Adaptor>::haveConsensus(std::unique_ptr<std::stringstream> const& clog
     XRPL_ASSERT(result_, "xrpl::Consensus::haveConsensus : has result");
     // NOLINTBEGIN(bugprone-unchecked-optional-access) assert above
 
-    // CHECKME: should possibly count unacquired TX sets as disagreeing
-    int agree = 0, disagree = 0;
-
-    auto const ourPosition = result_->position.position();
-
-    // Count number of agreements/disagreements with our position
-    for (auto const& [nodeId, peerPos] : currPeerPositions_)
-    {
-        ProposalT const& peerProp = peerPos.proposal();
-        if (peerProp.position() == ourPosition)
-        {
-            ++agree;
-        }
-        else
-        {
-            JLOG(j_.debug()) << "Proposal disagreement: Peer " << nodeId << " has "
-                             << peerProp.position();
-            ++disagree;
-        }
-    }
+    auto const [agree, disagree] = countAgreement();
     auto const currentFinished = adaptor_.proposersFinished(previousLedger_, prevLedgerID_);
 
     JLOG(j_.debug()) << "Checking for TX consensus: agree=" << agree << ", disagree=" << disagree;
@@ -1718,15 +1849,51 @@ Consensus<Adaptor>::haveConsensus(std::unique_ptr<std::stringstream> const& clog
         prevRoundTime_,
         result_->roundTime.read(),
         stalled,
+        minConsensusWaived(),
         parms,
         mode_.get() == ConsensusMode::Proposing,
         j_,
         clog);
 
+    bool const proposing = mode_.get() == ConsensusMode::Proposing;
     if (result_->state == ConsensusState::No)
     {
+        // Record whether the rule for missing proposers is what holds back agreement.
+        if (agree + disagree < prevProposers_ * 3 / 4 &&
+            checkConsensusReached(
+                agree, agree + disagree, proposing, parms.minConsensusPct, false, false, {}))
+            establishWait_ = ConsensusEstablishEnd::ThreeQuarterRule;
         CLOG(clog) << "No consensus. ";
         return false;
+    }
+
+    if (result_->state == ConsensusState::Yes)
+    {
+        if (stalled)
+        {
+            result_->stats.establishEnd = ConsensusEstablishEnd::Stalled;
+        }
+        else if (agree + disagree == 0)
+        {
+            result_->stats.establishEnd = ConsensusEstablishEnd::MaxConsensus;
+        }
+        else if (result_->roundTime.read() <= parms.ledgerMinConsensus)
+        {
+            // The positions the floor waits for were in, so it did not apply.
+            result_->stats.establishEnd = ConsensusEstablishEnd::Consensus;
+        }
+        else
+        {
+            result_->stats.establishEnd = establishWait_.value_or(ConsensusEstablishEnd::Consensus);
+        }
+    }
+    else if (result_->state == ConsensusState::MovedOn)
+    {
+        result_->stats.establishEnd = ConsensusEstablishEnd::MovedOn;
+    }
+    else
+    {
+        result_->stats.establishEnd = ConsensusEstablishEnd::Expired;
     }
 
     // Consensus has taken far too long. Drop out of the round.
@@ -1767,6 +1934,71 @@ Consensus<Adaptor>::haveConsensus(std::unique_ptr<std::stringstream> const& clog
     CLOG(clog) << "Consensus has been reached. ";
     // NOLINTEND(bugprone-unchecked-optional-access)
     return true;
+}
+
+template <class Adaptor>
+std::pair<std::size_t, std::size_t>
+Consensus<Adaptor>::countAgreement() const
+{
+    XRPL_ASSERT(result_, "xrpl::Consensus::countAgreement : has result");
+    // CHECKME: should possibly count unacquired TX sets as disagreeing
+    std::size_t agree = 0;
+    std::size_t disagree = 0;
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access) assert above
+    auto const ourPosition = result_->position.position();
+    for (auto const& [nodeId, peerPos] : currPeerPositions_)
+    {
+        ProposalT const& peerProp = peerPos.proposal();
+        if (peerProp.position() == ourPosition)
+        {
+            ++agree;
+        }
+        else
+        {
+            JLOG(j_.debug()) << "Proposal disagreement: Peer " << nodeId << " has "
+                             << peerProp.position();
+            ++disagree;
+        }
+    }
+    return {agree, disagree};
+}
+
+template <class Adaptor>
+bool
+Consensus<Adaptor>::agreementReached() const
+{
+    auto const [agree, disagree] = countAgreement();
+    return checkConsensusReached(
+        agree,
+        agree + disagree,
+        mode_.get() == ConsensusMode::Proposing,
+        adaptor_.parms().minConsensusPct,
+        false,
+        false,
+        {});
+}
+
+template <class Adaptor>
+bool
+Consensus<Adaptor>::prevProposersPresent() const
+{
+    return !prevProposerIds_.empty() &&
+        std::ranges::all_of(prevProposerIds_, [this](NodeIDT const& id) {
+            return currPeerPositions_.contains(id);
+        });
+}
+
+template <class Adaptor>
+bool
+Consensus<Adaptor>::minConsensusWaived() const
+{
+    if (prevProposersPresent())
+        return true;
+    // An observer shares no position, and once it falls behind it can only
+    // catch up by finishing rounds as fast as the proposers do, so it waits
+    // only for 3/4 of the previous proposers.
+    return mode_.get() != ConsensusMode::Proposing && prevProposers_ > 0 &&
+        currPeerPositions_.size() >= prevProposers_ * 3 / 4;
 }
 
 template <class Adaptor>

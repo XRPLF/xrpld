@@ -461,6 +461,7 @@ RCLConsensus::Adaptor::onAccept(
     json::Value&& consensusJson,
     bool const validating)
 {
+    JLOG(perfJ_.info()) << consensusPerfLine(prevLedger.seq() + 1, result.stats);
     app_.getJobQueue().addJob(
         JtAccept,
         "AcceptLedger",

@@ -52,6 +52,7 @@
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/beast/utility/rngfill.h>
 #include <xrpl/config/Constants.h>
+#include <xrpl/consensus/ConsensusCheckThrottle.h>
 #include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/consensus/ConsensusTypes.h>
 #include <xrpl/core/ClosureCounter.h>
@@ -325,6 +326,7 @@ public:
         , heartbeatTimer_(ioCtx)
         , clusterTimer_(ioCtx)
         , accountHistoryTxTimer_(ioCtx)
+        , consensusCheckTimer_(ioCtx)
         , consensus_(
               registry_.get().getApp(),
               makeFeeVote(
@@ -336,6 +338,7 @@ public:
               beast::getAbstractClock<std::chrono::steady_clock>(),
               validatorKeys,
               registry_.get().getJournal("LedgerConsensus"))
+        , consensusCheckThrottle_(consensus_.parms().eventCheckInterval)
         , validatorPK_(
               validatorKeys.keys ? validatorKeys.keys->publicKey : decltype(validatorPK_){})
         , validatorMasterPK_(
@@ -728,6 +731,16 @@ public:
                 JLOG(journal_.error())
                     << "NetworkOPs: accountHistoryTxTimer cancel error: " << e.what();
             }
+
+            try
+            {
+                consensusCheckTimer_.cancel();
+            }
+            catch (boost::system::system_error const& e)
+            {
+                JLOG(journal_.error())
+                    << "NetworkOPs: consensusCheckTimer cancel error: " << e.what();
+            }
         }
         // Make sure that any waitHandlers pending in our timers are done.
         using namespace std::chrono_literals;
@@ -752,6 +765,16 @@ private:
     processHeartbeatTimer();
     void
     processClusterTimer();
+
+    // Arm a consensus check for a peer proposal or acquired transaction set.
+    void
+    scheduleConsensusCheck();
+    void
+    processConsensusCheck();
+
+    // Report a consensus phase change to subscribers; returns whether it changed.
+    bool
+    updateConsensusPhase();
 
     MultiApiJson
     transJson(
@@ -989,13 +1012,15 @@ private:
     boost::asio::steady_timer heartbeatTimer_;
     boost::asio::steady_timer clusterTimer_;
     boost::asio::steady_timer accountHistoryTxTimer_;
+    boost::asio::steady_timer consensusCheckTimer_;
 
     RCLConsensus consensus_;
+    ConsensusCheckThrottle consensusCheckThrottle_;
 
     std::optional<PublicKey> const validatorPK_;
     std::optional<PublicKey> const validatorMasterPK_;
 
-    ConsensusPhase lastConsensusPhase_{ConsensusPhase::Open};
+    std::atomic<ConsensusPhase> lastConsensusPhase_{ConsensusPhase::Open};
 
     LedgerMaster& ledgerMaster_;
 
@@ -1330,17 +1355,48 @@ NetworkOPsImp::processHeartbeatTimer()
 
     consensus_.timerEntry(registry_.get().getTimeKeeper().closeTime(), clog.ss());
 
-    CLOG(clog.ss()) << "consensus phase " << to_string(lastConsensusPhase_);
-    ConsensusPhase const currPhase = consensus_.phase();
-    if (lastConsensusPhase_ != currPhase)
-    {
-        reportConsensusStateChange(currPhase);
-        lastConsensusPhase_ = currPhase;
-        CLOG(clog.ss()) << " changed to " << to_string(lastConsensusPhase_);
-    }
+    CLOG(clog.ss()) << "consensus phase " << to_string(consensus_.phase());
+    if (updateConsensusPhase())
+        CLOG(clog.ss()) << " changed";
     CLOG(clog.ss()) << ". ";
 
     setHeartbeatTimer();
+}
+
+void
+NetworkOPsImp::scheduleConsensusCheck()
+{
+    auto const delay = consensusCheckThrottle_.request(std::chrono::steady_clock::now());
+    if (!delay)
+        return;
+    setTimer(
+        consensusCheckTimer_,
+        *delay,
+        [this] {
+            jobQueue_.addJob(JtNetopTimer, "NetConsCheck", [this] { processConsensusCheck(); });
+        },
+        [this] { consensusCheckThrottle_.started(std::chrono::steady_clock::now()); });
+}
+
+void
+NetworkOPsImp::processConsensusCheck()
+{
+    consensusCheckThrottle_.started(std::chrono::steady_clock::now());
+    // As on the heartbeat, consensus waits for enough peers.
+    if (mode_ == OperatingMode::DISCONNECTED)
+        return;
+    consensus_.timerEntry(registry_.get().getTimeKeeper().closeTime());
+    updateConsensusPhase();
+}
+
+bool
+NetworkOPsImp::updateConsensusPhase()
+{
+    ConsensusPhase const currPhase = consensus_.phase();
+    if (lastConsensusPhase_.exchange(currPhase) == currPhase)
+        return false;
+    reportConsensusStateChange(currPhase);
+    return true;
 }
 
 void
@@ -2344,12 +2400,7 @@ NetworkOPsImp::beginConsensus(
         changes.added,
         clog);
 
-    ConsensusPhase const currPhase = consensus_.phase();
-    if (lastConsensusPhase_ != currPhase)
-    {
-        reportConsensusStateChange(currPhase);
-        lastConsensusPhase_ = currPhase;
-    }
+    updateConsensusPhase();
 
     JLOG(journal_.debug()) << "Initiating consensus engine";
     return true;
@@ -2377,7 +2428,11 @@ NetworkOPsImp::processTrustedProposal(RCLCxPeerPos peerPos)
         return false;
     }
 
-    return consensus_.peerProposal(registry_.get().getTimeKeeper().closeTime(), peerPos);
+    bool const relay =
+        consensus_.peerProposal(registry_.get().getTimeKeeper().closeTime(), peerPos);
+    if (relay)
+        scheduleConsensusCheck();
+    return relay;
 }
 
 void
@@ -2393,7 +2448,10 @@ NetworkOPsImp::mapComplete(std::shared_ptr<SHAMap> const& map, bool fromAcquire)
 
     // We acquired it because consensus asked us to
     if (fromAcquire)
+    {
         consensus_.gotTxSet(registry_.get().getTimeKeeper().closeTime(), RCLTxSet{map});
+        scheduleConsensusCheck();
+    }
 }
 
 void
