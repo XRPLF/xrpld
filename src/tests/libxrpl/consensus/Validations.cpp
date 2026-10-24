@@ -298,8 +298,8 @@ TEST_F(AddValidationTest, sequencing_key_rotation_and_out_of_order_arrival)
     EXPECT_TRUE(harness.vals().numTrustedForLedger(ledgerAB.id()) == 1);
     EXPECT_TRUE(harness.vals().numTrustedForLedger(ledgerABC.id()) == 1);
 
-    // Processing validations out of order should ignore the older
-    // validation
+    // A validation for a higher sequence replaces the current one even when
+    // it carries an earlier sign time
     harness.clock().advance(2s);
     auto const valABCDE = n.validate(ledgerABCDE);
 
@@ -308,7 +308,10 @@ TEST_F(AddValidationTest, sequencing_key_rotation_and_out_of_order_arrival)
 
     EXPECT_TRUE(ValStatus::Current == harness.add(valABCD));
 
-    EXPECT_TRUE(ValStatus::Stale == harness.add(valABCDE));
+    EXPECT_TRUE(ValStatus::Current == harness.add(valABCDE));
+    auto const current = harness.vals().currentTrusted();
+    ASSERT_EQ(current.size(), 1u);
+    EXPECT_EQ(current[0].ledgerID(), ledgerABCDE.id());
 }
 
 TEST_F(AddValidationTest, validations_arriving_out_of_order_with_shifted_times)
@@ -323,8 +326,8 @@ TEST_F(AddValidationTest, validations_arriving_out_of_order_with_shifted_times)
     // Establish a new current validation
     EXPECT_TRUE(ValStatus::Current == harness.add(n.validate(ledgerA)));
 
-    // Process a validation that has "later" seq but early sign time
-    EXPECT_TRUE(ValStatus::Stale == harness.add(n.validate(ledgerAB, -1s, -1s)));
+    // Process a validation that has a later seq but an earlier sign time
+    EXPECT_TRUE(ValStatus::Current == harness.add(n.validate(ledgerAB, -1s, -1s)));
 
     // Process a validation that has a later seq and later sign
     // time
@@ -380,6 +383,54 @@ TEST_F(AddValidationTest, older_sequence_numbers_are_rejected_until_the_set_expi
         harness.clock().advance(harness.parms().validationSetExpires + 1ms);
         EXPECT_TRUE(ValStatus::Current == process(ledgerAZ));
     }
+}
+
+// Two validations a validator signs within one second carry equal sign times;
+// the one for the higher sequence replaces its current validation.
+TEST_F(AddValidationTest, higher_sequence_with_equal_sign_time_becomes_current)
+{
+    TestHarness harness(h.oracle);
+    Node const n = harness.makeNode();
+
+    EXPECT_EQ(ValStatus::Current, harness.add(n.validate(ledgerA)));
+    EXPECT_EQ(ValStatus::Current, harness.add(n.validate(ledgerAB)));
+
+    auto const current = harness.vals().currentTrusted();
+    ASSERT_EQ(current.size(), 1u);
+    EXPECT_EQ(current[0].ledgerID(), ledgerAB.id());
+    EXPECT_EQ(harness.vals().getNodesAfter(ledgerA, ledgerA.id()), 1u);
+    EXPECT_EQ(
+        harness.vals().getPreferred(kGenesisLedger), std::make_pair(ledgerAB.seq(), ledgerAB.id()));
+
+    EXPECT_EQ(ValStatus::Current, harness.add(n.validate(ledgerABC)));
+    EXPECT_EQ(harness.vals().currentTrusted()[0].ledgerID(), ledgerABC.id());
+    EXPECT_EQ(harness.vals().numTrustedForLedger(ledgerABC.id()), 1u);
+}
+
+// Equal sign times leave the sequence rules in force: a lower sequence after a
+// higher one and a second validation for one sequence are rejected.
+TEST_F(AddValidationTest, equal_sign_times_keep_the_sequence_rules)
+{
+    using namespace std::chrono_literals;
+
+    Ledger const ledgerABY = h["aby"];
+    TestHarness harness(h.oracle);
+    Node const n = harness.makeNode();
+
+    EXPECT_EQ(ValStatus::Current, harness.add(n.validate(ledgerABC)));
+    EXPECT_EQ(ValStatus::BadSeq, harness.add(n.validate(ledgerAB)));
+    EXPECT_EQ(ValStatus::BadSeq, harness.add(n.validate(ledgerABC)));
+    EXPECT_EQ(ValStatus::Conflicting, harness.add(n.validate(ledgerABY)));
+
+    harness.clock().advance(1s);
+    EXPECT_EQ(ValStatus::BadSeq, harness.add(n.validate(ledgerA)));
+
+    auto const current = harness.vals().currentTrusted();
+    ASSERT_EQ(current.size(), 1u);
+    EXPECT_EQ(current[0].ledgerID(), ledgerABC.id());
+    EXPECT_EQ(harness.vals().numTrustedForLedger(ledgerAB.id()), 0u);
+    EXPECT_EQ(harness.vals().numTrustedForLedger(ledgerABY.id()), 0u);
+    EXPECT_EQ(harness.vals().numTrustedForLedger(ledgerA.id()), 0u);
 }
 
 TEST(ValidationsTest, on_stale)

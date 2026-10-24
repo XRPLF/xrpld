@@ -687,9 +687,9 @@ public:
             auto const [it, inserted] = current_.emplace(nodeID, val);
             if (!inserted)
             {
-                // Replace existing only if this one is newer
+                // A higher sequence replaces at an equal sign time: sub-second ledgers share one
                 Validation const& oldVal = it->second;
-                if (val.signTime() > oldVal.signTime())
+                if (val.seq() > oldVal.seq() || val.signTime() > oldVal.signTime())
                 {
                     std::pair<Seq, ID> old(oldVal.seq(), oldVal.ledgerID());
                     it->second = val;
