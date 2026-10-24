@@ -2,11 +2,14 @@
 #include <test/jtx/Env.h>
 #include <test/jtx/amount.h>
 #include <test/jtx/envconfig.h>
+#include <test/jtx/fee.h>
+#include <test/jtx/noop.h>
 #include <test/jtx/pay.h>
 #include <test/jtx/seq.h>
 #include <test/jtx/ter.h>
 #include <test/overlay/CapturePeer.h>
 
+#include <xrpld/app/misc/TxQ.h>
 #include <xrpld/core/Config.h>
 #include <xrpld/overlay/Message.h>
 
@@ -117,12 +120,11 @@ class PerfJournal_test : public beast::unit_test::Suite
 
     std::shared_ptr<PerfLines::Store> store_;
 
-    // An Env whose [rpc_startup] turns the Perf partition up to info.
+    // An Env on `cfg` whose [rpc_startup] turns the Perf partition up to info.
     std::unique_ptr<jtx::Env>
-    makeEnv()
+    makeEnv(std::unique_ptr<Config> cfg = jtx::envconfig())
     {
         store_ = std::make_shared<PerfLines::Store>();
-        auto cfg = jtx::envconfig();
         cfg->section(Sections::kRpcStartup)
             .append(R"({ "command": "log_level", "partition": "Perf", "severity": "info" })");
         return std::make_unique<jtx::Env>(
@@ -195,6 +197,38 @@ class PerfJournal_test : public beast::unit_test::Suite
         BEAST_EXPECT(sum <= std::stoull(f.at("post_us")));
     }
 
+    // The txbatch line's result and origin counts: each listed key as given, every other 0; the
+    // result classes partition n and modify_fail_us fits in modify_us.
+    void
+    expectBatchCounts(Fields const& f, std::map<std::string, std::uint64_t> const& expected)
+    {
+        std::vector<std::string> const results{
+            "res_ok", "res_queued", "res_preseq", "res_pastseq", "res_tel", "res_other"};
+        std::vector<std::string> const origins{"local", "relayed", "deferred_in"};
+        if (!BEAST_EXPECT(hasCounts(f, results)) || !BEAST_EXPECT(hasCounts(f, origins)) ||
+            !BEAST_EXPECT(hasCounts(f, {"n", "applied", "modify_us", "modify_fail_us"})))
+            return;
+        auto const n = [&f](std::string const& k) { return std::stoull(f.at(k)); };
+        std::uint64_t sum = 0;
+        for (auto const& k : results)
+            sum += n(k);
+        BEAST_EXPECT(sum == n("n"));
+        BEAST_EXPECT(n("res_ok") == n("applied"));
+        BEAST_EXPECT(n("local") + n("relayed") <= n("n"));
+        BEAST_EXPECT(n("deferred_in") <= n("relayed"));
+        BEAST_EXPECT(n("modify_fail_us") <= n("modify_us"));
+        if (n("applied") == n("n"))
+            BEAST_EXPECT(n("modify_fail_us") == 0);
+        for (auto const& keys : {results, origins})
+        {
+            for (auto const& k : keys)
+            {
+                auto const it = expected.find(k);
+                BEAST_EXPECTS(n(k) == (it == expected.end() ? 0 : it->second), k);
+            }
+        }
+    }
+
     void
     testRpcStartup()
     {
@@ -230,6 +264,7 @@ class PerfJournal_test : public beast::unit_test::Suite
             BEAST_EXPECT(f.at("applied") == "1");
             BEAST_EXPECT(f.at("open_txs") == "1");
             expectPostParts(f);
+            expectBatchCounts(f, {{"res_ok", 1}, {"local", 1}});
         }
 
         // The batch hands its one relay to the relay job, which logs it.
@@ -273,6 +308,13 @@ class PerfJournal_test : public beast::unit_test::Suite
 
         auto const batches = events("txbatch");
         BEAST_EXPECT(batches.size() == 3);
+        // The held one is popped from neither a client nor a peer.
+        if (batches.size() == 3)
+        {
+            expectBatchCounts(batches[0], {{"res_preseq", 1}, {"local", 1}});
+            expectBatchCounts(batches[1], {{"res_ok", 1}, {"local", 1}});
+            expectBatchCounts(batches[2], {{"res_ok", 1}});
+        }
         std::uint64_t applied = 0;
         for (auto const& f : batches)
         {
@@ -281,6 +323,101 @@ class PerfJournal_test : public beast::unit_test::Suite
                 applied += std::stoull(f.at("applied"));
         }
         BEAST_EXPECT(applied == 2);
+        BEAST_EXPECT(env->seq(alice) == seq + 2);
+    }
+
+    void
+    testSubmitResults()
+    {
+        testcase("txbatch counts each engine result class");
+        using namespace jtx;
+        auto env = makeEnv(makeConfig({{Keys::kMinimumTxnInLedgerStandalone, "3"}}));
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        env->fund(XRP(10'000), noripple(alice, bob, carol));
+        env->close();
+        env->app().getJobQueue().rendezvous();
+
+        auto const baseFee = env->current()->fees().base.drops();
+        auto const seq = env->seq(alice);
+        // Each submit is its own batch; the last one queues once the open ledger is past 3.
+        struct Step
+        {
+            char const* name;
+            std::map<std::string, std::uint64_t> expected;
+        };
+        std::vector<Step> const steps{
+            {"applied", {{"res_ok", 1}, {"local", 1}}},
+            {"pre_seq", {{"res_preseq", 1}, {"local", 1}}},
+            {"past_seq", {{"res_pastseq", 1}, {"local", 1}}},
+            {"malformed", {{"res_other", 1}, {"local", 1}}},
+            {"low fee", {{"res_tel", 1}, {"local", 1}}},
+            {"queued", {{"res_queued", 1}, {"local", 1}}},
+        };
+        clearLines();
+        (*env)(pay(alice, bob, XRP(1)));
+        (*env)(pay(alice, bob, XRP(1)), Seq(seq + 5), Ter(terPRE_SEQ));
+        (*env)(pay(alice, bob, XRP(1)), Seq(seq), Ter(tefPAST_SEQ));
+        (*env)(pay(alice, alice, XRP(1)), Ter(temREDUNDANT));
+        (*env)(pay(alice, bob, XRP(1)), Fee(baseFee - 1), Ter(telINSUF_FEE_P));
+        env->app().getJobQueue().rendezvous();
+        auto batches = events("txbatch");
+        clearLines();
+        auto const metrics = env->app().getTxQ().getMetrics(*env->current());
+        for (auto i = metrics.txInLedger; i <= metrics.txPerLedger; ++i)
+            (*env)(noop(bob));
+        env->app().getJobQueue().rendezvous();
+        clearLines();
+        (*env)(noop(carol), Ter(terQUEUED));
+        env->app().getJobQueue().rendezvous();
+        for (auto& f : events("txbatch"))
+            batches.push_back(std::move(f));
+
+        if (BEAST_EXPECT(batches.size() == steps.size()))
+        {
+            for (std::size_t i = 0; i < steps.size(); ++i)
+            {
+                testcase(std::string{"txbatch counts: "} + steps[i].name);
+                expectBatchCounts(batches[i], steps[i].expected);
+            }
+        }
+    }
+
+    void
+    testRelayedDeferred()
+    {
+        testcase("txbatch counts a peer's transactions as relayed and deferred");
+        using namespace jtx;
+        auto env = makeEnv();
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env->fund(XRP(10'000), alice, bob);
+        env->close();
+        env->app().getJobQueue().rendezvous();
+
+        auto const peer = makeCapturePeer(*env);
+        auto const send = [&](std::uint32_t seq, bool deferred) {
+            auto const stx = env->jt(pay(alice, bob, XRP(1)), Seq(seq)).stx;
+            Serializer s;
+            stx->add(s);
+            auto const msg = std::make_shared<protocol::TMTransaction>();
+            msg->set_status(protocol::tsCURRENT);
+            msg->set_rawtransaction(s.data(), s.size());
+            msg->set_deferred(deferred);
+            clearLines();
+            peer->onMessage(msg);
+            env->app().getJobQueue().rendezvous();
+            return events("txbatch");
+        };
+
+        auto const seq = env->seq(alice);
+        auto batches = send(seq, false);
+        if (BEAST_EXPECT(batches.size() == 1))
+            expectBatchCounts(batches.front(), {{"res_ok", 1}, {"relayed", 1}});
+        batches = send(seq + 1, true);
+        if (BEAST_EXPECT(batches.size() == 1))
+            expectBatchCounts(batches.front(), {{"res_ok", 1}, {"relayed", 1}, {"deferred_in", 1}});
         BEAST_EXPECT(env->seq(alice) == seq + 2);
     }
 
@@ -576,6 +713,8 @@ public:
         testRpcStartup();
         testSubmit();
         testSubmitPopsHeld();
+        testSubmitResults();
+        testRelayedDeferred();
         testClose();
         testCloseTimes();
         testPeerTx();

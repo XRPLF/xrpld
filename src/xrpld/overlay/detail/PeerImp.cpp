@@ -1429,6 +1429,7 @@ PeerImp::handleTransaction(
                 m->has_firstseen() ? std::optional{txSeenFromMs(m->firstseen())} : std::nullopt,
                 kMaxBack);
             auto const queuedAt = PeerTxStats::Clock::now();
+            bool const deferred = m->has_deferred() && m->deferred();
             bool const queued = app_.getJobQueue().addJob(
                 JtTransaction,
                 "RcvCheckTx",
@@ -1438,11 +1439,13 @@ PeerImp::handleTransaction(
                  batch,
                  stx,
                  firstSeen,
+                 deferred,
                  queuedAt] {
                     if (auto const peer = weak.lock())
                     {
                         peer->overlay_.peerTxStats().addSince(PeerTxStats::Check::Wait, queuedAt);
-                        peer->checkTransaction(flags, checkSignature, stx, batch, firstSeen);
+                        peer->checkTransaction(
+                            flags, checkSignature, stx, batch, firstSeen, deferred);
                     }
                 });
             stats.add(queued ? Receive::Queued : Receive::Unqueued, 1);
@@ -3070,7 +3073,8 @@ PeerImp::checkTransaction(
     bool checkSignature,
     std::shared_ptr<STTx const> const& stx,
     bool batch,
-    std::chrono::system_clock::time_point firstSeen)
+    std::chrono::system_clock::time_point firstSeen,
+    bool deferred)
 {
     // Totals for the Perf peertx line; the check time covers every return below.
     using Check = PeerTxStats::Check;
@@ -3198,6 +3202,7 @@ PeerImp::checkTransaction(
         std::string reason;
         auto tx = std::make_shared<Transaction>(stx, reason, app_);
         tx->setFirstSeen(firstSeen);
+        tx->setPeerRelay(deferred);
 
         if (tx->getStatus() == TransStatus::INVALID)
         {

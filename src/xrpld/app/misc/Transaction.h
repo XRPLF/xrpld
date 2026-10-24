@@ -152,6 +152,24 @@ public:
     }
 
     /**
+     * Whether a peer relayed this transaction here, and whether its TMTransaction had the
+     * deferred flag set (the sender queued it rather than applied it).
+     */
+    enum class PeerRelay : std::uint8_t { None, Relayed, Deferred };
+
+    [[nodiscard]] PeerRelay
+    getPeerRelay() const
+    {
+        return peerRelay_;
+    }
+
+    void
+    setPeerRelay(bool deferred)
+    {
+        peerRelay_ = deferred ? PeerRelay::Deferred : PeerRelay::Relayed;
+    }
+
+    /**
      * Set this flag once added to a batch.
      */
     void
@@ -410,6 +428,7 @@ private:
     TransStatus status_ = TransStatus::INVALID;
     TER result_ = temUNCERTAIN;
     std::chrono::system_clock::time_point firstSeen_ = std::chrono::system_clock::now();
+    PeerRelay peerRelay_ = PeerRelay::None;
     /* Note that all access to applying_ are made by NetworkOPsImp,
         and must be done under that class's lock. This avoids the overhead of
         taking a separate lock, and the consequences of a race condition are

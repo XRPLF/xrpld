@@ -1904,6 +1904,8 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
     {
         bool changed = false;
         std::int64_t modifyUs = 0;
+        // Time modify spent on entries that did not apply, for the Perf txbatch line.
+        std::chrono::steady_clock::duration modifyFailTime{};
         // Sequence of the open view this batch applied to; OpenLedger::accept may
         // replace the open ledger before the post loop reads it.
         LedgerIndex appliedSeq = 0;
@@ -1911,6 +1913,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
             auto const modifyStart = std::chrono::steady_clock::now();
             registry_.get().getOpenLedger().modify([&](OpenView& view, beast::Journal j) {
                 appliedSeq = view.seq();
+                auto entryStart = std::chrono::steady_clock::now();
                 for (TransactionStatus& e : transactions)
                 {
                     // we check before adding to the batch
@@ -1928,6 +1931,11 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                     if (result.applied)
                         view.keepTxSeen(e.transaction->getID(), e.transaction->getFirstSeen());
                     changed = changed || result.applied;
+                    // One clock read per entry: each entry ends where the next starts.
+                    auto const entryEnd = std::chrono::steady_clock::now();
+                    if (!result.applied)
+                        modifyFailTime += entryEnd - entryStart;
+                    entryStart = entryEnd;
                 }
                 return changed;
             });
@@ -2157,10 +2165,47 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
         auto const us = [](std::chrono::steady_clock::duration d) {
             return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
         };
-        JLOG(perfJournal_.info()) << "txbatch n=" << transactions.size() << " applied="
-                                  << std::ranges::count_if(
-                                         transactions,
-                                         [](TransactionStatus const& e) { return e.applied; })
+        // Entries by engine result class, and by origin: a client of this node, or a peer.
+        struct
+        {
+            std::size_t ok = 0;
+            std::size_t queued = 0;
+            std::size_t preSeq = 0;
+            std::size_t pastSeq = 0;
+            std::size_t tel = 0;
+            std::size_t other = 0;
+            std::size_t local = 0;
+            std::size_t relayed = 0;
+            std::size_t deferredIn = 0;
+        } count;
+        for (TransactionStatus const& e : transactions)
+        {
+            if (e.applied)
+                ++count.ok;
+            else if (e.result == terQUEUED)
+                ++count.queued;
+            else if (e.result == terPRE_SEQ)
+                ++count.preSeq;
+            else if (e.result == tefPAST_SEQ || e.result == tefALREADY)
+                ++count.pastSeq;
+            else if (isTelLocal(e.result))
+                ++count.tel;
+            else
+                ++count.other;
+
+            auto const relay = e.transaction->getPeerRelay();
+            if (e.local)
+            {
+                ++count.local;
+            }
+            else if (relay != Transaction::PeerRelay::None)
+            {
+                ++count.relayed;
+                if (relay == Transaction::PeerRelay::Deferred)
+                    ++count.deferredIn;
+            }
+        }
+        JLOG(perfJournal_.info()) << "txbatch n=" << transactions.size() << " applied=" << count.ok
                                   << " modify_us=" << modifyUs
                                   << " post_us=" << perf::elapsedUs(postStart)
                                   << " post_head_us=" << us(headTime) << " pub_us=" << us(pubTime)
@@ -2168,7 +2213,14 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                                   << " pop_us=" << us(popTimes.held)
                                   << " batchlock_us=" << us(batchLockTime)
                                   << " relay_us=" << us(relayTime) << " state_us=" << us(stateTime)
-                                  << " open_txs=" << newOL->txCount();
+                                  << " open_txs=" << newOL->txCount() << " res_ok=" << count.ok
+                                  << " res_queued=" << count.queued
+                                  << " res_preseq=" << count.preSeq
+                                  << " res_pastseq=" << count.pastSeq << " res_tel=" << count.tel
+                                  << " res_other=" << count.other << " local=" << count.local
+                                  << " relayed=" << count.relayed
+                                  << " deferred_in=" << count.deferredIn
+                                  << " modify_fail_us=" << us(modifyFailTime);
     }
 
     batchLock.lock();

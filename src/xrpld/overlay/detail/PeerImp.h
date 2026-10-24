@@ -674,7 +674,8 @@ private:
         bool checkSignature,
         std::shared_ptr<STTx const> const& stx,
         bool batch,
-        std::chrono::system_clock::time_point firstSeen);
+        std::chrono::system_clock::time_point firstSeen,
+        bool deferred);
 
     void
     checkPropose(
