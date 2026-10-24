@@ -11,9 +11,11 @@
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/ApplyView.h>
+#include <xrpl/ledger/CachedView.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/entries/FeeSettingsEntry.h>
 #include <xrpl/nodestore/Database.h>
 #include <xrpl/nodestore/NodeObject.h>
@@ -77,7 +79,7 @@ parallelApplyWorkers()
 }  // namespace
 
 /* Generic buildLedgerImpl that dispatches to ApplyTxs invocable with signature
-    void(OpenView&, std::shared_ptr<Ledger> const&)
+    void(OpenView&, ReadView const& base), where base is the view accum reads
    It is responsible for adding transactions to the open view to generate the
    new ledger. It is generic since the mechanics differ for consensus
    generated ledgers versus replayed ledgers.
@@ -106,9 +108,11 @@ buildLedgerImpl(
     //   perform updates, extract changes
 
     {
-        OpenView accum(&*built);
+        // Reads go through CachedSLEs by digest; built is unchanged until accum.apply.
+        CachedLedger const base(built, app.getCachedSLEs());
+        OpenView accum(&base);
         XRPL_ASSERT(!accum.open(), "xrpl::buildLedgerImpl : valid ledger state");
-        applyTxs(accum, built);
+        applyTxs(accum, base);
         auto const applyStart = std::chrono::steady_clock::now();
         accum.apply(*built);
         if (times)
@@ -196,7 +200,7 @@ struct ScheduledPass
 std::optional<ScheduledPass>
 applyFirstPassScheduled(
     Application& app,
-    std::shared_ptr<Ledger const> const& built,
+    ReadView const& built,
     CanonicalTXSet& txns,
     std::set<TxID>& failed,
     OpenView& view,
@@ -210,7 +214,7 @@ applyFirstPassScheduled(
     ordered.reserve(txns.size());
     for (auto it = txns.begin(); it != txns.end();)
     {
-        if (built->txExists(it->first.getTXID()))
+        if (built.txExists(it->first.getTXID()))
         {
             it = txns.erase(it);
             continue;
@@ -219,14 +223,14 @@ applyFirstPassScheduled(
         ++it;
     }
 
-    auto const sched = scheduleApply(ordered, *built);
+    auto const sched = scheduleApply(ordered, built);
     if (sched.fullySerial)
     {
         JLOG(j.debug()) << "Parallel apply: serial pass, a transaction touches global state";
         return std::nullopt;
     }
 
-    auto const res = applySchedule(app, *built, view, sched, true, j, parallelApplyWorkers());
+    auto const res = applySchedule(app, built, view, sched, true, j, parallelApplyWorkers());
 
     std::size_t pos = 0;
     for (auto it = txns.begin(); it != txns.end(); ++pos)
@@ -267,6 +271,7 @@ applyFirstPassScheduled(
  * Apply a set of consensus transactions to a ledger.
  *
  * @param app Handle to application
+ * @param built the ledger being built, as the view reads it
  * @param txns the set of transactions to apply,
  * @param failed set of transactions that failed to apply
  * @param view ledger to apply to
@@ -276,7 +281,7 @@ applyFirstPassScheduled(
 std::size_t
 applyTransactions(
     Application& app,
-    std::shared_ptr<Ledger const> const& built,
+    ReadView const& built,
     CanonicalTXSet& txns,
     std::set<TxID>& failed,
     OpenView& view,
@@ -315,7 +320,7 @@ applyTransactions(
 
             try
             {
-                if (pass == 0 && built->txExists(txid))
+                if (pass == 0 && built.txExists(txid))
                 {
                     it = txns.erase(it);
                     continue;
@@ -367,7 +372,7 @@ applyTransactions(
     XRPL_ASSERT(txns.empty() || !certainRetry, "xrpl::applyTransactions : retry transactions");
 
     auto const perfJ = app.getJournal("Perf");
-    JLOG(perfJ.info()) << "build seq=" << built->header().seq << " txs=" << inputTxs
+    JLOG(perfJ.info()) << "build seq=" << built.header().seq << " txs=" << inputTxs
                        << " scheduled=" << (scheduled ? 1 : 0)
                        << " groups=" << (scheduled ? scheduled->groups : 0)
                        << " largest=" << (scheduled ? scheduled->largest : 0)
@@ -403,7 +408,7 @@ buildLedger(
         j,
         times,
         true,
-        [&](OpenView& accum, std::shared_ptr<Ledger> const& built) {
+        [&](OpenView& accum, ReadView const& built) {
             JLOG(j.debug()) << "Attempting to apply " << txns.size() << " transactions";
 
             auto const applied = applyTransactions(app, built, txns, failedTxns, accum, j);
@@ -446,7 +451,7 @@ buildLedger(
         j,
         times,
         false,
-        [&](OpenView& accum, std::shared_ptr<Ledger> const& built) {
+        [&](OpenView& accum, ReadView const&) {
             for (auto& tx : replayData.orderedTxns())
             {
                 // Inner batch transactions are applied as part of their outer

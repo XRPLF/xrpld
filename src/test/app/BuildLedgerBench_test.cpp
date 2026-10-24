@@ -49,9 +49,10 @@
 namespace xrpl::test {
 
 /**
- * Times the steps buildLedger and buildLCL run after the transactions apply,
+ * Times buildLedger and the steps buildLCL runs after the transactions apply,
  * over a ledger of kPayments XRP Payments to random recipients among kAccounts
- * accounts, on a NuDB NodeStore. Manual suite; run it by name:
+ * accounts, on a NuDB NodeStore, after reading each sender and recipient through
+ * CachedSLEs as the open ledger does. Manual suite; run it by name:
  *   xrpld --unittest=BuildLedgerBench
  * Debug numbers are directional only; compare builds of the same type.
  */
@@ -84,9 +85,12 @@ class BuildLedgerBench_test : public beast::unit_test::Suite
             return b / 1000.0;
         };
         log << label << " (best of " << reps.size() << ", ms): build "
-            << best([](Rep const& r) { return r.buildUs; }) << ", accum_apply "
-            << best([](Rep const& r) { return r.times.accumApplyUs; }) << ", flush "
-            << best([](Rep const& r) { return r.times.flushUs; }) << ", txq "
+            << best([](Rep const& r) { return r.buildUs; }) << " ("
+            << best([](Rep const& r) { return r.buildUs; }) * 1000.0 / kPayments
+            << " us/tx), apply "
+            << best([](Rep const& r) { return r.buildUs - r.times.accumApplyUs - r.times.flushUs; })
+            << ", accum_apply " << best([](Rep const& r) { return r.times.accumApplyUs; })
+            << ", flush " << best([](Rep const& r) { return r.times.flushUs; }) << ", txq "
             << best([](Rep const& r) { return r.txqUs; }) << ", deferred write (off path) "
             << best([](Rep const& r) { return r.writeUs; }) << std::endl;
         for (auto const& r : reps)
@@ -236,6 +240,16 @@ public:
                 CanonicalTXSet set{uint256{static_cast<std::uint64_t>(r + 1)}};
                 for (auto const& tx : txs)
                     set.insert(tx);
+
+                // The open ledger's reads of these Payments, untimed.
+                {
+                    CachedLedger const open(base, app.getCachedSLEs());
+                    for (auto const& tx : txs)
+                    {
+                        open.read(keylet::account(tx->getAccountID(sfAccount)));
+                        open.read(keylet::account(tx->getAccountID(sfDestination)));
+                    }
+                }
 
                 Rep rep;
                 std::set<TxID> failed;
