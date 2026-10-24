@@ -35,6 +35,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/Zero.h>
 #include <xrpl/beast/utility/instrumentation.h>
+#include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/consensus/Validations.h>
 #include <xrpl/core/HashRouter.h>
 #include <xrpl/core/Job.h>
@@ -42,6 +43,7 @@
 #include <xrpl/json/json_forwards.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/Ledger.h>
+#include <xrpl/ledger/OpenView.h>
 #include <xrpl/peerfinder/Slot.h>
 #include <xrpl/peerfinder/Types.h>
 #include <xrpl/protocol/Feature.h>
@@ -1399,6 +1401,13 @@ PeerImp::handleTransaction(
         }
         else
         {
+            // A relayed first-seen time counts back at most as far as the age that makes
+            // a transaction part of an initial position.
+            static auto const kMaxBack = ConsensusParms{}.txMinAgeAtClose;
+            auto const firstSeen = firstSeenFromRelay(
+                std::chrono::system_clock::now(),
+                m->has_firstseen() ? std::optional{txSeenFromMs(m->firstseen())} : std::nullopt,
+                kMaxBack);
             app_.getJobQueue().addJob(
                 JtTransaction,
                 "RcvCheckTx",
@@ -1406,9 +1415,10 @@ PeerImp::handleTransaction(
                  flags,
                  checkSignature,
                  batch,
-                 stx] {
+                 stx,
+                 firstSeen] {
                     if (auto const peer = weak.lock())
-                        peer->checkTransaction(flags, checkSignature, stx, batch);
+                        peer->checkTransaction(flags, checkSignature, stx, batch, firstSeen);
                 });
         }
     }
@@ -3020,6 +3030,7 @@ PeerImp::doTransactions(std::shared_ptr<protocol::TMGetObjectByHash> const& pack
         tx->set_status(
             txn->getStatus() == TransStatus::INCLUDED ? protocol::tsCURRENT : protocol::tsNEW);
         tx->set_receivetimestamp(app_.getTimeKeeper().now().time_since_epoch().count());
+        tx->set_firstseen(txSeenMs(txn->getFirstSeen()));
         tx->set_deferred(txn->getSubmitResult().queued);
     }
 
@@ -3032,7 +3043,8 @@ PeerImp::checkTransaction(
     HashRouterFlags flags,
     bool checkSignature,
     std::shared_ptr<STTx const> const& stx,
-    bool batch)
+    bool batch,
+    std::chrono::system_clock::time_point firstSeen)
 {
     // VFALCO TODO Rewrite to not use exceptions
     try
@@ -3147,6 +3159,7 @@ PeerImp::checkTransaction(
 
         std::string reason;
         auto tx = std::make_shared<Transaction>(stx, reason, app_);
+        tx->setFirstSeen(firstSeen);
 
         if (tx->getStatus() == TransStatus::INVALID)
         {

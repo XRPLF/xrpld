@@ -218,6 +218,8 @@ RCLConsensus::Adaptor::share(RCLCxTx const& tx)
         msg.set_rawtransaction(slice.data(), slice.size());
         msg.set_status(protocol::tsNEW);
         msg.set_receivetimestamp(app_.getTimeKeeper().now().time_since_epoch().count());
+        if (auto const seen = app_.getOpenLedger().current()->txSeen(tx.id()))
+            msg.set_firstseen(txSeenMs(*seen));
         static std::set<Peer::ID> const kSkip{};
         app_.getOverlay().relay(tx.id(), msg, kSkip);
     }
@@ -325,6 +327,25 @@ RCLConsensus::Adaptor::getPrevLedger(
     return netLgr;
 }
 
+std::size_t
+addInitialPositionTxs(
+    OpenView const& view,
+    SHAMap& set,
+    TxSeenTime closeTime,
+    std::chrono::milliseconds minAge)
+{
+    std::size_t young = 0;
+    view.visitTxs([&](uint256 const& key, Slice txn, TxSeenTime seen) {
+        if (closeTime - seen < minAge)
+        {
+            ++young;
+            return;
+        }
+        set.addItem(SHAMapNodeType::TnTransactionNm, makeShamapitem(key, txn));
+    });
+    return young;
+}
+
 auto
 RCLConsensus::Adaptor::onClose(
     RCLCxLedger const& ledger,
@@ -353,16 +374,12 @@ RCLConsensus::Adaptor::onClose(
     auto initialSet = std::make_shared<SHAMap>(SHAMapType::TRANSACTION, app_.getNodeFamily());
     initialSet->setUnbacked();
 
-    // Build SHAMap containing all transactions in our open ledger
-    for (auto const& tx : initialLedger->txs)
-    {
-        JLOG(j_.trace()) << "Adding open ledger TX " << tx.first->getTransactionID();
-        Serializer s(2048);
-        tx.first->add(s);
-        initialSet->addItem(
-            SHAMapNodeType::TnTransactionNm,
-            makeShamapitem(tx.first->getTransactionID(), s.slice()));
-    }
+    // Propose the open transactions the other validators almost certainly hold; standalone
+    // has no other validators, so it takes every one.
+    auto const minAge =
+        app_.config().standalone() ? std::chrono::milliseconds{0} : parms_.txMinAgeAtClose;
+    auto const youngDeferred =
+        addInitialPositionTxs(*initialLedger, *initialSet, closeWall, minAge);
 
     // Add pseudo-transactions to the set
     if (app_.config().standalone() || (proposing && !wrongLCL))
@@ -409,7 +426,8 @@ RCLConsensus::Adaptor::onClose(
                                    closeWall.time_since_epoch())
                                    .count()
                             << " open_ms=" << openMs << " txs=" << initialTxs
-                            << " close_resolution_s=" << closeResolution.count();
+                            << " close_resolution_s=" << closeResolution.count()
+                            << " young_deferred=" << youngDeferred;
     }
 
     if (!wrongLCL)

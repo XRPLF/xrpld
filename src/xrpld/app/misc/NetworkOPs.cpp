@@ -1819,6 +1819,8 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                         registry_.get().getApp(), view, e.transaction->getSTransaction(), flags, j);
                     e.result = result.ter;
                     e.applied = result.applied;
+                    if (result.applied)
+                        view.keepTxSeen(e.transaction->getID(), e.transaction->getFirstSeen());
                     changed = changed || result.applied;
                 }
                 return changed;
@@ -1995,6 +1997,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                     tx.set_status(protocol::tsCURRENT);
                     tx.set_receivetimestamp(
                         registry_.get().getTimeKeeper().now().time_since_epoch().count());
+                    tx.set_firstseen(txSeenMs(e.transaction->getFirstSeen()));
                     tx.set_deferred(e.result == terQUEUED);
                     // FIXME: This should be when we received it
                     registry_.get().getOverlay().relay(e.transaction->getID(), tx, *toSkip);

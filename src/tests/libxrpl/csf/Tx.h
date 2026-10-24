@@ -6,9 +6,12 @@
 #include <boost/container/flat_set.hpp>
 #include <boost/iterator/function_output_iterator.hpp>
 
+#include <csf/SimTime.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -54,8 +57,22 @@ public:
         return id_ == o.id_;
     }
 
+    // When the network first saw this transaction, as relayed with it
+    [[nodiscard]] std::optional<SimTime> const&
+    firstSeen() const
+    {
+        return firstSeen_;
+    }
+
+    void
+    setFirstSeen(SimTime when)
+    {
+        firstSeen_ = when;
+    }
+
 private:
     ID id_;
+    std::optional<SimTime> firstSeen_;
 };
 
 /**

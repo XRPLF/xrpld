@@ -328,10 +328,12 @@ class PerfJournal_test : public beast::unit_test::Suite
         if (BEAST_EXPECT(closes.size() == 1))
         {
             auto const& fl = closes.front();
-            BEAST_EXPECT(
-                hasCounts(fl, {"seq", "close_ms", "open_ms", "txs", "close_resolution_s"}));
+            BEAST_EXPECT(hasCounts(
+                fl, {"seq", "close_ms", "open_ms", "txs", "close_resolution_s", "young_deferred"}));
             BEAST_EXPECT(fl.at("seq") == seq);
             BEAST_EXPECT(fl.at("txs") == "3");
+            // Standalone closes take every open transaction.
+            BEAST_EXPECT(fl.at("young_deferred") == "0");
             BEAST_EXPECT(fl.at("close_resolution_s") != "0");
         }
 
@@ -390,8 +392,8 @@ class PerfJournal_test : public beast::unit_test::Suite
         if (BEAST_EXPECT(closes.size() == 1))
         {
             auto const& fl = closes.front();
-            BEAST_EXPECT(
-                hasCounts(fl, {"seq", "close_ms", "open_ms", "txs", "close_resolution_s"}));
+            BEAST_EXPECT(hasCounts(
+                fl, {"seq", "close_ms", "open_ms", "txs", "close_resolution_s", "young_deferred"}));
             BEAST_EXPECT(fl.at("seq") == std::to_string(env->closed()->seq()));
             auto const closeMs = std::stoll(fl.at("close_ms"));
             BEAST_EXPECT(closeMs >= before && closeMs <= after);

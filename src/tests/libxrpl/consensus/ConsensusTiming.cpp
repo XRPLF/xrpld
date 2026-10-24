@@ -23,6 +23,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace xrpl::test {
@@ -254,6 +255,157 @@ struct MissOneRound
         }
     }
 };
+
+// Records the submitted transactions, when each first reached a peer's
+// accepted ledger, and the ones each peer left out of its initial position.
+struct TxLog
+{
+    std::map<csf::Tx::ID, csf::SimTime> submittedAt;
+    std::map<csf::Tx::ID, csf::SimTime> firstAcceptedAt;
+    // (sequence being closed, transactions left out) for every close of every peer
+    std::vector<std::pair<std::uint32_t, csf::TxSetType>> young;
+
+    template <class E>
+    void
+    on(csf::PeerID, csf::SimTime, E const&)
+    {
+    }
+
+    void
+    on(csf::PeerID, csf::SimTime when, csf::SubmitTx const& e)
+    {
+        submittedAt.emplace(e.tx.id(), when);
+    }
+
+    void
+    on(csf::PeerID, csf::SimTime, csf::CloseLedger const& e)
+    {
+        if (!e.young.empty())
+            young.emplace_back(static_cast<std::uint32_t>(e.prevLedger.seq()) + 1, e.young);
+    }
+
+    void
+    on(csf::PeerID, csf::SimTime when, csf::AcceptLedger const& e)
+    {
+        for (csf::Tx const& tx : e.ledger.txs())
+            firstAcceptedAt.emplace(tx.id(), when);
+    }
+
+    [[nodiscard]] std::size_t
+    youngCount() const
+    {
+        std::size_t count = 0;
+        for (auto const& [seq, txs] : young)
+            count += txs.size();
+        return count;
+    }
+};
+
+// Every value of an integer field in the peers' Perf consensus lines for
+// sequence `from` on.
+std::vector<std::int64_t>
+fieldValues(csf::PeerGroup const& peers, std::string const& key, std::int64_t from)
+{
+    std::vector<std::int64_t> values;
+    for (csf::Peer const* p : peers)
+    {
+        for (auto const& line : p->consensusLines)
+        {
+            auto const fields = parseConsensusLine(line);
+            if (asInt(fields, "seq") >= from)
+                values.push_back(asInt(fields, key));
+        }
+    }
+    return values;
+}
+
+double
+mean(std::vector<std::int64_t> const& values)
+{
+    if (values.empty())
+        return -1;
+    double sum = 0;
+    for (auto const v : values)
+        sum += static_cast<double>(v);
+    return sum / static_cast<double>(values.size());
+}
+
+// Disputes and establish time per round of one relay jitter run.
+struct JitterRun
+{
+    double meanDisputes = 0;
+    std::int64_t maxDisputes = 0;
+    double meanEstablishMs = 0;
+    std::size_t rounds = 0;
+};
+
+// Seven validators on 20 ms links take `tps` transactions per second for
+// `load`, each submitted to a random validator; every other validator handles
+// each one 0 to 300 ms after it arrives, so at close some hold a transaction
+// that others do not yet. The run then goes on for `drain` without load.
+// With `spread`, the validators' heartbeats are spread across one period, so
+// they do not close at the same instant.
+JitterRun
+runRelayJitter(
+    std::chrono::milliseconds txMinAge,
+    std::size_t tps,
+    std::chrono::seconds load,
+    std::chrono::seconds drain,
+    TxLog& txLog,
+    bool spread = false)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    Sim sim;
+    PeerGroup peers = sim.createGroup(7);
+    peers.trustAndConnect(peers, 20ms);
+    for (Peer* p : peers)
+    {
+        p->txRelayJitter = 300ms;
+        p->txMinAge = txMinAge;
+    }
+    if (spread)
+        spreadHeartbeats(peers, ConsensusParms{});
+    RoundLog log;
+    sim.collectors.add(log);
+    sim.collectors.add(txLog);
+
+    auto selector =
+        makeSelector(peers.begin(), peers.end(), std::vector<double>(peers.size(), 1.), sim.rng);
+    Rate const rate{.count = tps, .duration = 1s};
+    auto const submitter = makeSubmitter(
+        ConstantDistribution{rate.inv()},
+        sim.scheduler.now(),
+        sim.scheduler.now() + load,
+        selector,
+        sim.scheduler,
+        sim.rng);
+    sim.run(load + drain);
+    recordTiming(log, peers);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    EXPECT_TRUE(log.identicalValidatedLedgers());
+    for (Peer const* p : peers)
+        EXPECT_TRUE(log.everyRoundValidated(p->id, 10)) << p->id;
+    auto const ends = establishEnds(peers);
+    EXPECT_EQ(ends.count("stalled") + ends.count("expired") + ends.count("moved_on"), 0u);
+    // No transaction is lost: every peer's last validated ledger holds them all.
+    for (Peer const* p : peers)
+    {
+        for (auto const& [id, at] : txLog.submittedAt)
+            EXPECT_TRUE(p->fullyValidatedLedger.txs().contains(Tx{id})) << p->id << " tx " << id;
+    }
+
+    // Skip the first two rounds, which start from genesis.
+    auto const disputes = fieldValues(peers, "disputes", 3);
+    JitterRun run;
+    run.meanDisputes = mean(disputes);
+    run.maxDisputes = disputes.empty() ? -1 : std::ranges::max(disputes);
+    run.meanEstablishMs = mean(fieldValues(peers, "establish_ms", 3));
+    run.rounds = disputes.size() / peers.size();
+    return run;
+}
 
 }  // namespace
 
@@ -734,6 +886,109 @@ TEST(ConsensusTimingTest, dispute_resolves_by_round)
     }
     auto const ends = establishEnds(network);
     EXPECT_EQ(ends.count("stalled") + ends.count("expired"), 0u);
+}
+
+// With relay jitter, a validator's initial position holds only transactions
+// the network first saw at least txMinAgeAtClose before close. Every validator
+// measures that age from the same relayed time and holds them all by then, so
+// the positions agree; without the rule every round carries the transactions
+// still in flight at close.
+TEST(ConsensusTimingTest, relay_jitter_disputes)
+{
+    using namespace std::chrono_literals;
+    ConsensusParms const parms{};
+
+    TxLog beforeTxs;
+    auto const before = runRelayJitter(0ms, 200, 60s, 10s, beforeTxs);
+    TxLog afterTxs;
+    auto const after = runRelayJitter(parms.txMinAgeAtClose, 200, 60s, 10s, afterTxs);
+
+    ::testing::Test::RecordProperty("before_mean_disputes", std::to_string(before.meanDisputes));
+    ::testing::Test::RecordProperty("before_max_disputes", std::to_string(before.maxDisputes));
+    ::testing::Test::RecordProperty(
+        "before_mean_establish_ms", std::to_string(before.meanEstablishMs));
+    ::testing::Test::RecordProperty("after_mean_disputes", std::to_string(after.meanDisputes));
+    ::testing::Test::RecordProperty("after_max_disputes", std::to_string(after.maxDisputes));
+    ::testing::Test::RecordProperty(
+        "after_mean_establish_ms", std::to_string(after.meanEstablishMs));
+    ::testing::Test::RecordProperty("after_young_deferred", std::to_string(afterTxs.youngCount()));
+
+    EXPECT_GE(before.rounds, 20u);
+    EXPECT_GE(after.rounds, 20u);
+    // Without the rule a round carries the transactions in flight at close.
+    EXPECT_GE(before.meanDisputes, 10.0);
+    EXPECT_EQ(beforeTxs.youngCount(), 0u);
+    // With it, under one dispute per round on average.
+    EXPECT_LT(after.meanDisputes, 1.0);
+    EXPECT_GT(afterTxs.youngCount(), 0u);
+    EXPECT_LE(after.meanEstablishMs, before.meanEstablishMs);
+}
+
+// Validators that close up to 30 ms apart disagree only on the transactions
+// that reach txMinAgeAtClose between their closes.
+TEST(ConsensusTimingTest, relay_jitter_disputes_spread_closes)
+{
+    using namespace std::chrono_literals;
+    ConsensusParms const parms{};
+
+    TxLog beforeTxs;
+    auto const before = runRelayJitter(0ms, 200, 60s, 10s, beforeTxs, true);
+    TxLog afterTxs;
+    auto const after = runRelayJitter(parms.txMinAgeAtClose, 200, 60s, 10s, afterTxs, true);
+
+    ::testing::Test::RecordProperty("before_mean_disputes", std::to_string(before.meanDisputes));
+    ::testing::Test::RecordProperty(
+        "before_mean_establish_ms", std::to_string(before.meanEstablishMs));
+    ::testing::Test::RecordProperty("after_mean_disputes", std::to_string(after.meanDisputes));
+    ::testing::Test::RecordProperty("after_max_disputes", std::to_string(after.maxDisputes));
+    ::testing::Test::RecordProperty(
+        "after_mean_establish_ms", std::to_string(after.meanEstablishMs));
+
+    EXPECT_GE(before.meanDisputes, 10.0);
+    // 200 tx/s over closes up to 30 ms apart: at most six per round.
+    EXPECT_LE(after.maxDisputes, 6);
+    EXPECT_LT(after.meanDisputes * 5, before.meanDisputes);
+    EXPECT_LE(after.meanEstablishMs, before.meanEstablishMs);
+}
+
+// A transaction younger than txMinAgeAtClose at close is left out of the
+// initial position and goes into a later ledger: none is lost, and under a
+// steady load none waits more than one extra round.
+TEST(ConsensusTimingTest, young_tx_in_later_ledger)
+{
+    using namespace std::chrono_literals;
+    ConsensusParms const parms{};
+
+    TxLog txs;
+    auto const run = runRelayJitter(parms.txMinAgeAtClose, 200, 30s, 10s, txs);
+    EXPECT_GE(run.rounds, 10u);
+    ASSERT_GT(txs.youngCount(), 0u);
+
+    std::chrono::milliseconds slowest{0};
+    for (auto const& [id, submitted] : txs.submittedAt)
+    {
+        auto const it = txs.firstAcceptedAt.find(id);
+        ASSERT_NE(it, txs.firstAcceptedAt.end()) << id;
+        // The first rounds have no previous proposers and wait out ledgerMinConsensus.
+        if (submitted < csf::SimTime{} + 3s)
+            continue;
+        slowest = std::max(
+            slowest, std::chrono::duration_cast<std::chrono::milliseconds>(it->second - submitted));
+    }
+    ::testing::Test::RecordProperty("slowest_inclusion_ms", std::to_string(slowest.count()));
+
+    for (auto const& [seq, left] : txs.young)
+    {
+        for (csf::Tx const& tx : left)
+        {
+            // Every left-out transaction reached a ledger.
+            EXPECT_TRUE(txs.submittedAt.contains(tx.id()));
+            EXPECT_TRUE(txs.firstAcceptedAt.contains(tx.id())) << seq << " tx " << tx.id();
+        }
+    }
+    // A transaction waits at most for txMinAgeAtClose, the close after it
+    // (rounds take about 1.25 s) and that round's establish and accept.
+    EXPECT_LT(slowest, parms.txMinAgeAtClose + 2000ms);
 }
 
 }  // namespace xrpl::test

@@ -9,6 +9,7 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/main/Application.h>
+#include <xrpld/app/misc/Transaction.h>
 #include <xrpld/app/misc/TxQ.h>
 
 #include <xrpl/basics/Slice.h>
@@ -28,8 +29,10 @@
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
+#include <xrpl/server/NetworkOPs.h>
 #include <xrpl/tx/apply.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -441,7 +444,7 @@ class OpenLedger_test : public beast::unit_test::Suite
     keysOf(OpenView const& view)
     {
         std::set<uint256> keys;
-        view.visitTxs([&](uint256 const& key, Slice) { keys.insert(key); });
+        view.visitTxs([&](uint256 const& key, Slice, TxSeenTime) { keys.insert(key); });
         return keys;
     }
 
@@ -600,6 +603,72 @@ class OpenLedger_test : public beast::unit_test::Suite
         BEAST_EXPECT(carried > 0);
     }
 
+    void
+    testSeenKeptOverAccept()
+    {
+        testcase("accept keeps the first-seen time of every open transaction it applies again");
+        using namespace std::chrono_literals;
+        Fixture fx(*this);
+        auto const aliceSeq = Fixture::seqIn(*fx.ol->current(), fx.alice);
+        // Two payments from alice whose later sequence sorts first, so accept applies it on a
+        // retry pass.
+        TxPtr low;
+        TxPtr high;
+        for (std::int64_t drops = 1;; ++drops)
+        {
+            low = fx.payment(fx.alice, fx.bob, aliceSeq, drops);
+            high = fx.payment(fx.alice, fx.bob, aliceSeq + 1, drops);
+            if (high->getTransactionID() < low->getTransactionID())
+                break;
+        }
+        auto const other =
+            fx.payment(fx.carol, fx.dave, Fixture::seqIn(*fx.ol->current(), fx.carol), 1);
+        BEAST_EXPECT(fx.submit(low));
+        BEAST_EXPECT(fx.submit(high));
+        BEAST_EXPECT(fx.submit(other));
+
+        auto const t0 = std::chrono::system_clock::now() - 60s;
+        fx.ol->modify([&](OpenView& view, beast::Journal) {
+            view.keepTxSeen(low->getTransactionID(), t0);
+            view.keepTxSeen(high->getTransactionID(), t0 + 1s);
+            view.keepTxSeen(other->getTransactionID(), t0 + 2s);
+            return true;
+        });
+
+        // Consensus hands `other` back as a disputed transaction, applied first.
+        auto const built = fx.build(fx.base, {});
+        OrderedTxs const locals(uint256{});
+        OrderedTxs retries(uint256{});
+        retries.insert(other);
+        fx.accept(built, locals, true, retries);
+
+        auto const next = fx.ol->current();
+        BEAST_EXPECT(next->txCount() == 3);
+        BEAST_EXPECT(next->txSeen(low->getTransactionID()) == t0);
+        BEAST_EXPECT(next->txSeen(high->getTransactionID()) == t0 + 1s);
+        BEAST_EXPECT(next->txSeen(other->getTransactionID()) == t0 + 2s);
+    }
+
+    void
+    testSeenFromTransaction()
+    {
+        testcase("the batch records the first-seen time of the Transaction it applies");
+        using namespace std::chrono_literals;
+        jtx::Env env(*this);
+        jtx::Account const alice{"alice"};
+        jtx::Account const bob{"bob"};
+        env.fund(jtx::XRP(10'000), alice, bob);
+        env.close();
+
+        auto const stx = env.jt(jtx::pay(alice, bob, jtx::XRP(1))).stx;
+        std::string reason;
+        auto tx = std::make_shared<Transaction>(stx, reason, env.app());
+        auto const t0 = std::chrono::system_clock::now() - 5s;
+        tx->setFirstSeen(t0);
+        env.app().getOPs().processTransaction(tx, true, true, NetworkOPs::FailHard::No);
+        BEAST_EXPECT(env.current()->txSeen(stx->getTransactionID()) == t0);
+    }
+
 public:
     void
     run() override
@@ -609,6 +678,8 @@ public:
         testRelayAfterSwap();
         testSubmitDuringAccept();
         testRandomizedEquivalence();
+        testSeenKeptOverAccept();
+        testSeenFromTransaction();
     }
 };
 

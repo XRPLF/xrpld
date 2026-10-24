@@ -1,8 +1,8 @@
 #include <xrpl/ledger/OpenView.h>
 
-#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/contract.h>
+#include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/ledger/RawView.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/Fees.h>
@@ -14,15 +14,27 @@
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/XRPAmount.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <format>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <utility>
 
 namespace xrpl {
+
+TxSeenTime
+firstSeenFromRelay(
+    TxSeenTime arrived,
+    std::optional<TxSeenTime> relayed,
+    std::chrono::milliseconds maxBack)
+{
+    if (!relayed)
+        return arrived;
+    return std::clamp(*relayed, arrived - maxBack, arrived);
+}
 
 class OpenView::TxsIterImpl : public TxsType::IterBase
 {
@@ -120,15 +132,14 @@ OpenView::apply(TxsRawView& to) const
 }
 
 void
-OpenView::visitTxs(std::function<void(key_type const&, Slice)> const& f) const
+OpenView::visitTxs(TxVisitor const& f) const
 {
     for (auto const& [key, data] : txs_)
-        f(key, data.txn->slice());
+        f(key, data.txn->slice(), data.seen);
 }
 
 void
-OpenView::visitTxsNotIn(OpenView const& other, std::function<void(key_type const&, Slice)> const& f)
-    const
+OpenView::visitTxsNotIn(OpenView const& other, TxVisitor const& f) const
 {
     // Both maps are in key order, so one merge walk finds the keys only this view holds.
     auto theirs = other.txs_.begin();
@@ -138,8 +149,29 @@ OpenView::visitTxsNotIn(OpenView const& other, std::function<void(key_type const
             ++theirs;
         if (theirs != other.txs_.end() && theirs->first == key)
             continue;
-        f(key, data.txn->slice());
+        f(key, data.txn->slice(), data.seen);
     }
+}
+
+std::optional<TxSeenTime>
+OpenView::txSeen(key_type const& key) const
+{
+    auto const it = txs_.find(key);
+    if (it == txs_.end())
+        return std::nullopt;
+    return it->second.seen;
+}
+
+void
+OpenView::keepTxSeen(key_type const& key, TxSeenTime seen)
+{
+    auto const it = txs_.find(key);
+    if (it == txs_.end() || it->second.seen <= seen)
+        return;
+    // The key is present, so this only makes its shard writable and returns it.
+    auto const result = txs_.try_emplace(key, nullptr, nullptr, seen);
+    XRPL_ASSERT(!result.second, "xrpl::OpenView::keepTxSeen : transaction present");
+    result.first->second.seen = seen;
 }
 
 //---
@@ -273,7 +305,7 @@ OpenView::rawTxInsert(
     std::shared_ptr<Serializer const> const& txn,
     std::shared_ptr<Serializer const> const& metaData)
 {
-    auto const result = txs_.try_emplace(key, txn, metaData);
+    auto const result = txs_.try_emplace(key, txn, metaData, std::chrono::system_clock::now());
     if (!result.second)
         Throw<std::logic_error>(std::format("rawTxInsert: duplicate TX id: {}", to_string(key)));
 }
