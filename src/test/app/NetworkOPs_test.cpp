@@ -19,13 +19,19 @@
 #include <xrpld/app/misc/Transaction.h>
 #include <xrpld/app/misc/TxQ.h>
 
+#include <xrpl/basics/base_uint.h>
+#include <xrpl/basics/strHex.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
 #include <xrpl/core/HashRouter.h>
 #include <xrpl/core/JobQueue.h>
+#include <xrpl/json/json_value.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/ReadView.h>
+#include <xrpl/protocol/Fees.h>
+#include <xrpl/protocol/Keylet.h>
+#include <xrpl/protocol/LedgerHeader.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/jss.h>
 #include <xrpl/server/NetworkOPs.h>
@@ -40,6 +46,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace xrpl::test {
 
@@ -160,6 +167,9 @@ public:
         testOpenLedgerEmptyDuringModify();
         testHeartbeatWithoutMasterMutex();
         testHeldTransactionReachesLedger();
+        testHeldWithoutLedgerMasterMutex();
+        testApplyWithoutLedgerMasterMutex();
+        testHeldTransactionPopped();
         testProposedTransactionWithoutSubscribers();
         testCurrentLedgerStateOnlyForLocal();
         testAdmissionLimitsClientSubmits();
@@ -315,6 +325,110 @@ public:
         BEAST_EXPECT(first->txExists(id) != second->txExists(id));
         env.require(Balance(bob, XRP(10'010)));
         BEAST_EXPECT(env.seq(alice) == seq + 1);
+    }
+
+    void
+    testHeldWithoutLedgerMasterMutex()
+    {
+        // Holding and popping a transaction answer while another thread holds
+        // LedgerMaster's mutex, as doAccept does across the open-ledger rebuild.
+        testcase("Held transactions do not wait for LedgerMaster's mutex");
+
+        using namespace jtx;
+        using namespace std::chrono_literals;
+        Env env{*this};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10'000), alice, bob);
+        env.close();
+
+        auto const seq = env.seq(alice);
+        auto const applied = env.jt(pay(alice, bob, XRP(1)), Seq(seq));
+        auto const next = env.jt(pay(alice, bob, XRP(1)), Seq(seq + 1));
+        std::string reason;
+        auto const held = std::make_shared<Transaction>(next.stx, reason, env.app());
+        auto& ledgerMaster = env.app().getLedgerMaster();
+
+        std::unique_lock locked{ledgerMaster.peekMutex()};
+        auto pop = std::async(std::launch::async, [&] {
+            ledgerMaster.addHeldTransaction(held);
+            return ledgerMaster.popAcctTransaction(applied.stx);
+        });
+        bool const answered = pop.wait_for(2s) == std::future_status::ready;
+        locked.unlock();
+        auto const popped = pop.get();
+        BEAST_EXPECT(answered);
+        BEAST_EXPECT(popped && popped->getTransactionID() == next.stx->getTransactionID());
+        BEAST_EXPECT(!ledgerMaster.popAcctTransaction(applied.stx));
+    }
+
+    void
+    testApplyWithoutLedgerMasterMutex()
+    {
+        // A local submission applies, and its batch pops the account's held
+        // transactions, while another thread holds LedgerMaster's mutex. The
+        // submit runs the batch on its own thread, since the job queue's
+        // advance job waits on the held mutex.
+        testcase("Apply does not wait for LedgerMaster's mutex");
+
+        using namespace jtx;
+        using namespace std::chrono_literals;
+        Env env{*this};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10'000), alice, bob);
+        env.close();
+        env.app().getJobQueue().rendezvous();
+
+        auto const jt = env.jt(pay(alice, bob, XRP(10)));
+        std::string reason;
+        auto transaction = std::make_shared<Transaction>(jt.stx, reason, env.app());
+
+        std::unique_lock locked{env.app().getLedgerMaster().peekMutex()};
+        auto submit = std::async(std::launch::async, [&] {
+            env.app().getOPs().processTransaction(
+                transaction, false, true, NetworkOPs::FailHard::No);
+        });
+        bool const applied = submit.wait_for(2s) == std::future_status::ready;
+        locked.unlock();
+        submit.get();
+        BEAST_EXPECT(applied);
+        BEAST_EXPECT(transaction->getResult() == tesSUCCESS);
+
+        env.close();
+        env.require(Balance(bob, XRP(10'010)));
+    }
+
+    void
+    testHeldTransactionPopped()
+    {
+        // A network transaction held as terPRE_SEQ is popped into the open
+        // ledger when the account's previous sequence applies.
+        testcase("Held transaction popped when its predecessor applies");
+
+        using namespace jtx;
+        Env env{*this};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10'000), alice, bob);
+        env.close();
+
+        auto const seq = env.seq(alice);
+        auto const later = env.jt(pay(alice, bob, XRP(1)), Seq(seq + 1));
+        std::string reason;
+        auto transaction = std::make_shared<Transaction>(later.stx, reason, env.app());
+        env.app().getOPs().processTransaction(transaction, false, false, NetworkOPs::FailHard::No);
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(transaction->getResult() == terPRE_SEQ);
+        BEAST_EXPECT(transaction->getStatus() == TransStatus::HELD);
+
+        env(pay(alice, bob, XRP(1)), Seq(seq));
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(env.current()->txExists(later.stx->getTransactionID()));
+        BEAST_EXPECT(env.seq(alice) == seq + 2);
+
+        env.close();
+        env.require(Balance(bob, XRP(10'002)));
     }
 
     void

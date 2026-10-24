@@ -362,7 +362,8 @@ public:
      *
      * @param tx Transaction that was just applied; its account and sequence
      * select the successor.
-     * @param times When set, this call's lock wait and hold time are added to it.
+     * @param times When set, this call's wait for and hold of the held
+     * transactions' lock are added to it.
      * @return The held transaction that directly follows tx (sequence + 1, or
      * one using a ticket), removed from the held set; null if none.
      */
@@ -900,8 +901,8 @@ private:
     beast::Journal perfJournal_;
 
     /**
-     * Guards pubLedger_, pathLedger_, lastValidLedger_, the held transactions
-     * and the job flags other than the atomic gotFetchPackThread_.
+     * Guards pubLedger_, pathLedger_, lastValidLedger_ and the job flags other
+     * than the atomic gotFetchPackThread_.
      * closedLedger_ and validLedger_ lock themselves for reads and are changed
      * only under this lock. histLedger_ and fetchSeq_ belong to the advance
      * job, which runs one at a time. Recursive because holders re-enter it:
@@ -944,6 +945,13 @@ private:
      * Cache of ledgers by hash and of validated sequence-to-hash mappings.
      */
     LedgerHistory ledgerHistory_;
+
+    /**
+     * Guards heldTransactions_ alone, so the transaction batch holds and pops
+     * them while doAccept holds mutex_ across the open-ledger rebuild. No other
+     * lock is taken while it is held.
+     */
+    std::mutex mutable heldMutex_;
 
     /**
      * Transactions deferred to the next open ledger, in canonical order. One

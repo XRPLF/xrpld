@@ -370,7 +370,7 @@ LedgerMaster::setPubLedger(std::shared_ptr<Ledger const> const& l)
 void
 LedgerMaster::addHeldTransaction(std::shared_ptr<Transaction> const& transaction)
 {
-    std::scoped_lock const ml(mutex_);
+    std::scoped_lock const lock(heldMutex_);
     heldTransactions_.insert(transaction->getSTransaction());
 }
 
@@ -490,10 +490,10 @@ void
 LedgerMaster::applyHeldTransactions()
 {
     CanonicalTXSet const set = [this] {
-        std::scoped_lock const sl(mutex_);
         // VFALCO NOTE The hash for an open ledger is undefined so we use
         // something that is a reasonable substitute.
         CanonicalTXSet set(app_.getOpenLedger().current()->header().parentHash);
+        std::scoped_lock const lock(heldMutex_);
         std::swap(heldTransactions_, set);
         return set;
     }();
@@ -507,7 +507,7 @@ LedgerMaster::popAcctTransaction(std::shared_ptr<STTx const> const& tx, PopTimes
 {
     using Clock = std::chrono::steady_clock;
     auto const start = times != nullptr ? Clock::now() : Clock::time_point{};
-    std::scoped_lock const sl(mutex_);
+    std::scoped_lock const lock(heldMutex_);
     if (times == nullptr)
         return heldTransactions_.popAcctTransaction(tx);
 
