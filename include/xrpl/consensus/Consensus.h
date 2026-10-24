@@ -1502,8 +1502,6 @@ Consensus<Adaptor>::phaseEstablish(std::unique_ptr<std::stringstream> const& clo
     stats.avalanchePct = parms.avalancheCutoffs.at(closeTimeAvalancheState_).consensusPct;
     stats.closeTimeAgree = result_->position.closeTime() != NetClock::time_point{};
     stats.disputes = result_->disputes.size();
-    result_->mayValidate =
-        result_->roundTime.read() >= parms.ledgerMinConsensus || prevProposersPresent();
     prevProposers_ = currPeerPositions_.size();
     prevProposerIds_.clear();
     for (auto const& [nodeId, _] : currPeerPositions_)
@@ -1998,8 +1996,7 @@ Consensus<Adaptor>::minConsensusWaived() const
         return true;
     // An observer shares no position, and once it falls behind it can only
     // catch up by finishing rounds as fast as the proposers do, so it waits
-    // only for 3/4 of the previous proposers, and does not validate a ledger
-    // agreed this way.
+    // only for 3/4 of the previous proposers.
     return mode_.get() != ConsensusMode::Proposing && prevProposers_ > 0 &&
         currPeerPositions_.size() >= prevProposers_ * 3 / 4;
 }

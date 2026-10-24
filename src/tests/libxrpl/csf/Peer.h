@@ -296,10 +296,6 @@ struct Peer
      */
     bool runAsValidator = true;
 
-    // Whether a validator proposes; one that does not validates as an
-    // observer, as a validator not yet in full mode does
-    bool runAsProposer = true;
-
     // TODO: Consider removing these two, they are only a convenience for tests
     // Number of proposers in the prior round
     std::size_t prevProposers = 0;
@@ -670,7 +666,7 @@ struct Peer
             bool const isCompatible = newLedger.isAncestor(fullyValidatedLedger);
 
             // Can only send one validated ledger per seq
-            if (runAsValidator && result.mayValidate && isCompatible && !consensusFail &&
+            if (runAsValidator && isCompatible && !consensusFail &&
                 validations.canValidateSeq(newLedger.seq()))
             {
                 bool const isFull = proposing;
@@ -1060,8 +1056,7 @@ struct Peer
 
         // Not yet modeling dynamic UNL.
         HashSet<PeerID> const nowUntrusted;
-        consensus.startRound(
-            now(), bestLCL, lastClosedLedger, nowUntrusted, runAsValidator && runAsProposer, {});
+        consensus.startRound(now(), bestLCL, lastClosedLedger, nowUntrusted, runAsValidator, {});
     }
 
     // Start the consensus process assuming it is not yet running

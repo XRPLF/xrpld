@@ -3,7 +3,6 @@
 #include <xrpl/basics/UnorderedContainers.h>
 #include <xrpl/basics/chrono.h>
 #include <xrpl/beast/utility/instrumentation.h>
-#include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/consensus/ConsensusProposal.h>
 #include <xrpl/consensus/DisputedTx.h>
 
@@ -425,11 +424,6 @@ struct ConsensusResult
 
     // The number of peers proposing during the round
     std::size_t proposers = 0;
-
-    // Whether this node may validate the ledger: not when establish ended
-    // before ledgerMinConsensus without every previous proposer's position,
-    // since the missing positions could still change it
-    bool mayValidate = true;
 
     // Timing and outcome of the round
     ConsensusRoundStats stats;

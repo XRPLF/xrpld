@@ -1,4 +1,3 @@
-#include <xrpl/beast/utility/Journal.h>
 #include <xrpl/consensus/Consensus.h>
 #include <xrpl/consensus/ConsensusCheckThrottle.h>
 #include <xrpl/consensus/ConsensusParms.h>
@@ -10,7 +9,6 @@
 #include <csf/Sim.h>
 #include <csf/SimTime.h>
 #include <csf/Tx.h>
-#include <csf/Validation.h>
 #include <csf/events.h>
 #include <csf/ledgers.h>
 #include <csf/random.h>
@@ -22,7 +20,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -256,24 +253,6 @@ struct MissOneRound
             healed = true;
             loner.connect(others, std::chrono::milliseconds{20});
         }
-    }
-};
-
-// The ledger each peer signed a validation for, by sequence.
-struct ValidationLog
-{
-    std::map<csf::PeerID, std::map<std::uint32_t, csf::Ledger::ID>> ledgers;
-
-    template <class E>
-    void
-    on(csf::PeerID, csf::SimTime, E const&)
-    {
-    }
-
-    void
-    on(csf::PeerID who, csf::SimTime, csf::Share<csf::Validation> const& e)
-    {
-        ledgers[who][static_cast<std::uint32_t>(e.val.seq())] = e.val.ledgerID();
     }
 };
 
@@ -808,63 +787,6 @@ TEST(ConsensusTimingTest, missing_proposer_keeps_floor)
     EXPECT_GE(waited, others.size());
 }
 
-// Nine validators propose and a tenth validates without proposing, as one not
-// yet in full mode does. One proposer goes, so the observer holds eight of the
-// nine previous proposers' positions and may agree before ledgerMinConsensus
-// to keep pace; it does not validate that ledger, which the missing position
-// could still change, and every validation it signs is of a ledger the
-// proposers fully validate.
-TEST(ConsensusTimingTest, validating_observer_skips_waived_validation)
-{
-    using namespace csf;
-    using namespace std::chrono_literals;
-
-    ConsensusParms const parms{};
-    Sim sim;
-    PeerGroup proposers = sim.createGroup(8);
-    PeerGroup gone = sim.createGroup(1);
-    PeerGroup const observer = sim.createGroup(1);
-    PeerGroup network = proposers + gone + observer;
-    observer[0]->runAsProposer = false;
-    network.trust(proposers + gone);
-    network.connect(network, 20ms);
-    RoundLog log;
-    sim.collectors.add(log);
-    ValidationLog signatures;
-    sim.collectors.add(signatures);
-
-    auto selector = makeSelector(
-        proposers.begin(), proposers.end(), std::vector<double>(proposers.size(), 1.), sim.rng);
-    auto const load = submitLoad(sim, selector, sim.scheduler.now() + 30s);
-    sim.scheduler.in(10s, [&] { gone.disconnect(network - gone); });
-    sim.run(30s);
-
-    EXPECT_EQ(sim.branches(), 1u);
-    std::set<std::uint32_t> waived;
-    for (auto const& line : observer[0]->consensusLines)
-    {
-        auto const fields = parseConsensusLine(line);
-        if (asInt(fields, "proposers_prev") == 9 && asInt(fields, "peer_positions_at_accept") == 8)
-        {
-            SCOPED_TRACE(line);
-            EXPECT_LT(asInt(fields, "establish_ms"), parms.ledgerMinConsensus.count());
-            waived.insert(static_cast<std::uint32_t>(asInt(fields, "seq")));
-        }
-    }
-    ASSERT_FALSE(waived.empty());
-    auto const& observerSigned = signatures.ledgers[observer[0]->id];
-    for (auto const seq : waived)
-        EXPECT_FALSE(observerSigned.contains(seq)) << "seq " << seq;
-    EXPECT_GE(observerSigned.size(), 10u);
-    auto const& proposersValidated = log.validatedId;
-    for (auto const& [seq, id] : observerSigned)
-    {
-        auto const it = proposersValidated.find(seq);
-        ASSERT_NE(it, proposersValidated.end()) << "seq " << seq;
-        EXPECT_EQ(it->second.at(proposers[0]->id), id) << "seq " << seq;
-    }
-}
-
 // Two validators whose UNL is the other two plus three of the majority build
 // a different ledger and fall behind. While they only observe they wait for
 // 3/4 of the previous proposers, not ledgerMinConsensus, so they catch up
@@ -876,8 +798,8 @@ TEST(ConsensusTimingTest, behind_observer_catches_up)
 
     Sim sim;
     PeerGroup minority = sim.createGroup(2);
-    PeerGroup const majorityA = sim.createGroup(3);
-    PeerGroup const majorityB = sim.createGroup(5);
+    PeerGroup majorityA = sim.createGroup(3);
+    PeerGroup majorityB = sim.createGroup(5);
     PeerGroup majority = majorityA + majorityB;
     minority.trustAndConnect(minority + majorityA, 50ms);
     majority.trustAndConnect(majority, 50ms);
