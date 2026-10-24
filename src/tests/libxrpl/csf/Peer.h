@@ -315,6 +315,9 @@ struct Peer
     // The Perf consensus line of each round this peer accepted
     std::vector<std::string> consensusLines;
 
+    // Trusted validations this peer's Validations judged stale
+    std::size_t staleValidations = 0;
+
     // Offset of this peer's heartbeat from the start of the run
     SimDuration timerPhase{0};
 
@@ -726,7 +729,10 @@ struct Peer
         ValStatus const res = validations.add(v.nodeID(), v);
 
         if (res == ValStatus::Stale)
+        {
+            ++staleValidations;
             return false;
+        }
 
         // Acquire will try to get from network if not already local
         if (Ledger const* lgr = acquireLedger(v.ledgerID()))

@@ -736,4 +736,37 @@ TEST(ConsensusTimingTest, dispute_resolves_by_round)
     EXPECT_EQ(ends.count("stalled") + ends.count("expired"), 0u);
 }
 
+// Seven validators with ledgerMinOpen lowered to 100 ms close more than three
+// ledgers a second, so each signs consecutive validations with equal sign
+// times. Every validation is current and every ledger is fully validated for
+// 600 seconds.
+TEST(ConsensusTimingTest, sub_second_cadence_validates_every_ledger)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    Sim sim;
+    PeerGroup peers = sim.createGroup(7);
+    for (Peer* p : peers)
+        p->consensusParms.ledgerMinOpen = 100ms;
+    peers.trustAndConnect(peers, 20ms);
+    RoundLog log;
+    sim.collectors.add(log);
+
+    auto selector =
+        makeSelector(peers.begin(), peers.end(), std::vector<double>(peers.size(), 1.), sim.rng);
+    auto const load = submitLoad(sim, selector, sim.scheduler.now() + 600s);
+    sim.run(600s);
+    recordTiming(log, peers);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    EXPECT_TRUE(log.identicalValidatedLedgers());
+    for (Peer const* p : peers)
+    {
+        EXPECT_EQ(p->staleValidations, 0u) << p->id;
+        EXPECT_TRUE(log.everyRoundValidated(p->id, 1800)) << p->id;
+    }
+    EXPECT_LT(log.meanValidatedInterval(peers[0]->id, 2), 1000ms / 3);
+}
+
 }  // namespace xrpl::test

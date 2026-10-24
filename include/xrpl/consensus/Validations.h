@@ -687,9 +687,11 @@ public:
             auto const [it, inserted] = current_.emplace(nodeID, val);
             if (!inserted)
             {
-                // Replace existing only if this one is newer
+                // Replace when the sequence is higher, whatever the sign times;
+                // a lower sequence passes the enforcer only after it expired
+                // and then needs a later sign time
                 Validation const& oldVal = it->second;
-                if (val.signTime() > oldVal.signTime())
+                if (val.seq() > oldVal.seq() || val.signTime() > oldVal.signTime())
                 {
                     std::pair<Seq, ID> old(oldVal.seq(), oldVal.ledgerID());
                     it->second = val;
