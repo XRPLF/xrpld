@@ -5,6 +5,7 @@
 #include <xrpl/ledger/OpenView.h>
 
 #include <xrpl/basics/Blob.h>
+#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/RawView.h>
@@ -28,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -346,6 +348,80 @@ TEST(OpenView, random_raw_writes_match_a_model)
 // old view. Run explicitly:
 //   xrpl_tests --gtest_filter='OpenView.copy_and_batch_benchmark'
 // Debug numbers are directional only.
+// Inserting a transaction records when; keepTxSeen only moves the time
+// earlier; copies keep their own times; the visitors pass the time.
+TEST(OpenView, tx_seen_times)
+{
+    using namespace std::chrono_literals;
+    TxTest const env;
+    auto const closed = env.getClosedLedgerPtr();
+    OpenView view(kOpenLedger, closed->rules(), closed);
+    auto const txn = std::make_shared<Serializer>();
+    payment(Account("alice"), Account("bob"), 1)->add(*txn);
+    uint256 const first{1};
+    uint256 const second{2};
+    uint256 const absent{3};
+
+    auto const before = std::chrono::system_clock::now();
+    view.rawTxInsert(first, txn, nullptr);
+    view.rawTxInsert(second, txn, nullptr);
+    auto const after = std::chrono::system_clock::now();
+
+    ASSERT_TRUE(view.txSeen(first));
+    EXPECT_GE(view.txSeen(first).value_or(TxSeenTime{}), before);
+    EXPECT_LE(view.txSeen(first).value_or(TxSeenTime::max()), after);
+    EXPECT_FALSE(view.txSeen(absent));
+
+    auto const earlier = before - 10s;
+    view.keepTxSeen(first, earlier);
+    EXPECT_EQ(view.txSeen(first), earlier);
+    view.keepTxSeen(first, after + 10s);
+    EXPECT_EQ(view.txSeen(first), earlier);
+    view.keepTxSeen(absent, earlier);
+    EXPECT_FALSE(view.txExists(absent));
+    EXPECT_EQ(view.txCount(), 2u);
+
+    OpenView copy(view);
+    copy.keepTxSeen(first, earlier - 10s);
+    EXPECT_EQ(copy.txSeen(first), earlier - 10s);
+    EXPECT_EQ(view.txSeen(first), earlier);
+
+    std::map<uint256, TxSeenTime> visited;
+    view.visitTxs([&](uint256 const& key, Slice, TxSeenTime seen) { visited[key] = seen; });
+    EXPECT_EQ(visited.size(), 2u);
+    EXPECT_EQ(visited[first], earlier);
+    EXPECT_EQ(visited[second], view.txSeen(second).value_or(TxSeenTime{}));
+
+    OpenView without(kOpenLedger, closed->rules(), closed);
+    without.rawTxInsert(second, txn, nullptr);
+    visited.clear();
+    copy.visitTxsNotIn(
+        without, [&](uint256 const& key, Slice, TxSeenTime seen) { visited[key] = seen; });
+    EXPECT_EQ(visited.size(), 1u);
+    EXPECT_EQ(visited[first], earlier - 10s);
+}
+
+// A relayed first-seen time counts back at most maxBack from arrival and
+// never past it.
+TEST(OpenView, first_seen_from_relay)
+{
+    using namespace std::chrono_literals;
+    TxSeenTime const arrived = std::chrono::system_clock::now();
+    EXPECT_EQ(firstSeenFromRelay(arrived, std::nullopt, 500ms), arrived);
+    EXPECT_EQ(firstSeenFromRelay(arrived, arrived - 200ms, 500ms), arrived - 200ms);
+    EXPECT_EQ(firstSeenFromRelay(arrived, arrived - 2s, 500ms), arrived - 500ms);
+    EXPECT_EQ(firstSeenFromRelay(arrived, arrived + 1s, 500ms), arrived);
+
+    // Peers relay milliseconds since the Unix epoch.
+    auto const ms = txSeenMs(arrived);
+    EXPECT_EQ(txSeenFromMs(ms), std::chrono::floor<std::chrono::milliseconds>(arrived));
+    EXPECT_EQ(txSeenMs(txSeenFromMs(ms)), ms);
+    // A time past what TxSeenTime holds is capped, then bounded by arrival.
+    EXPECT_EQ(
+        firstSeenFromRelay(arrived, txSeenFromMs(std::numeric_limits<std::uint64_t>::max()), 500ms),
+        arrived);
+}
+
 TEST(OpenView, copy_and_batch_benchmark)
 {
     constexpr int kSenders = 50;

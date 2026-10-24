@@ -112,6 +112,9 @@ struct CloseLedger
 
     // Initial txs for including in ledger
     TxSetType txs;
+
+    // Open txs left out of the initial position because they were too young
+    TxSetType young;
 };
 
 /**

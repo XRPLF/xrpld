@@ -14,13 +14,59 @@
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/XRPAmount.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
 
 namespace xrpl {
+
+/**
+ * Wall-clock time the network first saw a transaction.
+ */
+using TxSeenTime = std::chrono::system_clock::time_point;
+
+/**
+ * `seen` in milliseconds since the Unix epoch, as peers relay it.
+ */
+inline std::uint64_t
+txSeenMs(TxSeenTime seen)
+{
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(seen.time_since_epoch()).count());
+}
+
+/**
+ * The first-seen time a peer relayed in milliseconds since the Unix epoch, capped at the latest
+ * time TxSeenTime holds.
+ */
+inline TxSeenTime
+txSeenFromMs(std::uint64_t ms)
+{
+    constexpr auto kMaxMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(TxSeenTime::duration::max()).count();
+    auto const bounded = std::min(ms, static_cast<std::uint64_t>(kMaxMs));
+    return TxSeenTime{std::chrono::duration_cast<TxSeenTime::duration>(
+        std::chrono::milliseconds{static_cast<std::chrono::milliseconds::rep>(bounded)})};
+}
+
+/**
+ * The first-seen time to record for a transaction that arrived from a peer.
+ *
+ * @param arrived when the transaction arrived here
+ * @param relayed the first-seen time the peer relayed with it, if any
+ * @param maxBack how far before `arrived` a relayed time may reach
+ * @return `relayed` bounded to [`arrived` - `maxBack`, `arrived`], or `arrived` without one
+ */
+TxSeenTime
+firstSeenFromRelay(
+    TxSeenTime arrived,
+    std::optional<TxSeenTime> relayed,
+    std::chrono::milliseconds maxBack);
 
 /**
  * Open ledger construction tag.
@@ -61,12 +107,15 @@ private:
     {
         std::shared_ptr<Serializer const> txn;
         std::shared_ptr<Serializer const> meta;
+        // When the network first saw the transaction
+        TxSeenTime seen;
 
         // Constructor needed for emplacement in the map
         TxData(
             std::shared_ptr<Serializer const> const& txn,
-            std::shared_ptr<Serializer const> const& meta)
-            : txn(txn), meta(meta)
+            std::shared_ptr<Serializer const> const& meta,
+            TxSeenTime seen)
+            : txn(txn), meta(meta), seen(seen)
         {
         }
     };
@@ -188,23 +237,47 @@ public:
     apply(TxsRawView& to) const;
 
     /**
+     * Called with a transaction's key, serialized form and first-seen time.
+     */
+    using TxVisitor = std::function<void(key_type const&, Slice, TxSeenTime)>;
+
+    /**
      * Visit the transactions inserted into this view, in key order, without deserializing them.
      *
-     * @param f called with each transaction's key and serialized form
+     * @param f called with each transaction
      */
     void
-    visitTxs(std::function<void(key_type const&, Slice)> const& f) const;
+    visitTxs(TxVisitor const& f) const;
 
     /**
      * Visit the transactions inserted into this view and not into `other`, in key order,
      * without deserializing them.
      *
      * @param other the view whose transactions are left out
-     * @param f called with each transaction's key and serialized form
+     * @param f called with each transaction
      */
     void
-    visitTxsNotIn(OpenView const& other, std::function<void(key_type const&, Slice)> const& f)
-        const;
+    visitTxsNotIn(OpenView const& other, TxVisitor const& f) const;
+
+    /**
+     * When the network first saw a transaction inserted into this view.
+     *
+     * Inserting a transaction records the time of the insert; keepTxSeen() records an
+     * earlier one.
+     *
+     * @return the time, or nothing if the transaction was not inserted into this view
+     */
+    [[nodiscard]] std::optional<TxSeenTime>
+    txSeen(key_type const& key) const;
+
+    /**
+     * Record `seen` as the first-seen time of a transaction inserted into this view if it is
+     * earlier than the time recorded.
+     *
+     * Does nothing for a transaction not inserted into this view.
+     */
+    void
+    keepTxSeen(key_type const& key, TxSeenTime seen);
 
     // ReadView
 

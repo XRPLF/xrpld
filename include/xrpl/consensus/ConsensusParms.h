@@ -116,6 +116,19 @@ struct ConsensusParms
     std::chrono::milliseconds const eventCheckInterval = std::chrono::milliseconds{50};
 
     /**
+     * How long before close the network must have first seen an open
+     * transaction for it to join a node's initial position. Every node
+     * measures from the first-seen time relayed with the transaction, so
+     * nodes that close together propose the same transactions. It covers
+     * relaying a transaction to every validator and applying it to their open
+     * ledgers, so they almost always hold what an initial position proposes. A
+     * younger transaction stays in the open ledger for the next round. It is
+     * half of ledgerMinOpen, so a ledger that stays open for ledgerMinOpen
+     * proposes every transaction left out at the previous close.
+     */
+    std::chrono::milliseconds const txMinAgeAtClose = std::chrono::milliseconds{500};
+
+    /**
      * How long to wait before completely abandoning consensus
      */
     std::size_t const ledgerAbandonConsensusFactor = 10;

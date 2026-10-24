@@ -19,6 +19,7 @@
 // because SOCI's into()/use() bindings only support boost::optional.
 #include <boost/optional/optional.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -132,6 +133,22 @@ public:
     setLedger(LedgerIndex ledger)
     {
         ledgerIndex_ = ledger;
+    }
+
+    /**
+     * When the network first saw this transaction: when this object was made, unless
+     * setFirstSeen() recorded the time a peer relayed with it.
+     */
+    [[nodiscard]] std::chrono::system_clock::time_point
+    getFirstSeen() const
+    {
+        return firstSeen_;
+    }
+
+    void
+    setFirstSeen(std::chrono::system_clock::time_point seen)
+    {
+        firstSeen_ = seen;
     }
 
     /**
@@ -392,6 +409,7 @@ private:
     std::optional<uint32_t> networkID_;
     TransStatus status_ = TransStatus::INVALID;
     TER result_ = temUNCERTAIN;
+    std::chrono::system_clock::time_point firstSeen_ = std::chrono::system_clock::now();
     /* Note that all access to applying_ are made by NetworkOPsImp,
         and must be done under that class's lock. This avoids the overhead of
         taking a separate lock, and the consequences of a race condition are

@@ -18,10 +18,12 @@
 #include <xrpl/consensus/ConsensusTypes.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
+#include <xrpl/ledger/OpenView.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/RippleLedgerHash.h>
 #include <xrpl/protocol/UintTypes.h>
+#include <xrpl/shamap/SHAMap.h>
 
 #include <xrpl.pb.h>
 
@@ -43,6 +45,19 @@ class InboundTransactions;
 class LocalTxs;
 class LedgerMaster;
 class ValidatorKeys;
+
+/**
+ * Add to `set` each transaction of the open view `view` that the network first saw at least
+ * `minAge` before `closeTime`; younger ones stay in the open ledger for a later position.
+ *
+ * @return the number of transactions left out as younger than `minAge`
+ */
+std::size_t
+addInitialPositionTxs(
+    OpenView const& view,
+    SHAMap& set,
+    TxSeenTime closeTime,
+    std::chrono::milliseconds minAge);
 
 /**
  * Manages the generic consensus algorithm for use by the RCL.

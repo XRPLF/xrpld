@@ -100,6 +100,9 @@ message TMTransaction {
   required TransactionStatus status = 2;
   optional uint64 receiveTimestamp = 3;
   optional bool deferred = 4;  // not applied to open ledger
+  // Milliseconds since the Unix epoch when the network first saw the
+  // transaction: set by the first server to receive it, relayed unchanged.
+  optional uint64 firstSeen = 5;
 }
 
 message TMTransactions {

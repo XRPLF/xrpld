@@ -32,8 +32,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <optional>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -321,6 +323,20 @@ struct Peer
     // Offset of this peer's heartbeat from the start of the run
     SimDuration timerPhase{0};
 
+    // Each relayed transaction is handled after a delay drawn uniformly from [0, txRelayJitter]
+    SimDuration txRelayJitter{0};
+
+    // Draws the transaction relay delays
+    std::mt19937_64 txRelayRng{static_cast<std::uint64_t>(static_cast<std::uint32_t>(id))};
+
+    // An open transaction joins the initial position only if the network
+    // first saw it at least this long before close
+    SimDuration txMinAge{consensusParms.txMinAgeAtClose};
+
+    // When the network first saw each of this peer's open transactions, from
+    // the time relayed with the transaction and bounded by when it arrived
+    HashMap<Tx::ID, SimTime> txSeen;
+
     /**
      * The collectors to report events to
      */
@@ -572,12 +588,29 @@ struct Peer
     Result
     onClose(Ledger const& prevLedger, NetClock::time_point closeTime, ConsensusMode mode)
     {
-        issue(CloseLedger{.prevLedger = prevLedger, .txs = openTxs});
+        // A transaction joins the position once first seen txMinAge before
+        // close; one placed in openTxs directly has no first-seen time and
+        // joins at once.
+        TxSetType position;
+        TxSetType young;
+        for (Tx const& tx : openTxs)
+        {
+            auto const seen = txSeen.find(tx.id());
+            if (seen != txSeen.end() && scheduler.now() - seen->second < txMinAge)
+            {
+                young.insert(young.end(), tx);
+            }
+            else
+            {
+                position.insert(position.end(), tx);
+            }
+        }
+        issue(CloseLedger{.prevLedger = prevLedger, .txs = position, .young = young});
 
+        auto const positionId = TxSet::calcID(position);
         return Result(
-            TxSet{openTxs},
-            Proposal(
-                prevLedger.id(), Proposal::kSeqJoin, TxSet::calcID(openTxs), closeTime, now(), id));
+            TxSet{std::move(position)},
+            Proposal(prevLedger.id(), Proposal::kSeqJoin, positionId, closeTime, now(), id));
     }
 
     void
@@ -619,6 +652,11 @@ struct Peer
             prevRoundTime = result.roundTime.read();
             lastClosedLedger = newLedger;
 
+            for (Tx const& tx : openTxs)
+            {
+                if (acceptedTxs.exists(tx.id()))
+                    txSeen.erase(tx.id());
+            }
             auto const removed = std::ranges::remove_if(
                 openTxs, [&](Tx const& tx) { return acceptedTxs.exists(tx.id()); });
             openTxs.erase(removed.begin(), removed.end());
@@ -825,11 +863,28 @@ struct Peer
         if (router.lastObservedSeq[bm.origin] < bm.seq)
         {
             router.lastObservedSeq[bm.origin] = bm.seq;
-            schedule(delays.onReceive(bm.msg), [this, bm, from] {
+            schedule(delays.onReceive(bm.msg) + relayJitter(bm.msg), [this, bm, from] {
                 if (handle(bm.msg))
                     send(bm, from);
             });
         }
+    }
+
+    // Extra delay before handling a relayed message; only transactions get one
+    template <class M>
+    SimDuration
+    relayJitter(M const&)
+    {
+        return SimDuration{};
+    }
+
+    SimDuration
+    relayJitter(Tx const&)
+    {
+        if (txRelayJitter == SimDuration{})
+            return SimDuration{};
+        std::uniform_int_distribution<SimDuration::rep> dist(0, txRelayJitter.count());
+        return SimDuration{dist(txRelayRng)};
     }
 
     // Type specific receive handlers, return true if the message should
@@ -892,7 +947,14 @@ struct Peer
             return false;
 
         // only relay if it was new to our open ledger
-        return openTxs.insert(tx).second;
+        if (!openTxs.insert(tx).second)
+            return false;
+        // A relayed first-seen time counts back at most txMinAge from arrival
+        auto const arrived = scheduler.now();
+        auto const seen =
+            tx.firstSeen() ? std::clamp(*tx.firstSeen(), arrived - txMinAge, arrived) : arrived;
+        txSeen.emplace(tx.id(), seen);
+        return true;
     }
 
     bool
@@ -957,8 +1019,11 @@ struct Peer
     submit(Tx const& tx)
     {
         issue(SubmitTx{tx});
-        if (handle(tx))
-            share(tx);
+        Tx stamped{tx};
+        if (!stamped.firstSeen())
+            stamped.setFirstSeen(scheduler.now());
+        if (handle(stamped))
+            share(stamped);
     }
 
     //--------------------------------------------------------------------------

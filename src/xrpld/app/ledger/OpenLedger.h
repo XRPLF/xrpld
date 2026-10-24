@@ -2,6 +2,7 @@
 
 #include <xrpld/core/Config.h>
 
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/ApplyView.h>
@@ -15,6 +16,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -208,7 +210,9 @@ private:
      * key order.
      *
      * A transaction `check` or `except` holds is skipped before it is deserialized. A
-     * retriable failure goes to `retries`.
+     * retriable failure goes to `retries` and its first-seen time in `from` to
+     * `retriedSeen`; every other transaction `view` holds keeps its first-seen time in
+     * `from` if that is earlier.
      */
     static void
     applyOpenTxs(
@@ -218,6 +222,7 @@ private:
         OpenView const& from,
         OpenView const* except,
         OrderedTxs& retries,
+        std::map<uint256, TxSeenTime>& retriedSeen,
         ApplyFlags flags,
         beast::Journal j,
         AcceptCounts& counts);

@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -116,7 +117,9 @@ OpenLedger::accept(
     auto const snapStart = std::chrono::steady_clock::now();
     auto snap = current();
     counts.snapTxs = snap->txCount();
-    applyOpenTxs(app, *next, *ledger, *snap, nullptr, retries, flags, j_, counts);
+    // First-seen times of open transactions left for the retry passes.
+    std::map<uint256, TxSeenTime> retriedSeen;
+    applyOpenTxs(app, *next, *ledger, *snap, nullptr, retries, retriedSeen, flags, j_, counts);
     auto const snapUs = perf::elapsedUs(snapStart);
     JLOG(j_.debug()) << "accept snapshot seq=" << ledger->seq() << " txs=" << counts.snapTxs;
 
@@ -137,10 +140,22 @@ OpenLedger::accept(
         if (current_ != snap)
         {
             counts.deltaTxs = openTxs - counts.snapTxs;
-            applyOpenTxs(app, *next, *ledger, *current_, snap.get(), retries, flags, j_, counts);
+            applyOpenTxs(
+                app,
+                *next,
+                *ledger,
+                *current_,
+                snap.get(),
+                retries,
+                retriedSeen,
+                flags,
+                j_,
+                counts);
         }
         if (!current_->txs.empty())
             applyRetries(app, *next, retries, flags, j_);
+        for (auto const& [txId, seen] : retriedSeen)
+            next->keepTxSeen(txId, seen);
         // Call the modifier
         if (f)
             f(*next, j_);
@@ -191,7 +206,7 @@ void
 OpenLedger::relay(Application& app, OpenView const& view, AcceptCounts& counts) const
 {
     // If we didn't relay this transaction recently, relay it to all peers
-    view.visitTxs([&](uint256 const& txId, Slice txn) {
+    view.visitTxs([&](uint256 const& txId, Slice txn, TxSeenTime seen) {
         auto const toSkip = app.getHashRouter().shouldRelay(txId);
         if (!toSkip)
             return;
@@ -222,6 +237,7 @@ OpenLedger::relay(Application& app, OpenView const& view, AcceptCounts& counts) 
         msg.set_rawtransaction(txn.data(), txn.size());
         msg.set_status(protocol::tsNEW);
         msg.set_receivetimestamp(app.getTimeKeeper().now().time_since_epoch().count());
+        msg.set_firstseen(txSeenMs(seen));
         app.getOverlay().relay(txId, msg, *toSkip);
         ++counts.relayed;
     });
@@ -237,11 +253,12 @@ OpenLedger::applyOpenTxs(
     OpenView const& from,
     OpenView const* except,
     OrderedTxs& retries,
+    std::map<uint256, TxSeenTime>& retriedSeen,
     ApplyFlags flags,
     beast::Journal j,
     AcceptCounts& counts)
 {
-    auto const applyTx = [&](uint256 const& txId, Slice txn) {
+    auto const applyTx = [&](uint256 const& txId, Slice txn, TxSeenTime seen) {
         if (check.txExists(txId))
         {
             ++counts.skipped;
@@ -254,7 +271,15 @@ OpenLedger::applyOpenTxs(
             SerialIter sit(txn);
             auto const tx = std::make_shared<STTx const>(sit);
             if (applyOne(app, view, tx, true, flags, j) == Result::Retry)
+            {
                 retries.insert(tx);
+                retriedSeen[txId] = seen;
+            }
+            else
+            {
+                // Also covers a disputed transaction the retries-first pass applied.
+                view.keepTxSeen(txId, seen);
+            }
         }
         catch (std::exception const& e)
         {

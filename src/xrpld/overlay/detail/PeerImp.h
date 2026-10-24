@@ -673,7 +673,8 @@ private:
         HashRouterFlags flags,
         bool checkSignature,
         std::shared_ptr<STTx const> const& stx,
-        bool batch);
+        bool batch,
+        std::chrono::system_clock::time_point firstSeen);
 
     void
     checkPropose(
