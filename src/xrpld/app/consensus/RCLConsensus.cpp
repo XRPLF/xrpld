@@ -641,7 +641,8 @@ RCLConsensus::Adaptor::doAccept(
     if (validating_)
         validating_ = ledgerMaster_.isCompatible(*built.ledger, j_.warn(), "Not validating");
 
-    if (validating_ && !consensusFail && app_.getValidations().canValidateSeq(built.seq()))
+    if (validating_ && result.mayValidate && !consensusFail &&
+        app_.getValidations().canValidateSeq(built.seq()))
     {
         validate(built, result.txns, proposing);
         JLOG(j_.info()) << "CNF Val " << newLCLHash;
