@@ -159,6 +159,36 @@
 
 namespace xrpl {
 
+namespace {
+
+/**
+ * Adds the steady-clock time from its construction to its destruction to a total.
+ */
+class AddElapsed
+{
+    std::chrono::steady_clock::duration& total_;
+    std::chrono::steady_clock::time_point const start_ = std::chrono::steady_clock::now();
+
+public:
+    explicit AddElapsed(std::chrono::steady_clock::duration& total) : total_(total)
+    {
+    }
+
+    AddElapsed(AddElapsed const&) = delete;
+    AddElapsed(AddElapsed&&) = delete;
+    AddElapsed&
+    operator=(AddElapsed const&) = delete;
+    AddElapsed&
+    operator=(AddElapsed&&) = delete;
+
+    ~AddElapsed()
+    {
+        total_ += std::chrono::steady_clock::now() - start_;
+    }
+};
+
+}  // namespace
+
 /**
  * Concrete NetworkOPs: server sequencer, network tracker, and owner of all
  * client subscription state (accounts, books, MPTs, streams). Subscriptions use
@@ -1877,19 +1907,32 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
             reportFeeChange();
 
         auto const postStart = std::chrono::steady_clock::now();
+        // Parts of the post loop for the Perf txbatch line, summed over the batch.
+        std::chrono::steady_clock::duration headTime{};
+        std::chrono::steady_clock::duration pubTime{};
+        std::chrono::steady_clock::duration batchLockTime{};
+        std::chrono::steady_clock::duration relayTime{};
+        std::chrono::steady_clock::duration stateTime{};
+        LedgerMaster::PopTimes popTimes;
 
         std::optional<LedgerIndex> validatedLedgerIndex;
-        if (auto const l = ledgerMaster_.getValidatedLedger())
-            validatedLedgerIndex = l->header().seq;
-
-        auto const newOL = registry_.get().getOpenLedger().current();
+        std::shared_ptr<OpenView const> newOL;
+        {
+            AddElapsed const timed(headTime);
+            if (auto const l = ledgerMaster_.getValidatedLedger())
+                validatedLedgerIndex = l->header().seq;
+            newOL = registry_.get().getOpenLedger().current();
+        }
         for (TransactionStatus const& e : transactions)
         {
             e.transaction->clearSubmitResult();
 
             if (e.applied)
             {
-                pubProposedTransaction(newOL, e.transaction->getSTransaction(), e.result);
+                {
+                    AddElapsed const timed(pubTime);
+                    pubProposedTransaction(newOL, e.transaction->getSTransaction(), e.result);
+                }
                 e.transaction->setApplied();
             }
 
@@ -1926,12 +1969,15 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 auto const& txCur = e.transaction->getSTransaction();
 
                 std::size_t count = 0;
-                for (auto txNext = ledgerMaster_.popAcctTransaction(txCur);
+                for (auto txNext = ledgerMaster_.popAcctTransaction(txCur, &popTimes);
                      txNext && count < kMaxPoppedTransactions;
-                     txNext = ledgerMaster_.popAcctTransaction(txCur), ++count)
+                     txNext = ledgerMaster_.popAcctTransaction(txCur, &popTimes), ++count)
                 {
                     if (!batchLock.owns_lock())
+                    {
+                        AddElapsed const timed(batchLockTime);
                         batchLock.lock();
+                    }
                     std::string reason;
                     auto const trans = sterilize(*txNext);
                     auto const t =
@@ -1942,7 +1988,10 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                     t->setApplying();
                 }
                 if (batchLock.owns_lock())
+                {
+                    AddElapsed const timed(batchLockTime);
                     batchLock.unlock();
+                }
             }
             else if (e.result == tefPAST_SEQ)
             {
@@ -2026,6 +2075,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                  (e.result == terQUEUED)) &&
                 !enforceFailHard)
             {
+                AddElapsed const timed(relayTime);
                 auto const toSkip =
                     registry_.get().getHashRouter().shouldRelay(e.transaction->getID());
                 if (auto const sttx = *e.transaction->getSTransaction(); toSkip &&
@@ -2054,6 +2104,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
             // Only the submit response of a local submission reads this state.
             if (e.local && validatedLedgerIndex)
             {
+                AddElapsed const timed(stateTime);
                 auto maybeFeeAndSeq = registry_.get().getTxQ().getTxRequiredFeeAndSeq(
                     *newOL, e.transaction->getSTransaction());
                 if (maybeFeeAndSeq.has_value())
@@ -2072,12 +2123,20 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
             }
         }
 
+        auto const us = [](std::chrono::steady_clock::duration d) {
+            return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+        };
         JLOG(perfJournal_.info()) << "txbatch n=" << transactions.size() << " applied="
                                   << std::ranges::count_if(
                                          transactions,
                                          [](TransactionStatus const& e) { return e.applied; })
                                   << " modify_us=" << modifyUs
                                   << " post_us=" << perf::elapsedUs(postStart)
+                                  << " post_head_us=" << us(headTime) << " pub_us=" << us(pubTime)
+                                  << " pop_wait_us=" << us(popTimes.wait)
+                                  << " pop_us=" << us(popTimes.held)
+                                  << " batchlock_us=" << us(batchLockTime)
+                                  << " relay_us=" << us(relayTime) << " state_us=" << us(stateTime)
                                   << " open_txs=" << newOL->txCount();
     }
 
@@ -3846,8 +3905,10 @@ NetworkOPsImp::pubValidatedTransaction(
     std::optional<MultiApiJson> json;
     LazyTxJson const jvObj = [&]() -> MultiApiJson const& {
         if (!json)
+        {
             json.emplace(transJson(
                 stTxn, transaction.getResult(), true, ledger, std::ref(transaction.getMeta())));
+        }
         return *json;
     };
 

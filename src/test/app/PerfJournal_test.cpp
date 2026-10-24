@@ -3,6 +3,8 @@
 #include <test/jtx/amount.h>
 #include <test/jtx/envconfig.h>
 #include <test/jtx/pay.h>
+#include <test/jtx/seq.h>
+#include <test/jtx/ter.h>
 #include <test/overlay/CapturePeer.h>
 
 #include <xrpld/core/Config.h>
@@ -13,7 +15,9 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
 #include <xrpl/core/JobQueue.h>
+#include <xrpl/core/PerfLog.h>
 #include <xrpl/protocol/Serializer.h>
+#include <xrpl/protocol/TER.h>
 #include <xrpl/tx/Schedule.h>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -22,6 +26,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -170,6 +175,26 @@ class PerfJournal_test : public beast::unit_test::Suite
         });
     }
 
+    // The txbatch post loop's parts are present and, each timed inside it, fit in post_us.
+    void
+    expectPostParts(Fields const& f)
+    {
+        std::vector<std::string> const parts{
+            "post_head_us",
+            "pub_us",
+            "pop_wait_us",
+            "pop_us",
+            "batchlock_us",
+            "relay_us",
+            "state_us"};
+        if (!BEAST_EXPECT(hasCounts(f, parts)) || !BEAST_EXPECT(hasCounts(f, {"post_us"})))
+            return;
+        std::uint64_t sum = 0;
+        for (auto const& k : parts)
+            sum += std::stoull(f.at(k));
+        BEAST_EXPECT(sum <= std::stoull(f.at("post_us")));
+    }
+
     void
     testRpcStartup()
     {
@@ -204,6 +229,7 @@ class PerfJournal_test : public beast::unit_test::Suite
             BEAST_EXPECT(f.at("n") == "1");
             BEAST_EXPECT(f.at("applied") == "1");
             BEAST_EXPECT(f.at("open_txs") == "1");
+            expectPostParts(f);
         }
 
         auto const modifies = events("modify");
@@ -214,6 +240,38 @@ class PerfJournal_test : public beast::unit_test::Suite
             BEAST_EXPECT(f.at("base_txs") == "0");
             BEAST_EXPECT(f.at("changed") == "1");
         }
+    }
+
+    void
+    testSubmitPopsHeld()
+    {
+        testcase("txbatch post parts when a held transaction is popped");
+        using namespace jtx;
+        auto env = makeEnv();
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env->fund(XRP(10'000), alice, bob);
+        env->close();
+        env->app().getJobQueue().rendezvous();
+
+        // The later sequence is held; applying the earlier one pops it into the next batch.
+        auto const seq = env->seq(alice);
+        clearLines();
+        (*env)(pay(alice, bob, XRP(1)), Seq(seq + 1), Ter(terPRE_SEQ));
+        (*env)(pay(alice, bob, XRP(1)), Seq(seq));
+        env->app().getJobQueue().rendezvous();
+
+        auto const batches = events("txbatch");
+        BEAST_EXPECT(batches.size() == 3);
+        std::uint64_t applied = 0;
+        for (auto const& f : batches)
+        {
+            expectPostParts(f);
+            if (hasCounts(f, {"applied"}))
+                applied += std::stoull(f.at("applied"));
+        }
+        BEAST_EXPECT(applied == 2);
+        BEAST_EXPECT(env->seq(alice) == seq + 2);
     }
 
     void
@@ -441,11 +499,13 @@ class PerfJournal_test : public beast::unit_test::Suite
 
         // The first copy is checked; the same transaction from a second peer is a duplicate.
         clearLines();
+        auto const sent = std::chrono::steady_clock::now();
         first->onMessage(msg);
         env->app().getJobQueue().rendezvous();
         second->onMessage(msg);
         env->close();
         env->app().getJobQueue().rendezvous();
+        auto const elapsedUs = static_cast<std::uint64_t>(perf::elapsedUs(sent));
 
         std::vector<std::string> const keys{
             "seq",
@@ -483,6 +543,8 @@ class PerfJournal_test : public beast::unit_test::Suite
             BEAST_EXPECT(n("parse_us") + n("route_us") <= n("handle_us"));
             BEAST_EXPECT(n("dup_us") <= n("handle_us"));
             BEAST_EXPECT(n("sig_us") + n("local_us") + n("process_us") <= n("check_us"));
+            // The one checked job waited no longer than the test ran.
+            BEAST_EXPECT(n("wait_us") <= elapsedUs);
         }
 
         // The next close carries only what arrived after the previous line.
@@ -503,6 +565,7 @@ public:
     {
         testRpcStartup();
         testSubmit();
+        testSubmitPopsHeld();
         testClose();
         testCloseTimes();
         testPeerTx();
