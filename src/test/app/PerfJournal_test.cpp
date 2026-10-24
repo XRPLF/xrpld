@@ -232,6 +232,16 @@ class PerfJournal_test : public beast::unit_test::Suite
             expectPostParts(f);
         }
 
+        // The batch hands its one relay to the relay job, which logs it.
+        auto const relays = events("txrelay");
+        if (BEAST_EXPECT(relays.size() == 1))
+        {
+            auto const& f = relays.front();
+            BEAST_EXPECT(hasCounts(f, {"n", "batches", "wait_us", "us"}));
+            BEAST_EXPECT(f.at("n") == "1");
+            BEAST_EXPECT(f.at("batches") == "1");
+        }
+
         auto const modifies = events("modify");
         if (BEAST_EXPECT(modifies.size() == 1))
         {

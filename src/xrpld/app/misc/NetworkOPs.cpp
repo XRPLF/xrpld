@@ -223,6 +223,17 @@ class NetworkOPsImp final : public NetworkOPs
     };
 
     /**
+     * A transaction a batch chose to relay, sent by the relay job.
+     */
+    struct PendingRelay
+    {
+        std::shared_ptr<Transaction> transaction;
+        std::uint64_t firstSeenMs;
+        bool deferred;
+        std::set<HashRouter::PeerShortID> toSkip;
+    };
+
+    /**
      * Synchronization states for transaction batches.
      */
     enum class DispatchState : unsigned char {
@@ -472,6 +483,18 @@ private:
      */
     void
     drainTransactionBatch();
+
+    /**
+     * Queue a batch's relays behind earlier batches' and start the relay job unless it runs.
+     */
+    void
+    queueRelays(std::vector<PendingRelay>&& relays);
+
+    /**
+     * Send queued relays in hand-off order until none are left.
+     */
+    void
+    relayQueued();
 
 public:
     /**
@@ -1122,6 +1145,13 @@ private:
     std::mutex mutex_;
     DispatchState dispatchState_ = DispatchState::None;
     std::vector<TransactionStatus> transactions_;
+
+    // Relay hand-off, guarded by relayMutex_: one relay job at a time keeps batch order.
+    std::mutex relayMutex_;
+    std::vector<PendingRelay> relayPending_;
+    std::size_t relayBatches_ = 0;
+    std::chrono::steady_clock::time_point relayQueuedAt_;
+    bool relayRunning_ = false;
 
     StateAccounting accounting_;
 
@@ -1914,6 +1944,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
         std::chrono::steady_clock::duration relayTime{};
         std::chrono::steady_clock::duration stateTime{};
         LedgerMaster::PopTimes popTimes;
+        std::vector<PendingRelay> relays;
 
         std::optional<LedgerIndex> validatedLedgerIndex;
         std::shared_ptr<OpenView const> newOL;
@@ -2076,27 +2107,21 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 !enforceFailHard)
             {
                 AddElapsed const timed(relayTime);
-                auto const toSkip =
-                    registry_.get().getHashRouter().shouldRelay(e.transaction->getID());
-                if (auto const sttx = *e.transaction->getSTransaction(); toSkip &&
+                auto toSkip = registry_.get().getHashRouter().shouldRelay(e.transaction->getID());
+                if (toSkip &&
                     // Skip relaying if it's an inner batch txn. The flag should
                     // only be set if the Batch feature is enabled. If Batch is
                     // not enabled, the flag is always invalid, so don't relay
                     // it regardless.
-                    !sttx.isFlag(tfInnerBatchTxn))
+                    !e.transaction->getSTransaction()->isFlag(tfInnerBatchTxn))
                 {
-                    protocol::TMTransaction tx;
-                    Serializer s;
-
-                    sttx.add(s);
-                    tx.set_rawtransaction(s.data(), s.size());
-                    tx.set_status(protocol::tsCURRENT);
-                    tx.set_receivetimestamp(
-                        registry_.get().getTimeKeeper().now().time_since_epoch().count());
-                    tx.set_firstseen(txSeenMs(e.transaction->getFirstSeen()));
-                    tx.set_deferred(e.result == terQUEUED);
-                    // FIXME: This should be when we received it
-                    registry_.get().getOverlay().relay(e.transaction->getID(), tx, *toSkip);
+                    relays.push_back({
+                        .transaction = e.transaction,
+                        .firstSeenMs = txSeenMs(e.transaction->getFirstSeen()),
+                        .deferred = e.result == terQUEUED,
+                        .toSkip = std::move(*toSkip),
+                    });
+                    // Set here, not in the job, so the submit response that reads it is exact.
                     e.transaction->setBroadcast();
                 }
             }
@@ -2121,6 +2146,12 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                         << *validatedLedgerIndex << ": " << transToken(maybeFeeAndSeq.error());
                 }
             }
+        }
+
+        if (!relays.empty())
+        {
+            AddElapsed const timed(relayTime);
+            queueRelays(std::move(relays));
         }
 
         auto const us = [](std::chrono::steady_clock::duration d) {
@@ -2162,6 +2193,77 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
     cond_.notify_all();
 
     dispatchState_ = DispatchState::None;
+}
+
+void
+NetworkOPsImp::queueRelays(std::vector<PendingRelay>&& relays)
+{
+    std::scoped_lock const lock(relayMutex_);
+    if (relayPending_.empty())
+    {
+        relayPending_ = std::move(relays);
+        relayQueuedAt_ = std::chrono::steady_clock::now();
+    }
+    else
+    {
+        relayPending_.insert(
+            relayPending_.end(),
+            std::make_move_iterator(relays.begin()),
+            std::make_move_iterator(relays.end()));
+    }
+    ++relayBatches_;
+    if (relayRunning_)
+        return;
+    relayRunning_ = jobQueue_.addJob(JtBatch, "TxRelay", [this] { relayQueued(); });
+    // A stopped JobQueue runs no job, so nothing will send these.
+    if (!relayRunning_)
+    {
+        relayPending_.clear();
+        relayBatches_ = 0;
+    }
+}
+
+void
+NetworkOPsImp::relayQueued()
+{
+    auto& overlay = registry_.get().getOverlay();
+    auto const& timeKeeper = registry_.get().getTimeKeeper();
+    while (true)
+    {
+        std::vector<PendingRelay> relays;
+        std::size_t batches = 0;
+        std::chrono::steady_clock::time_point queuedAt;
+        {
+            std::scoped_lock const lock(relayMutex_);
+            if (relayPending_.empty())
+            {
+                relayRunning_ = false;
+                return;
+            }
+            relays.swap(relayPending_);
+            batches = std::exchange(relayBatches_, 0);
+            queuedAt = relayQueuedAt_;
+        }
+
+        auto const start = std::chrono::steady_clock::now();
+        for (auto const& r : relays)
+        {
+            protocol::TMTransaction tx;
+            Serializer s;
+            r.transaction->getSTransaction()->add(s);
+            tx.set_rawtransaction(s.data(), s.size());
+            tx.set_status(protocol::tsCURRENT);
+            tx.set_receivetimestamp(timeKeeper.now().time_since_epoch().count());
+            tx.set_firstseen(r.firstSeenMs);
+            tx.set_deferred(r.deferred);
+            // FIXME: This should be when we received it
+            overlay.relay(r.transaction->getID(), tx, r.toSkip);
+        }
+        JLOG(perfJournal_.info())
+            << "txrelay n=" << relays.size() << " batches=" << batches << " wait_us="
+            << std::chrono::duration_cast<std::chrono::microseconds>(start - queuedAt).count()
+            << " us=" << perf::elapsedUs(start);
+    }
 }
 
 //

@@ -2,31 +2,70 @@
 #include <test/jtx/Env.h>
 #include <test/jtx/amount.h>
 #include <test/jtx/envconfig.h>
+#include <test/jtx/noop.h>
 #include <test/jtx/pay.h>
+#include <test/jtx/seq.h>
 #include <test/overlay/CapturePeer.h>
 
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/Transaction.h>
+#include <xrpld/overlay/Message.h>
 #include <xrpld/overlay/detail/Handshake.h>
 
+#include <xrpl/basics/Slice.h>
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
+#include <xrpl/config/Constants.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/protocol/Serializer.h>
+#include <xrpl/protocol/TER.h>
 #include <xrpl/resource/Fees.h>
 #include <xrpl/server/NetworkOPs.h>
 
 #include <xrpl.pb.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace xrpl::test {
 
 using namespace jtx;
+
+/**
+ * A `CapturePeer` that also records the thread each send runs on.
+ */
+class ThreadPeer : public CapturePeer
+{
+public:
+    using CapturePeer::CapturePeer;
+
+    void
+    send(std::shared_ptr<Message> const& m) override
+    {
+        threads_.push_back(std::this_thread::get_id());
+        CapturePeer::send(m);
+    }
+
+    /**
+     * @return The thread of every send, in order.
+     */
+    std::vector<std::thread::id> const&
+    threads() const
+    {
+        return threads_;
+    }
+
+private:
+    std::vector<std::thread::id> threads_;
+};
 
 class TMTransaction_test : public beast::unit_test::Suite
 {
@@ -118,6 +157,124 @@ class TMTransaction_test : public beast::unit_test::Suite
         BEAST_EXPECT(relayed == 1);
     }
 
+    // Every relay of `id` the peer was sent.
+    static std::vector<protocol::TMTransaction>
+    relaysOf(CapturePeer const& peer, uint256 const& id)
+    {
+        std::vector<protocol::TMTransaction> out;
+        for (auto const& sent : peer.sentTransactions())
+        {
+            SerialIter sit(makeSlice(sent.rawtransaction()));
+            if (STTx{sit}.getTransactionID() == id)
+                out.push_back(sent);
+        }
+        return out;
+    }
+
+    // Submit `tx` locally, so its batch applies on this thread, and expect one relay from another.
+    void
+    expectRelayedAfterBatch(
+        Env& env,
+        ThreadPeer const& peer,
+        std::shared_ptr<Transaction> tx,
+        TER expected,
+        TxSeenTime seen)
+    {
+        auto const id = tx->getID();
+        env.app().getOPs().processTransaction(tx, false, true, NetworkOPs::FailHard::No);
+        BEAST_EXPECT(tx->getResult() == expected);
+        BEAST_EXPECT(tx->getSubmitResult().broadcast);
+        env.app().getJobQueue().rendezvous();
+
+        auto const relays = relaysOf(peer, id);
+        if (BEAST_EXPECT(relays.size() == 1))
+        {
+            BEAST_EXPECT(relays.front().firstseen() == txSeenMs(seen));
+            BEAST_EXPECT(relays.front().deferred() == (expected == terQUEUED));
+        }
+        auto const self = std::this_thread::get_id();
+        BEAST_EXPECT(!peer.threads().empty());
+        BEAST_EXPECT(
+            std::ranges::none_of(peer.threads(), [self](std::thread::id t) { return t == self; }));
+    }
+
+    void
+    testRelayLocalAfterBatch()
+    {
+        testcase("A local submit is relayed by a job after its batch returns");
+        using namespace std::chrono_literals;
+
+        Env env{*this, envconfig()};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10'000), alice, bob);
+        env.close();
+        env.app().getJobQueue().rendezvous();
+
+        auto const peer = makeCapturePeer<ThreadPeer>(env);
+        auto const t0 = std::chrono::system_clock::now() - 1h;
+        expectRelayedAfterBatch(
+            env, *peer, makeSeenTransaction(env, alice, bob, t0), tesSUCCESS, t0);
+    }
+
+    void
+    testRelayQueuedDeferred()
+    {
+        testcase("A queued local submit is relayed deferred by a job after its batch returns");
+        using namespace std::chrono_literals;
+
+        // Four funding payments fill the three-transaction open ledger, so the next is queued.
+        Env env{*this, makeConfig({{Keys::kMinimumTxnInLedgerStandalone, "3"}})};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        Account const dave{"dave"};
+        env.fund(XRP(50'000), noripple(alice, bob, carol, dave));
+        env.app().getJobQueue().rendezvous();
+
+        auto const peer = makeCapturePeer<ThreadPeer>(env);
+        auto const t0 = std::chrono::system_clock::now() - 1h;
+        std::string reason;
+        auto const tx = std::make_shared<Transaction>(env.jt(noop(alice)).stx, reason, env.app());
+        tx->setFirstSeen(t0);
+        expectRelayedAfterBatch(env, *peer, tx, terQUEUED, t0);
+    }
+
+    void
+    testRelayInSequenceOrder()
+    {
+        testcase("One account's transactions are relayed in sequence order");
+
+        Env env{*this, envconfig()};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10'000), alice, bob);
+        env.close();
+        env.app().getJobQueue().rendezvous();
+
+        auto const peer = makeCapturePeer(env);
+        auto const seq = env.seq(alice);
+        std::vector<uint256> ids;
+        for (std::uint32_t i = 0; i < 3; ++i)
+        {
+            std::string reason;
+            auto tx = std::make_shared<Transaction>(
+                env.jt(pay(alice, bob, XRP(1)), Seq(seq + i)).stx, reason, env.app());
+            ids.push_back(tx->getID());
+            env.app().getOPs().processTransaction(tx, false, false, NetworkOPs::FailHard::No);
+        }
+        env.app().getJobQueue().rendezvous();
+
+        std::vector<uint256> relayed;
+        for (auto const& sent : peer->sentTransactions())
+        {
+            SerialIter sit(makeSlice(sent.rawtransaction()));
+            relayed.push_back(STTx{sit}.getTransactionID());
+        }
+        BEAST_EXPECT(relayed == ids);
+        BEAST_EXPECT(env.seq(alice) == seq + 3);
+    }
+
     void
     testRequestedTransactionCarriesFirstSeen()
     {
@@ -161,6 +318,9 @@ class TMTransaction_test : public beast::unit_test::Suite
         testFailureDeserializingTransactionIsCharged();
         testRelayedFirstSeenRecorded();
         testNetworkOPsRelayCarriesFirstSeen();
+        testRelayLocalAfterBatch();
+        testRelayQueuedDeferred();
+        testRelayInSequenceOrder();
         testRequestedTransactionCarriesFirstSeen();
     }
 };
