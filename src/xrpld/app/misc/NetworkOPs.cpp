@@ -1357,7 +1357,9 @@ NetworkOPsImp::processHeartbeatTimer()
 
     CLOG(clog.ss()) << "consensus phase " << to_string(consensus_.phase());
     if (updateConsensusPhase())
+    {
         CLOG(clog.ss()) << " changed";
+    }
     CLOG(clog.ss()) << ". ";
 
     setHeartbeatTimer();
