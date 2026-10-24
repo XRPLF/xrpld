@@ -17,6 +17,8 @@
 #include <xrpld/app/misc/ValidatorKeys.h>
 #include <xrpld/app/misc/ValidatorList.h>
 #include <xrpld/overlay/Overlay.h>
+#include <xrpld/overlay/TxBatchStore.h>
+#include <xrpld/overlay/TxBatches.h>
 #include <xrpld/overlay/predicates.h>
 
 #include <xrpl/basics/Log.h>
@@ -433,6 +435,8 @@ RCLConsensus::Adaptor::onClose(
     // The peer transaction receive totals since the previous close; taking them resets them.
     auto const peerTx = app_.getOverlay().peerTxStats().take();
     JLOG(perfJ_.info()) << "peertx seq=" << ledger.seq() + 1 << ' ' << peerTx;
+    if (auto& batches = app_.getOverlay().txBatches(); batches.enabled())
+        JLOG(perfJ_.info()) << "txbatches seq=" << ledger.seq() + 1 << ' ' << batches.takeStats();
 
     if (!wrongLCL)
     {
@@ -586,6 +590,20 @@ RCLConsensus::Adaptor::doAccept(
         buildTimes,
         txqUs);
     auto const buildUs = perf::elapsedUs(stepStart);
+
+    // Batched transactions this ledger applied or failed for good leave later positions.
+    if (auto& batches = app_.getOverlay().txBatches(); batches.enabled())
+    {
+        HashSet<uint256> retry;
+        for (auto const& r : retriableTxs)
+            retry.insert(r.first.getTXID());
+        std::vector<uint256> resolved;
+        result.txns.map->visitLeaves([&](boost::intrusive_ptr<SHAMapItem const> const& item) {
+            if (!retry.contains(item->key()))
+                resolved.push_back(item->key());
+        });
+        batches.store().resolve(built.seq(), resolved, TxBatchStore::Clock::now());
+    }
 
     auto const newLCLHash = built.id();
     JLOG(j_.debug()) << "Built ledger #" << built.seq() << ": " << newLCLHash;

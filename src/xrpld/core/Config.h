@@ -101,6 +101,9 @@ struct FeeSetup
 //  in the base class. For existing config information
 //  try to refactor code to use the new style.
 //
+// The most transactions one TMTxBatch may carry.
+inline constexpr std::size_t kTxBatchMaxTxs = 2000;
+
 class Config : public BasicConfig
 {
 public:
@@ -297,6 +300,15 @@ public:
     // Percentage of peers with the tx reduce-relay feature enabled
     // to relay to out of total active peers
     std::size_t txRelayPercentage = 25;
+
+    // Transaction batches with availability acknowledgements ([tx_batch]): a peer feature
+    bool txBatchEnable = false;
+    // A validator seals the transactions it admitted into a batch this often
+    std::chrono::milliseconds txBatchSealInterval{50};
+    // ... or once this many are queued, at most kTxBatchMaxTxs
+    std::size_t txBatchSealTxs = 2000;
+    // Validator acknowledgements that certify a batch; 0 takes n - q + 1 from the UNL
+    std::size_t txBatchCertifyAcks = 0;
 
     // These override the command line client settings
     std::optional<beast::ip::Endpoint> rpcIp;

@@ -64,6 +64,7 @@ struct Sections
     static constexpr auto kSslVerifyFile = "ssl_verify_file";
     static constexpr auto kSweepInterval = "sweep_interval";
     static constexpr auto kTransactionQueue = "transaction_queue";
+    static constexpr auto kTxBatch = "tx_batch";
     static constexpr auto kValidationSeed = "validation_seed";
     static constexpr auto kValidatorKeys = "validator_keys";
     static constexpr auto kValidatorKeyRevocation = "validator_key_revocation";
@@ -100,12 +101,14 @@ struct Keys
     static constexpr auto kCacheAge = "cache_age";
     static constexpr auto kCacheMb = "cache_mb";
     static constexpr auto kCacheSize = "cache_size";
+    static constexpr auto kCertifyAcks = "certify_acks";
     static constexpr auto kClientMaxWindowBits = "client_max_window_bits";
     static constexpr auto kClientNoContextTakeover = "client_no_context_takeover";
     static constexpr auto kCompressLevel = "compress_level";
     static constexpr auto kCounts = "counts";
     static constexpr auto kDeleteBatch = "delete_batch";
     static constexpr auto kEarliestSeq = "earliest_seq";
+    static constexpr auto kEnable = "enable";
     static constexpr auto kFastLoad = "fast_load";
     static constexpr auto kFileSizeMb = "file_size_mb";
     static constexpr auto kFileSizeMult = "file_size_mult";
@@ -157,6 +160,8 @@ struct Keys
     static constexpr auto kRetrySequencePercent = "retry_sequence_percent";
     static constexpr auto kRqBundle = "rq_bundle";
     static constexpr auto kSafetyLevel = "safety_level";
+    static constexpr auto kSealMs = "seal_ms";
+    static constexpr auto kSealTxs = "seal_txs";
     static constexpr auto kSecureGateway = "secure_gateway";
     static constexpr auto kSendQueueLimit = "send_queue_limit";
     static constexpr auto kServer = "server";

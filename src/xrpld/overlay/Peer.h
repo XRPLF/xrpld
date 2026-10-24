@@ -22,6 +22,7 @@ class Charge;
 enum class ProtocolFeature {
     LedgerReplay,
     LedgerNodeDepth,
+    TxBatch,
 };
 
 /**

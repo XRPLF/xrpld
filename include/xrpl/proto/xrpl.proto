@@ -25,6 +25,9 @@ enum MessageType {
   mtREPLAY_DELTA_RESPONSE = 60;
   mtHAVE_TRANSACTIONS = 63;
   mtTRANSACTIONS = 64;
+  mtTX_BATCH = 65;
+  mtBATCH_ACK = 66;
+  mtGET_TX_BATCHES = 67;
 }
 
 // token, iterations, target, challenge = issue demand for proof of work
@@ -345,4 +348,27 @@ message TMReplayDeltaResponse {
 
 message TMHaveTransactions {
   repeated bytes hashes = 1;
+}
+
+// Transactions one validator admitted, sealed into a batch and sent to every peer that negotiated
+// transaction batches. The digest covers the author key, sequence, ledgerSeq and the transaction IDs.
+message TMTxBatch {
+  required bytes authorKey = 1;     // the author's validator signing public key
+  required uint64 sequence = 2;     // the author's batch sequence, one higher for each batch
+  required uint32 ledgerSeq = 3;    // the author's open ledger sequence when it sealed the batch
+  repeated bytes transactions = 4;  // serialized transactions
+  required bytes signature = 5;     // the author's signature over the batch digest
+  optional bool fetched = 6;        // sent in reply to TMGetTxBatches
+}
+
+// A validator holds the batch with this digest.
+message TMBatchAck {
+  required bytes digest = 1;
+  required bytes validatorKey = 2;  // the acknowledging validator's signing public key
+  required bytes signature = 3;     // signature over the acknowledgement digest
+}
+
+// Asks a peer for the batches with these digests.
+message TMGetTxBatches {
+  repeated bytes digests = 1;
 }

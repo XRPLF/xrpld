@@ -81,6 +81,12 @@ protocolMessageName(int type)
             return "have_transactions";
         case protocol::mtTRANSACTIONS:
             return "transactions";
+        case protocol::mtTX_BATCH:
+            return "tx_batch";
+        case protocol::mtBATCH_ACK:
+            return "batch_ack";
+        case protocol::mtGET_TX_BATCHES:
+            return "get_tx_batches";
         case protocol::mtSQUELCH:
             return "squelch";
         case protocol::mtPROOF_PATH_REQ:
@@ -436,6 +442,15 @@ invokeProtocolMessage(Buffers const& buffers, Handler& handler, std::size_t& hin
             break;
         case protocol::mtTRANSACTIONS:
             success = detail::invoke<protocol::TMTransactions>(*header, buffers, handler);
+            break;
+        case protocol::mtTX_BATCH:
+            success = detail::invoke<protocol::TMTxBatch>(*header, buffers, handler);
+            break;
+        case protocol::mtBATCH_ACK:
+            success = detail::invoke<protocol::TMBatchAck>(*header, buffers, handler);
+            break;
+        case protocol::mtGET_TX_BATCHES:
+            success = detail::invoke<protocol::TMGetTxBatches>(*header, buffers, handler);
             break;
         case protocol::mtSQUELCH:
             success = detail::invoke<protocol::TMSquelch>(*header, buffers, handler);

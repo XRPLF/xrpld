@@ -1,0 +1,210 @@
+#pragma once
+
+#include <xrpl/basics/Buffer.h>
+#include <xrpl/basics/UnorderedContainers.h>
+#include <xrpl/basics/base_uint.h>
+#include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/PublicKey.h>
+#include <xrpl/protocol/STTx.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace xrpl {
+
+/**
+ * Ledgers after its sealing ledger that a batch's unresolved transactions stay in positions.
+ */
+inline constexpr LedgerIndex kTxBatchHoldLedgers = 5;
+
+/**
+ * The digest a batch author signs: the author key, batch sequence, sealing ledger and the IDs of
+ * the batch's transactions in order.
+ */
+uint256
+txBatchDigest(
+    PublicKey const& author,
+    std::uint64_t seq,
+    LedgerIndex ledgerSeq,
+    std::span<uint256 const> txIds);
+
+/**
+ * The digest a validator signs to acknowledge that it holds the batch `batchDigest`.
+ */
+uint256
+txBatchAckDigest(uint256 const& batchDigest);
+
+/**
+ * Transactions one validator admitted, sealed and signed as one batch.
+ */
+struct TxBatch
+{
+    explicit TxBatch(PublicKey const& authorKey) : author(authorKey)
+    {
+    }
+
+    uint256 digest;
+    /**
+     * The author's validator signing key.
+     */
+    PublicKey author;
+    std::uint64_t seq = 0;
+    /**
+     * The author's open ledger sequence when it sealed the batch.
+     */
+    LedgerIndex ledgerSeq = 0;
+    /**
+     * Every transaction the digest covers, in order.
+     */
+    std::vector<std::shared_ptr<STTx const>> txs;
+    /**
+     * Transactions of `txs` that failed this node's preflight; left out of positions.
+     */
+    HashSet<uint256> excluded;
+    Buffer signature;
+};
+
+/**
+ * Batches this node holds or has seen acknowledged, their acknowledgements and certification,
+ * and which of their transactions a ledger has resolved.
+ *
+ * A batch is certified once `certifyAcks` distinct validators acknowledged it, the author's own
+ * acknowledgement included. Thread safe.
+ */
+class TxBatchStore
+{
+public:
+    using PeerId = std::uint32_t;
+    using Clock = std::chrono::steady_clock;
+
+    enum class Claim : std::uint8_t {
+        New,           ///< first digest seen for this author and sequence
+        Same,          ///< the digest already claimed for this author and sequence
+        Equivocation,  ///< a different digest was claimed for this author and sequence
+    };
+
+    enum class Added : std::uint8_t {
+        New,        ///< stored
+        Duplicate,  ///< already held
+        Stale,      ///< sealed too long before the last built ledger to enter a position
+    };
+
+    explicit TxBatchStore(std::size_t certifyAcks);
+
+    void
+    setCertifyAcks(std::size_t certifyAcks);
+
+    [[nodiscard]] std::size_t
+    certifyAcks() const;
+
+    /**
+     * Record that `authorMaster` signed `digest` as its batch `seq`.
+     */
+    Claim
+    claim(PublicKey const& authorMaster, std::uint64_t seq, uint256 const& digest);
+
+    /**
+     * Hold a batch whose author signature and transactions were checked.
+     */
+    Added
+    add(std::shared_ptr<TxBatch const> batch, Clock::time_point now);
+
+    /**
+     * Record that `validator` (a master key) holds `digest`, as told by peer `from`.
+     *
+     * @return true when this acknowledgement certified the batch
+     */
+    bool
+    addAck(
+        uint256 const& digest,
+        PublicKey const& validator,
+        std::optional<PeerId> from,
+        Clock::time_point now);
+
+    [[nodiscard]] bool
+    held(uint256 const& digest) const;
+
+    [[nodiscard]] bool
+    certified(uint256 const& digest) const;
+
+    [[nodiscard]] std::shared_ptr<TxBatch const>
+    get(uint256 const& digest) const;
+
+    /**
+     * Certified batches this node does not hold and has not asked for within `retry`, each with
+     * the peers that told it of the batch; each returned batch is marked asked at `now`.
+     */
+    std::vector<std::pair<uint256, std::vector<PeerId>>>
+    toFetch(Clock::time_point now, Clock::duration retry);
+
+    /**
+     * Whether to ask for `digest` now: certified, not held and not asked within `retry`; if so it
+     * is marked asked at `now`.
+     */
+    bool
+    ask(uint256 const& digest, Clock::time_point now, Clock::duration retry);
+
+    /**
+     * Call `f` once for each unresolved transaction of the certified batches this node holds that
+     * were sealed before ledger `closingSeq` opened.
+     */
+    void
+    forEachPositionTx(
+        LedgerIndex closingSeq,
+        std::function<void(std::shared_ptr<STTx const> const&)> const& f) const;
+
+    /**
+     * @return true when `txId` is in a batch this node holds and no ledger has resolved it
+     */
+    [[nodiscard]] bool
+    pending(uint256 const& txId) const;
+
+    /**
+     * After building ledger `builtSeq`, drop `txIds` (applied or failed for good) from later
+     * positions, and the batches sealed more than kTxBatchHoldLedgers before it.
+     */
+    void
+    resolve(LedgerIndex builtSeq, std::span<uint256 const> txIds, Clock::time_point now);
+
+    /**
+     * @return the batches held
+     */
+    [[nodiscard]] std::size_t
+    heldCount() const;
+
+private:
+    struct Entry
+    {
+        std::shared_ptr<TxBatch const> batch;
+        std::set<PublicKey> acks;
+        std::vector<PeerId> sources;
+        Clock::time_point created;
+        std::optional<Clock::time_point> asked;
+        bool certified = false;
+    };
+
+    bool
+    certifiedLocked(Entry const& e) const;
+
+    mutable std::mutex mutex_;
+    std::size_t certifyAcks_;
+    HashMap<uint256, Entry> entries_;
+    std::map<std::pair<PublicKey, std::uint64_t>, uint256> claims_;
+    // Transactions a built ledger resolved, by the sequence of that ledger.
+    HashMap<uint256, LedgerIndex> resolved_;
+    // Held batches that carry each transaction.
+    HashMap<uint256, std::size_t> txRefs_;
+    LedgerIndex lastBuilt_ = 0;
+};
+
+}  // namespace xrpl

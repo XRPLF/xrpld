@@ -84,7 +84,8 @@ makeFeaturesRequestHeader(
     bool comprEnabled,
     bool ledgerReplayEnabled,
     bool txReduceRelayEnabled,
-    bool vpReduceRelayEnabled)
+    bool vpReduceRelayEnabled,
+    bool txBatchEnabled)
 {
     std::stringstream str;
     if (comprEnabled)
@@ -95,6 +96,8 @@ makeFeaturesRequestHeader(
         str << kFeatureTxrr << "=1" << kDelimFeature;
     if (vpReduceRelayEnabled)
         str << kFeatureVprr << "=1" << kDelimFeature;
+    if (txBatchEnabled)
+        str << kFeatureTxBatch << "=1" << kDelimFeature;
     return str.str();
 }
 
@@ -104,7 +107,8 @@ makeFeaturesResponseHeader(
     bool comprEnabled,
     bool ledgerReplayEnabled,
     bool txReduceRelayEnabled,
-    bool vpReduceRelayEnabled)
+    bool vpReduceRelayEnabled,
+    bool txBatchEnabled)
 {
     std::stringstream str;
     if (comprEnabled && isFeatureValue(headers, kFeatureCompr, "lz4"))
@@ -115,6 +119,8 @@ makeFeaturesResponseHeader(
         str << kFeatureTxrr << "=1" << kDelimFeature;
     if (vpReduceRelayEnabled && featureEnabled(headers, kFeatureVprr))
         str << kFeatureVprr << "=1" << kDelimFeature;
+    if (txBatchEnabled && featureEnabled(headers, kFeatureTxBatch))
+        str << kFeatureTxBatch << "=1" << kDelimFeature;
     return str.str();
 }
 
@@ -368,7 +374,8 @@ makeRequest(
     bool comprEnabled,
     bool ledgerReplayEnabled,
     bool txReduceRelayEnabled,
-    bool vpReduceRelayEnabled) -> RequestType
+    bool vpReduceRelayEnabled,
+    bool txBatchEnabled) -> RequestType
 {
     RequestType m;
     m.method(boost::beast::http::verb::get);
@@ -382,7 +389,11 @@ makeRequest(
     m.insert(
         "X-Protocol-Ctl",
         makeFeaturesRequestHeader(
-            comprEnabled, ledgerReplayEnabled, txReduceRelayEnabled, vpReduceRelayEnabled));
+            comprEnabled,
+            ledgerReplayEnabled,
+            txReduceRelayEnabled,
+            vpReduceRelayEnabled,
+            txBatchEnabled));
     return m;
 }
 
@@ -412,7 +423,8 @@ makeResponse(
             app.config().compression,
             app.config().ledgerReplay,
             app.config().txReduceRelayEnable,
-            app.config().vpReduceRelayBaseSquelchEnable));
+            app.config().vpReduceRelayBaseSquelchEnable,
+            app.config().txBatchEnable));
 
     buildHandshake(resp, sharedValue, networkID, publicIp, remoteIp, app);
 

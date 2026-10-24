@@ -32,6 +32,8 @@ class context;
 
 namespace xrpl {
 
+class TxBatches;
+
 /**
  * Manages the set of connected peers.
  */
@@ -224,6 +226,12 @@ public:
     incPeerDisconnectCharges() = 0;
     [[nodiscard]] virtual std::uint64_t
     getPeerDisconnectCharges() const = 0;
+
+    /**
+     * @return The transaction batch feature: batch store, sealing and routing.
+     */
+    virtual TxBatches&
+    txBatches() = 0;
 
     /**
      * @return The totals of the peer transaction receive path behind the Perf `peertx` line.

@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -176,8 +177,33 @@ public:
         return currentFeeCharge();
     }
 
+    /**
+     * Records each charge applied off the I/O path, then applies it.
+     */
+    void
+    charge(resource::Charge const& fee, std::string const& context) override
+    {
+        {
+            std::scoped_lock const lock(chargesMutex_);
+            charges_.push_back(fee);
+        }
+        PeerImp::charge(fee, context);
+    }
+
+    /**
+     * @return Every charge passed to `charge()`, in order.
+     */
+    std::vector<resource::Charge>
+    charges() const
+    {
+        std::scoped_lock const lock(chargesMutex_);
+        return charges_;
+    }
+
 private:
     std::vector<std::shared_ptr<Message>> sent_;
+    mutable std::mutex chargesMutex_;
+    std::vector<resource::Charge> charges_;
 };
 
 /**

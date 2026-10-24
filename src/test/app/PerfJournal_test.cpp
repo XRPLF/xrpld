@@ -12,6 +12,8 @@
 #include <xrpld/app/misc/TxQ.h>
 #include <xrpld/core/Config.h>
 #include <xrpld/overlay/Message.h>
+#include <xrpld/overlay/Overlay.h>
+#include <xrpld/overlay/TxBatches.h>
 
 #include <xrpl/basics/Log.h>
 #include <xrpl/beast/unit_test/suite.h>
@@ -348,12 +350,12 @@ class PerfJournal_test : public beast::unit_test::Suite
             std::map<std::string, std::uint64_t> expected;
         };
         std::vector<Step> const steps{
-            {"applied", {{"res_ok", 1}, {"local", 1}}},
-            {"pre_seq", {{"res_preseq", 1}, {"local", 1}}},
-            {"past_seq", {{"res_pastseq", 1}, {"local", 1}}},
-            {"malformed", {{"res_other", 1}, {"local", 1}}},
-            {"low fee", {{"res_tel", 1}, {"local", 1}}},
-            {"queued", {{"res_queued", 1}, {"local", 1}}},
+            {.name = "applied", .expected = {{"res_ok", 1}, {"local", 1}}},
+            {.name = "pre_seq", .expected = {{"res_preseq", 1}, {"local", 1}}},
+            {.name = "past_seq", .expected = {{"res_pastseq", 1}, {"local", 1}}},
+            {.name = "malformed", .expected = {{"res_other", 1}, {"local", 1}}},
+            {.name = "low fee", .expected = {{"res_tel", 1}, {"local", 1}}},
+            {.name = "queued", .expected = {{"res_queued", 1}, {"local", 1}}},
         };
         clearLines();
         (*env)(pay(alice, bob, XRP(1)));
@@ -706,6 +708,73 @@ class PerfJournal_test : public beast::unit_test::Suite
         }
     }
 
+    void
+    testTxBatches()
+    {
+        testcase("txbatches on close counts sealed batches, acknowledgements and certification");
+        using namespace jtx;
+        auto cfg = envconfig(validator, "");
+        cfg->txBatchEnable = true;
+        auto env = makeEnv(std::move(cfg));
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env->fund(XRP(10'000), alice, bob);
+        env->close();
+        auto& batches = env->app().getOverlay().txBatches();
+        batches.tick();
+        env->app().getJobQueue().rendezvous();
+        env->close();
+
+        clearLines();
+        batches.admit(env->jt(pay(alice, bob, XRP(1))).stx);
+        batches.admit(env->jt(pay(bob, alice, XRP(1))).stx);
+        batches.tick();
+        env->app().getJobQueue().rendezvous();
+        env->close();
+        std::vector<std::string> const keys{
+            "seq",
+            "sealed",
+            "sealed_txs",
+            "size_max",
+            "received",
+            "received_txs",
+            "acks_sent",
+            "acks_recv",
+            "certified",
+            "asked",
+            "fetched",
+            "rejected",
+            "excluded",
+            "held",
+            "certify_acks"};
+        auto lines = events("txbatches");
+        if (BEAST_EXPECT(lines.size() == 1) && BEAST_EXPECT(hasCounts(lines.front(), keys)))
+        {
+            auto const& f = lines.front();
+            auto const n = [&f](std::string const& k) { return std::stoull(f.at(k)); };
+            BEAST_EXPECT(f.at("seq") == std::to_string(env->closed()->seq()));
+            BEAST_EXPECT(n("sealed") == 1);
+            BEAST_EXPECT(n("sealed_txs") == 2);
+            BEAST_EXPECT(n("size_max") == 2);
+            BEAST_EXPECT(n("received") == 0);
+            BEAST_EXPECT(n("held") >= 1);
+            // n - q + 1 for a UNL of this one validator.
+            BEAST_EXPECT(n("certify_acks") == 1);
+        }
+
+        // The next close carries only what happened after the previous line.
+        clearLines();
+        env->close();
+        lines = events("txbatches");
+        if (BEAST_EXPECT(lines.size() == 1) && BEAST_EXPECT(hasCounts(lines.front(), keys)))
+            BEAST_EXPECT(lines.front().at("sealed") == "0");
+
+        // A server without the feature writes no txbatches line.
+        auto plain = makeEnv();
+        plain->close();
+        BEAST_EXPECT(events("txbatches").empty());
+    }
+
 public:
     void
     run() override
@@ -718,6 +787,7 @@ public:
         testClose();
         testCloseTimes();
         testPeerTx();
+        testTxBatches();
     }
 };
 

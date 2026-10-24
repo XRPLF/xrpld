@@ -7,6 +7,7 @@
 #include <xrpld/overlay/Peer.h>
 #include <xrpld/overlay/PeerTxStats.h>
 #include <xrpld/overlay/Slot.h>
+#include <xrpld/overlay/TxBatches.h>
 #include <xrpld/overlay/detail/Handshake.h>
 #include <xrpld/overlay/detail/TrafficCount.h>
 #include <xrpld/overlay/detail/TxMetrics.h>
@@ -131,6 +132,7 @@ private:
     std::atomic<uint64_t> peerDisconnects_{0};
     std::atomic<uint64_t> peerDisconnectsCharges_{0};
     PeerTxStats peerTxStats_;
+    std::shared_ptr<TxBatches> txBatches_;
 
     reduce_relay::Slots<UptimeClock> slots_;
 
@@ -354,6 +356,12 @@ public:
 
     void
     reportOutboundTraffic(TrafficCount::Category cat, int bytes);
+
+    TxBatches&
+    txBatches() override
+    {
+        return *txBatches_;
+    }
 
     PeerTxStats&
     peerTxStats() override

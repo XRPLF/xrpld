@@ -271,7 +271,8 @@ ConnectAttempt::onHandshake(ErrorCode ec)
         app_.config().compression,
         app_.config().ledgerReplay,
         app_.config().txReduceRelayEnable,
-        app_.config().vpReduceRelayBaseSquelchEnable);
+        app_.config().vpReduceRelayBaseSquelchEnable,
+        app_.config().txBatchEnable);
 
     buildHandshake(
         req_,
