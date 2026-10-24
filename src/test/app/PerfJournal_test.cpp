@@ -246,8 +246,9 @@ class PerfJournal_test : public beast::unit_test::Suite
         testcase("thread CPU clock");
         auto const start = perf::threadCpuNow();
         auto const wallStart = std::chrono::steady_clock::now();
-        auto spin = std::chrono::steady_clock::now();
-        while (std::chrono::steady_clock::now() - spin < std::chrono::milliseconds(20))
+        // Spin until 10 ms of thread CPU, capped at 2 s of wall so a dead clock still fails.
+        while (perf::elapsedCpuUs(start) < 10'000 &&
+               std::chrono::steady_clock::now() - wallStart < std::chrono::seconds(2))
         {
         }
         auto const cpu = perf::elapsedCpuUs(start);
