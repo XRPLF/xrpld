@@ -98,7 +98,7 @@ struct ConsensusParms
      * proposers already closed it. Close times and validation sign times have
      * one second resolution and the signer and effCloseTime advance each by at
      * least one second per ledger, so ledgers cannot close faster than one per
-     * second. Not const so simulations can test sub-second cadence.
+     * second.
      */
     std::chrono::milliseconds ledgerMinOpen = std::chrono::seconds{1};
 
