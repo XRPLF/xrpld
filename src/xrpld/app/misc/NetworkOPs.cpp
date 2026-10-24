@@ -1890,6 +1890,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
     {
         bool changed = false;
         std::int64_t modifyUs = 0;
+        std::int64_t modifyCpuUs = 0;
         // Time modify spent on entries that did not apply, for the Perf txbatch line.
         std::chrono::steady_clock::duration modifyFailTime{};
         // Sequence of the open view this batch applied to; OpenLedger::accept may
@@ -1897,6 +1898,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
         LedgerIndex appliedSeq = 0;
         {
             auto const modifyStart = std::chrono::steady_clock::now();
+            auto const modifyCpuStart = perf::threadCpuNow();
             registry_.get().getOpenLedger().modify([&](OpenView& view, beast::Journal j) {
                 appliedSeq = view.seq();
                 auto entryStart = std::chrono::steady_clock::now();
@@ -1931,11 +1933,13 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 return changed;
             });
             modifyUs = perf::elapsedUs(modifyStart);
+            modifyCpuUs = perf::elapsedCpuUs(modifyCpuStart);
         }
         if (changed)
             reportFeeChange();
 
         auto const postStart = std::chrono::steady_clock::now();
+        auto const postCpuStart = perf::threadCpuNow();
         // Parts of the post loop for the Perf txbatch line, summed over the batch.
         std::chrono::steady_clock::duration headTime{};
         std::chrono::steady_clock::duration pubTime{};
@@ -2211,6 +2215,8 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
         JLOG(perfJournal_.info()) << "txbatch n=" << transactions.size() << " applied=" << count.ok
                                   << " modify_us=" << modifyUs
                                   << " post_us=" << perf::elapsedUs(postStart)
+                                  << " modify_cpu_us=" << modifyCpuUs
+                                  << " post_cpu_us=" << perf::elapsedCpuUs(postCpuStart)
                                   << " post_head_us=" << us(headTime) << " pub_us=" << us(pubTime)
                                   << " pop_wait_us=" << us(popTimes.wait)
                                   << " pop_us=" << us(popTimes.held)

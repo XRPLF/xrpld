@@ -197,6 +197,17 @@ class PerfJournal_test : public beast::unit_test::Suite
         BEAST_EXPECT(sum <= std::stoull(f.at("post_us")));
     }
 
+    // A thread CPU time is present and, a thread never running longer than the wall clock, fits in
+    // its wall time within the clock granularity.
+    void
+    expectCpuFits(Fields const& f, std::string const& cpu, std::string const& wall)
+    {
+        constexpr std::uint64_t slack = 200;
+        if (!BEAST_EXPECT(hasCounts(f, {cpu, wall})))
+            return;
+        BEAST_EXPECTS(std::stoull(f.at(cpu)) <= std::stoull(f.at(wall)) + slack, cpu);
+    }
+
     // The txbatch line's result and origin counts: each listed key as given, every other 0; the
     // result classes partition n and modify_fail_us fits in modify_us.
     void
@@ -230,6 +241,26 @@ class PerfJournal_test : public beast::unit_test::Suite
     }
 
     void
+    testThreadCpuClock()
+    {
+        testcase("thread CPU clock");
+        auto const start = perf::threadCpuNow();
+        auto const wallStart = std::chrono::steady_clock::now();
+        auto spin = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - spin < std::chrono::milliseconds(20))
+        {
+        }
+        auto const cpu = perf::elapsedCpuUs(start);
+        auto const wall = perf::elapsedUs(wallStart);
+        BEAST_EXPECT(cpu >= 10'000);
+        BEAST_EXPECT(cpu <= wall + 200);
+        // Sleeping spends wall time and almost no CPU time.
+        auto const sleepStart = perf::threadCpuNow();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        BEAST_EXPECT(perf::elapsedCpuUs(sleepStart) < 10'000);
+    }
+
+    void
     testRpcStartup()
     {
         testcase("rpc_startup enables Perf at info");
@@ -259,6 +290,8 @@ class PerfJournal_test : public beast::unit_test::Suite
         {
             auto const& f = batches.front();
             BEAST_EXPECT(hasCounts(f, {"n", "applied", "modify_us", "post_us", "open_txs"}));
+            expectCpuFits(f, "modify_cpu_us", "modify_us");
+            expectCpuFits(f, "post_cpu_us", "post_us");
             BEAST_EXPECT(!f.contains("lock_us"));
             BEAST_EXPECT(f.at("n") == "1");
             BEAST_EXPECT(f.at("applied") == "1");
@@ -490,6 +523,7 @@ class PerfJournal_test : public beast::unit_test::Suite
                  "total_us"}));
             BEAST_EXPECT(fl.at("seq") == seq);
             BEAST_EXPECT(fl.at("txs") == "3");
+            expectCpuFits(fl, "cpu_us", "total_us");
             // The three steps run inside the build, so together they fit in build_us.
             if (hasCounts(fl, {"accum_apply_us", "flush_us", "txq_us", "build_us"}))
             {
@@ -710,6 +744,7 @@ public:
     void
     run() override
     {
+        testThreadCpuClock();
         testRpcStartup();
         testSubmit();
         testSubmitPopsHeld();

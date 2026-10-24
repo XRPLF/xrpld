@@ -511,6 +511,7 @@ RCLConsensus::Adaptor::doAccept(
 {
     using SteadyClock = std::chrono::steady_clock;
     auto const start = SteadyClock::now();
+    auto const cpuStart = perf::threadCpuNow();
     prevProposers_ = result.proposers;
     prevRoundTime_ = result.roundTime.read();
 
@@ -813,8 +814,8 @@ RCLConsensus::Adaptor::doAccept(
                         << " disputes_us=" << disputesUs
                         << " round_ms=" << result.roundTime.read().count() << " lock_us=" << lockUs
                         << " openledger_us=" << openLedgerUs << " feechange_us=" << feeChangeUs
-                        << " switchlcl_us=" << switchLclUs
-                        << " total_us=" << perf::elapsedUs(start);
+                        << " switchlcl_us=" << switchLclUs << " total_us=" << perf::elapsedUs(start)
+                        << " cpu_us=" << perf::elapsedCpuUs(cpuStart);
 }
 
 void

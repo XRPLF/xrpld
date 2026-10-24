@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -178,6 +179,32 @@ elapsedUs(std::chrono::steady_clock::time_point start)
     return std::chrono::duration_cast<std::chrono::microseconds>(
                std::chrono::steady_clock::now() - start)
         .count();
+}
+
+/**
+ * CPU time consumed so far by the calling thread, from CLOCK_THREAD_CPUTIME_ID; zero where the
+ * platform has no per-thread CPU clock.
+ */
+inline std::chrono::nanoseconds
+threadCpuNow()
+{
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+        return std::chrono::nanoseconds::zero();
+    return std::chrono::seconds(ts.tv_sec) + std::chrono::nanoseconds(ts.tv_nsec);
+#else
+    return std::chrono::nanoseconds::zero();
+#endif
+}
+
+/**
+ * Microseconds of CPU time the calling thread consumed since `start` from threadCpuNow().
+ */
+inline std::int64_t
+elapsedCpuUs(std::chrono::nanoseconds start)
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(threadCpuNow() - start).count();
 }
 
 template <typename Func, class Rep, class Period>
