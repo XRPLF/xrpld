@@ -96,14 +96,14 @@ struct FeeSetup
     }
 };
 
+// The most transactions one TMTxBatch may carry.
+inline constexpr std::size_t kTxBatchMaxTxs = 2000;
+
 //  This entire derived class is deprecated.
 //  For new config information use the style implied
 //  in the base class. For existing config information
 //  try to refactor code to use the new style.
 //
-// The most transactions one TMTxBatch may carry.
-inline constexpr std::size_t kTxBatchMaxTxs = 2000;
-
 class Config : public BasicConfig
 {
 public:
