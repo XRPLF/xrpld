@@ -410,7 +410,7 @@ private:
     }
 
     template <class Bound>
-    ConstIterator
+    [[nodiscard]] ConstIterator
     bound(Key const& key, Bound const& inMap) const
     {
         auto const index = shardOf(key);
