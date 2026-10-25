@@ -29,17 +29,17 @@ namespace xrpl {
  * `Key` must be a byte sequence of at least two bytes (`data()`, `size()`)
  * whose `operator<` is lexicographic on unsigned bytes, as `BaseUInt` is. Then
  * every key of shard i sorts before every key of shard i + 1, so iteration,
- * `find`, `lower_bound` and `upper_bound` give the results and the order of a
+ * `find`, `lowerBound` and `upperBound` give the results and the order of a
  * single `std::map` holding the same keys.
  *
  * Thread safety: copies that share storage may be used from different threads
  * at once, any number of readers per copy or one writer per copy, because a
  * write never changes a map or table that another copy can reach.
  *
- * Iterators: a `const_iterator` stays valid while the copy it came from lives,
+ * Iterators: a `ConstIterator` stays valid while the copy it came from lives,
  * its element is not erased and that copy is not split, and keeps walking the
- * map or shard it is in even if that copy later clones it. The `iterator`
- * returned by `try_emplace` and `insert_or_assign` gives write access to one
+ * map or shard it is in even if that copy later clones it. The `Iterator`
+ * returned by `tryEmplace` and `insertOrAssign` gives write access to one
  * element until the next write to the map or a copy of it, and cannot be
  * advanced.
  */
@@ -53,7 +53,7 @@ public:
     using mapped_type = T;
     using value_type = std::pair<Key const, T>;
     using size_type = std::size_t;
-    using shard_type = std::map<Key, T, std::less<>>;
+    using ShardType = std::map<Key, T, std::less<>>;
 
     static constexpr std::size_t kShardCount = std::size_t{1} << ShardBits;
 
@@ -65,11 +65,11 @@ private:
     {
         // Bit i set means shard i holds at least one key.
         std::array<std::uint64_t, kWords> occupied{};
-        std::array<std::shared_ptr<shard_type>, kShardCount> shards{};
+        std::array<std::shared_ptr<ShardType>, kShardCount> shards{};
     };
 
     // Every key while the map is not split; null once it is, or when empty.
-    std::shared_ptr<shard_type> whole_;
+    std::shared_ptr<ShardType> whole_;
     // The shards once the map is split.
     std::shared_ptr<Table> table_;
     size_type size_ = 0;
@@ -89,7 +89,7 @@ private:
     }
 
 public:
-    class const_iterator
+    class ConstIterator
     {
     public:
         using iterator_category = std::forward_iterator_tag;
@@ -98,7 +98,7 @@ public:
         using pointer = value_type const*;
         using reference = value_type const&;
 
-        const_iterator() = default;
+        ConstIterator() = default;
 
         reference
         operator*() const
@@ -112,7 +112,7 @@ public:
             return &*it_;
         }
 
-        const_iterator&
+        ConstIterator&
         operator++()
         {
             ++it_;
@@ -121,7 +121,7 @@ public:
             return *this;
         }
 
-        const_iterator
+        ConstIterator
         operator++(int)
         {
             auto const result = *this;
@@ -130,7 +130,7 @@ public:
         }
 
         friend bool
-        operator==(const_iterator const& lhs, const_iterator const& rhs)
+        operator==(ConstIterator const& lhs, ConstIterator const& rhs)
         {
             return lhs.index_ == rhs.index_ && (lhs.index_ == kShardCount || lhs.it_ == rhs.it_);
         }
@@ -141,22 +141,22 @@ public:
         // Null while walking a map that is not split.
         Table const* table_ = nullptr;
         std::size_t index_ = kShardCount;
-        typename shard_type::const_iterator it_{};
+        ShardType::const_iterator it_{};
         // End of the map or shard being walked, kept so a later clone of it
         // does not end the walk early or late.
-        typename shard_type::const_iterator end_{};
+        ShardType::const_iterator end_{};
 
-        const_iterator(
+        ConstIterator(
             Table const* table,
             std::size_t index,
-            typename shard_type::const_iterator it,
-            typename shard_type::const_iterator end)
+            ShardType::const_iterator it,
+            ShardType::const_iterator end)
             : table_(table), index_(index), it_(it), end_(end)
         {
         }
 
         // Positions on the first key of the first occupied shard at or after `from`.
-        const_iterator(Table const* table, std::size_t from) : table_(table)
+        ConstIterator(Table const* table, std::size_t from) : table_(table)
         {
             seek(from);
         }
@@ -176,7 +176,7 @@ public:
     /**
      * Write access to one element; it cannot be advanced.
      */
-    class iterator
+    class Iterator
     {
     public:
         value_type&
@@ -195,9 +195,9 @@ public:
         friend class ShardedCowMap;
 
         std::size_t index_;
-        typename shard_type::iterator it_;
+        ShardType::iterator it_;
 
-        iterator(std::size_t index, typename shard_type::iterator it) : index_(index), it_(it)
+        Iterator(std::size_t index, ShardType::iterator it) : index_(index), it_(it)
         {
         }
     };
@@ -253,7 +253,7 @@ public:
      * The shard map at `index`, or nullptr if the map is not split or that
      * shard was never written or was emptied.
      */
-    [[nodiscard]] shard_type const*
+    [[nodiscard]] ShardType const*
     shard(std::size_t index) const
     {
         return table_ ? table_->shards[index].get() : nullptr;
@@ -271,35 +271,35 @@ public:
         return size_ == 0;
     }
 
-    [[nodiscard]] const_iterator
+    [[nodiscard]] ConstIterator
     begin() const
     {
         if (table_)
-            return const_iterator(table_.get(), 0);
+            return ConstIterator(table_.get(), 0);
         if (whole_ && !whole_->empty())
-            return const_iterator(nullptr, 0, whole_->begin(), whole_->end());
+            return ConstIterator(nullptr, 0, whole_->begin(), whole_->end());
         return end();
     }
 
-    [[nodiscard]] const_iterator
+    [[nodiscard]] ConstIterator
     end() const
     {
-        return const_iterator();
+        return ConstIterator();
     }
 
-    [[nodiscard]] const_iterator
+    [[nodiscard]] ConstIterator
     cbegin() const
     {
         return begin();
     }
 
-    [[nodiscard]] const_iterator
+    [[nodiscard]] ConstIterator
     cend() const
     {
         return end();
     }
 
-    [[nodiscard]] const_iterator
+    [[nodiscard]] ConstIterator
     find(Key const& key) const
     {
         auto const index = shardOf(key);
@@ -309,7 +309,7 @@ public:
         auto const it = map->find(key);
         if (it == map->end())
             return end();
-        return const_iterator(table_.get(), walkIndex(index), it, map->end());
+        return ConstIterator(table_.get(), walkIndex(index), it, map->end());
     }
 
     [[nodiscard]] bool
@@ -319,43 +319,43 @@ public:
         return map != nullptr && map->contains(key);
     }
 
-    [[nodiscard]] const_iterator
-    lower_bound(Key const& key) const
+    [[nodiscard]] ConstIterator
+    lowerBound(Key const& key) const
     {
-        return bound(key, [&key](shard_type const& map) { return map.lower_bound(key); });
+        return bound(key, [&key](ShardType const& map) { return map.lower_bound(key); });
     }
 
-    [[nodiscard]] const_iterator
-    upper_bound(Key const& key) const
+    [[nodiscard]] ConstIterator
+    upperBound(Key const& key) const
     {
-        return bound(key, [&key](shard_type const& map) { return map.upper_bound(key); });
+        return bound(key, [&key](ShardType const& map) { return map.upper_bound(key); });
     }
 
     /**
      * Inserts `key` with a value built from `args` unless `key` is present.
      */
     template <class... Args>
-    std::pair<iterator, bool>
-    try_emplace(Key const& key, Args&&... args)
+    std::pair<Iterator, bool>
+    tryEmplace(Key const& key, Args&&... args)
     {
         auto const index = shardOf(key);
         auto& map = writableForInsert(index);
         auto const [it, inserted] = map.try_emplace(key, std::forward<Args>(args)...);
         if (inserted)
             added(index);
-        return {iterator(index, it), inserted};
+        return {Iterator(index, it), inserted};
     }
 
     template <class M>
-    std::pair<iterator, bool>
-    insert_or_assign(Key const& key, M&& value)
+    std::pair<Iterator, bool>
+    insertOrAssign(Key const& key, M&& value)
     {
         auto const index = shardOf(key);
         auto& map = writableForInsert(index);
         auto const [it, inserted] = map.insert_or_assign(key, std::forward<M>(value));
         if (inserted)
             added(index);
-        return {iterator(index, it), inserted};
+        return {Iterator(index, it), inserted};
     }
 
     /**
@@ -373,7 +373,7 @@ public:
     }
 
     void
-    erase(iterator pos)
+    erase(Iterator pos)
     {
         auto const index = pos.index_;
         if (!owns(index))
@@ -388,7 +388,7 @@ public:
     }
 
 private:
-    // The index a const_iterator records: the shard once split, else 0 as begin() gives.
+    // The index a ConstIterator records: the shard once split, else 0 as begin() gives.
     [[nodiscard]] std::size_t
     walkIndex(std::size_t index) const
     {
@@ -396,21 +396,21 @@ private:
     }
 
     // The map holding keys of shard `index`, or nullptr if there is none.
-    [[nodiscard]] shard_type const*
+    [[nodiscard]] ShardType const*
     mapFor(std::size_t index) const
     {
         return table_ ? table_->shards[index].get() : whole_.get();
     }
 
     // The pointer holding keys of shard `index`.
-    std::shared_ptr<shard_type>&
+    std::shared_ptr<ShardType>&
     slot(std::size_t index)
     {
         return table_ ? table_->shards[index] : whole_;
     }
 
     template <class Bound>
-    const_iterator
+    ConstIterator
     bound(Key const& key, Bound const& inMap) const
     {
         auto const index = shardOf(key);
@@ -418,9 +418,9 @@ private:
         {
             auto const it = inMap(*map);
             if (it != map->end())
-                return const_iterator(table_.get(), walkIndex(index), it, map->end());
+                return ConstIterator(table_.get(), walkIndex(index), it, map->end());
         }
-        return const_iterator(table_.get(), index + 1);
+        return ConstIterator(table_.get(), index + 1);
     }
 
     // True when no other copy can reach the table or the map holding shard `index`.
@@ -438,7 +438,7 @@ private:
     }
 
     // The map for shard `index`, splitting first if one more key would pass SplitSize.
-    shard_type&
+    ShardType&
     writableForInsert(std::size_t index)
     {
         if (!table_ && size_ >= SplitSize)
@@ -446,7 +446,7 @@ private:
         return writable(index);
     }
 
-    shard_type&
+    ShardType&
     writable(std::size_t index)
     {
         if (table_ && table_.use_count() != 1)
@@ -454,11 +454,11 @@ private:
         auto& map = slot(index);
         if (!map)
         {
-            map = std::make_shared<shard_type>();
+            map = std::make_shared<ShardType>();
         }
         else if (map.use_count() != 1)
         {
-            map = std::make_shared<shard_type>(*map);
+            map = std::make_shared<ShardType>(*map);
         }
         // Orders the last co-owner's reads, released with its count, before our writes.
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -470,11 +470,11 @@ private:
     split()
     {
         auto table = std::make_shared<Table>();
-        auto place = [&table](std::size_t index) -> shard_type& {
+        auto place = [&table](std::size_t index) -> ShardType& {
             auto& shard = table->shards[index];
             if (!shard)
             {
-                shard = std::make_shared<shard_type>();
+                shard = std::make_shared<ShardType>();
                 table->occupied[index / kWordBits] |= std::uint64_t{1} << (index % kWordBits);
             }
             return *shard;

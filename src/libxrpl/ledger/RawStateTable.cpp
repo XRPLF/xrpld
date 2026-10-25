@@ -23,15 +23,15 @@ private:
     ReadView::SlesType::Iterator iter0_;
     ReadView::SlesType::Iterator end0_;
     SLE::const_pointer sle1_;
-    ItemsT::const_iterator iter1_;
-    ItemsT::const_iterator end1_;
+    ItemsT::ConstIterator iter1_;
+    ItemsT::ConstIterator end1_;
 
 public:
     SlesIterImpl(SlesIterImpl const&) = default;
 
     SlesIterImpl(
-        ItemsT::const_iterator iter1,
-        ItemsT::const_iterator end1,
+        ItemsT::ConstIterator iter1,
+        ItemsT::ConstIterator end1,
         ReadView::SlesType::Iterator iter0,
         ReadView::SlesType::Iterator end0)
         : iter0_(std::move(iter0)), end0_(std::move(end0)), iter1_(iter1), end1_(end1)
@@ -211,7 +211,7 @@ RawStateTable::succ(ReadView const& base, key_type const& key, std::optional<key
     const -> std::optional<key_type>
 {
     std::optional<key_type> next = key;
-    ItemsT::const_iterator iter;
+    ItemsT::ConstIterator iter;
     // Find base successor that is
     // not also deleted in our list
     do
@@ -222,7 +222,7 @@ RawStateTable::succ(ReadView const& base, key_type const& key, std::optional<key
         iter = items_.find(*next);
     } while (iter != items_.end() && iter->second.action == Action::Erase);
     // Find non-deleted successor in our list
-    for (iter = items_.upper_bound(key); iter != items_.end(); ++iter)
+    for (iter = items_.upperBound(key); iter != items_.end(); ++iter)
     {
         if (iter->second.action != Action::Erase)
         {
@@ -243,7 +243,7 @@ void
 RawStateTable::erase(SLE::Ref sle)
 {
     // The base invariant is checked during apply
-    auto const result = items_.try_emplace(sle->key(), Action::Erase, sle);
+    auto const result = items_.tryEmplace(sle->key(), Action::Erase, sle);
     if (result.second)
         return;
     auto& item = result.first->second;
@@ -265,7 +265,7 @@ RawStateTable::erase(SLE::Ref sle)
 void
 RawStateTable::insert(SLE::Ref sle)
 {
-    auto const result = items_.try_emplace(sle->key(), Action::Insert, sle);
+    auto const result = items_.tryEmplace(sle->key(), Action::Insert, sle);
     if (result.second)
         return;
     auto& item = result.first->second;
@@ -287,7 +287,7 @@ RawStateTable::insert(SLE::Ref sle)
 void
 RawStateTable::replace(SLE::Ref sle)
 {
-    auto const result = items_.try_emplace(sle->key(), Action::Replace, sle);
+    auto const result = items_.tryEmplace(sle->key(), Action::Replace, sle);
     if (result.second)
         return;
     auto& item = result.first->second;
@@ -343,7 +343,7 @@ std::unique_ptr<ReadView::SlesType::IterBase>
 RawStateTable::slesUpperBound(ReadView const& base, UInt256 const& key) const
 {
     return std::make_unique<SlesIterImpl>(
-        items_.upper_bound(key), items_.end(), base.sles.upperBound(key), base.sles.end());
+        items_.upperBound(key), items_.end(), base.sles.upperBound(key), base.sles.end());
 }
 
 }  // namespace xrpl::detail

@@ -40,10 +40,10 @@ class OpenView::TxsIterImpl : public TxsType::IterBase
 {
 private:
     bool metadata_;
-    TxsMap::const_iterator iter_;
+    TxsMap::ConstIterator iter_;
 
 public:
-    explicit TxsIterImpl(bool metadata, TxsMap::const_iterator iter)
+    explicit TxsIterImpl(bool metadata, TxsMap::ConstIterator iter)
         : metadata_(metadata), iter_(iter)
     {
     }
@@ -169,7 +169,7 @@ OpenView::keepTxSeen(key_type const& key, TxSeenTime seen)
     if (it == txs_.end() || it->second.seen <= seen)
         return;
     // The key is present, so this only makes its shard writable and returns it.
-    auto const result = txs_.try_emplace(key, nullptr, nullptr, seen);
+    auto const result = txs_.tryEmplace(key, nullptr, nullptr, seen);
     XRPL_ASSERT(!result.second, "xrpl::OpenView::keepTxSeen : transaction present");
     result.first->second.seen = seen;
 }
@@ -305,7 +305,7 @@ OpenView::rawTxInsert(
     std::shared_ptr<Serializer const> const& txn,
     std::shared_ptr<Serializer const> const& metaData)
 {
-    auto const result = txs_.try_emplace(key, txn, metaData, std::chrono::system_clock::now());
+    auto const result = txs_.tryEmplace(key, txn, metaData, std::chrono::system_clock::now());
     if (!result.second)
         Throw<std::logic_error>(std::format("rawTxInsert: duplicate TX id: {}", to_string(key)));
 }

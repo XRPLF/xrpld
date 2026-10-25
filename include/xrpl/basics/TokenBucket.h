@@ -14,8 +14,8 @@ namespace xrpl {
 class TokenBucket
 {
 public:
-    using clock_type = std::chrono::steady_clock;
-    using time_point = clock_type::time_point;
+    using ClockType = std::chrono::steady_clock;
+    using time_point = ClockType::time_point;
 
     /**
      * @param rate Tokens gained per second.
