@@ -505,6 +505,26 @@ template <
     class Hash,
     class KeyEqual,
     class Mutex>
+template <class Callback>
+inline void
+TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash, KeyEqual, Mutex>::
+    canonicalizeReplaceClientBatch(Callback&& f)
+{
+    std::scoped_lock<MutexType> const lock(mutex_);
+    std::forward<Callback>(f)([&](key_type const& key, SharedPointerType& data) {
+        return canonicalizeImpl(lock, key, data, detail::ReplaceClient{});
+    });
+}
+
+template <
+    class Key,
+    class T,
+    bool IsKeyCache,
+    class SharedWeakUnionPointer,
+    class SharedPointerType,
+    class Hash,
+    class KeyEqual,
+    class Mutex>
 inline SharedPointerType
 TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash, KeyEqual, Mutex>::
     fetch(key_type const& key)
