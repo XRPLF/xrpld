@@ -189,6 +189,14 @@ TxBatchStore::ask(uint256 const& digest, Clock::time_point now, Clock::duration 
     return true;
 }
 
+bool
+TxBatchStore::requested(uint256 const& digest) const
+{
+    std::scoped_lock const lock(mutex_);
+    auto const it = entries_.find(digest);
+    return it != entries_.end() && !it->second.batch && it->second.asked.has_value();
+}
+
 std::vector<std::shared_ptr<TxBatch const>>
 TxBatchStore::uncertified(PublicKey const& author, Clock::time_point now, Clock::duration retry)
 {

@@ -162,6 +162,12 @@ public:
     ask(uint256 const& digest, Clock::time_point now, Clock::duration retry);
 
     /**
+     * @return true when this node asked a peer for `digest`, a batch it does not hold
+     */
+    [[nodiscard]] bool
+    requested(uint256 const& digest) const;
+
+    /**
      * Batches signed by `author` that this node holds and that are not certified, sent or last
      * returned more than `retry` before `now`; each is marked returned at `now`.
      */

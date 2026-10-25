@@ -788,6 +788,48 @@ class TxBatch_test : public beast::unit_test::Suite
     }
 
     void
+    testFetchedEquivocation()
+    {
+        testcase("An equivocating batch charges its sender, not the peer answering a fetch");
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        Env env{*this, batchConfig(false, {author.pk, v2.pk})};
+        auto const txs = payments(env, 3);
+        auto& store = env.app().getOverlay().txBatches().store();
+        auto const seq = env.current()->seq();
+
+        auto const authorPeer = makeBatchPeer(env);
+        auto const first = makeWireBatch(author, 1, seq, {serialized(*txs[0])});
+        authorPeer->onMessage(first);
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(store.held(digestOf(*first)));
+
+        // Other validators certified a second batch with the same sequence; this node asks for it.
+        auto const second = makeWireBatch(author, 1, seq, {serialized(*txs[1])});
+        auto const digest = digestOf(*second);
+        auto const responder = makeBatchPeer(env);
+        responder->onMessage(makeAck(author, digest));
+        responder->onMessage(makeAck(v2, digest));
+        BEAST_EXPECT(
+            sentOf<protocol::TMGetTxBatches>(*responder, protocol::mtGET_TX_BATCHES).size() == 1);
+        second->set_fetched(true);
+        responder->onMessage(second);
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(responder->feeCharge() == resource::kFeeTrivialPeer);
+        BEAST_EXPECT(!charged(*responder, resource::kFeeInvalidSignature));
+        BEAST_EXPECT(!store.held(digest));
+
+        // A fetched copy this node did not ask for came from its author.
+        auto const third = makeWireBatch(author, 1, seq, {serialized(*txs[2])});
+        third->set_fetched(true);
+        auto const sender = makeBatchPeer(env);
+        sender->onMessage(third);
+        BEAST_EXPECT(sender->feeCharge() == resource::kFeeInvalidSignature);
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(!store.held(digestOf(*third)));
+    }
+
+    void
     testAuthorRelay()
     {
         testcase("A validator batches a relayed transaction instead of relaying it to batch peers");
@@ -1161,6 +1203,7 @@ public:
         testFetchChunks();
         testServeFetch();
         testRejectedNotFetched();
+        testFetchedEquivocation();
         testAuthorRelay();
         testHubRoute();
         testValidatorRelayedSkipsOpenLedger();

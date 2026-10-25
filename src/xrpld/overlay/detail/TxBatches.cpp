@@ -227,7 +227,11 @@ TxBatches::onBatch(std::shared_ptr<Peer> const& peer, std::shared_ptr<protocol::
         count(Stat::Rejected);
         JLOG(j_.warn()) << "Equivocating batch " << m->sequence() << " from "
                         << toBase58(TokenType::NodePublic, *master);
-        return resource::kFeeInvalidSignature;
+        // A reply to this node's request relays what it asked for; any other copy came from its
+        // author.
+        bool const requested = m->fetched() && store_.requested(digest);
+        store_.reject(digest, TxBatchStore::Clock::now());
+        return requested ? resource::kFeeTrivialPeer : resource::kFeeInvalidSignature;
     }
     // Batches are not relayed, so one that is not a fetch reply came from its author.
     if (!m->fetched())
