@@ -964,6 +964,46 @@ class TxBatch_test : public beast::unit_test::Suite
     }
 
     void
+    testResubmitAfterExpiry()
+    {
+        testcase("A validator batches a resubmit again once its batch expired outside a ledger");
+        Env env{*this, batchConfig(true, {})};
+        auto const txs = payments(env, 1);
+        auto const peer = makeBatchPeer(env);
+        auto& batches = env.app().getOverlay().txBatches();
+        auto const id = txs[0]->getTransactionID();
+
+        BEAST_EXPECT(submit(env, *txs[0])[jss::engine_result] == "terQUEUED");
+        batches.tick();
+        env.app().getJobQueue().rendezvous();
+        auto sent = sentOf<protocol::TMTxBatch>(*peer, protocol::mtTX_BATCH);
+        if (!BEAST_EXPECT(sent.size() == 1))
+            return;
+        auto const first = digestOf(sent.front());
+        BEAST_EXPECT(batches.store().pending(id));
+
+        // A resubmit while its batch is held is not batched again.
+        BEAST_EXPECT(submit(env, *txs[0])[jss::engine_result] == "terQUEUED");
+        batches.tick();
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(sentOf<protocol::TMTxBatch>(*peer, protocol::mtTX_BATCH).size() == 1);
+
+        // Ledgers built without it drop its batch.
+        for (LedgerIndex i = 0; i <= kTxBatchHoldLedgers + 1; ++i)
+            env.close();
+        BEAST_EXPECT(!batches.store().held(first));
+        BEAST_EXPECT(!batches.store().pending(id));
+        BEAST_EXPECT(!env.closed()->txExists(id));
+
+        BEAST_EXPECT(submit(env, *txs[0])[jss::engine_result] == "terQUEUED");
+        batches.tick();
+        env.app().getJobQueue().rendezvous();
+        sent = sentOf<protocol::TMTxBatch>(*peer, protocol::mtTX_BATCH);
+        if (BEAST_EXPECT(sent.size() == 2) && BEAST_EXPECT(sent[1].transactions_size() == 1))
+            BEAST_EXPECT(sent[1].transactions(0) == serialized(*txs[0]));
+    }
+
+    void
     testValidatorAdmission()
     {
         testcase("A validator's batched client submits stay under its admission share");
@@ -1077,6 +1117,7 @@ public:
         testValidatorBatchSkipsOpenLedger();
         testValidatorClientSubmit();
         testValidatorFailHardSubmit();
+        testResubmitAfterExpiry();
         testValidatorAdmission();
         testIdenticalBuild();
     }

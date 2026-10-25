@@ -143,7 +143,7 @@ public:
 
     /**
      * Queue a transaction this node admitted for its next batch. Does nothing off the validator
-     * path or when the transaction is already in a batch.
+     * path, when the transaction is already queued, or when a held batch carries it unresolved.
      */
     void
     admit(std::shared_ptr<STTx const> const& tx);
@@ -294,6 +294,8 @@ private:
 
     std::mutex sealMutex_;
     std::vector<std::shared_ptr<STTx const>> pending_;
+    // IDs of the transactions in pending_ and in a batch being sealed.
+    HashSet<uint256> queued_;
     std::atomic<std::uint64_t> nextSeq_;
     std::atomic<std::size_t> featurePeers_{0};
     std::atomic<std::size_t> activePeers_{0};

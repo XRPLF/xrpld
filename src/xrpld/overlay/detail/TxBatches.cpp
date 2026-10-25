@@ -530,12 +530,16 @@ TxBatches::admit(std::shared_ptr<STTx const> const& tx)
 {
     if (!validatorPath())
         return;
-    // One batch per transaction on this node: one it holds from a peer, or its own.
-    if (!app_.getHashRouter().setFlags(tx->getTransactionID(), HashRouterFlags::BATCHED))
+    auto const& id = tx->getTransactionID();
+    // One batch per transaction on this node while a held batch carries it unresolved; once its
+    // batch expires outside a ledger, a resubmit is batched again.
+    if (!app_.getHashRouter().setFlags(id, HashRouterFlags::BATCHED) && store_.pending(id))
         return;
     bool full = false;
     {
         std::scoped_lock const lock(sealMutex_);
+        if (!queued_.insert(id).second)
+            return;
         pending_.push_back(tx);
         full = pending_.size() >= sealTxs_;
     }
@@ -574,6 +578,12 @@ TxBatches::seal()
     auto const now = TxBatchStore::Clock::now();
     store_.claim(k.master, batch->seq, batch->digest);
     store_.add(batch, now);
+    // They leave the queued set once the store holds them, so admit always sees one of the two.
+    {
+        std::scoped_lock const lock(sealMutex_);
+        for (auto const& id : ids)
+            queued_.erase(id);
+    }
     if (store_.addAck(batch->digest, k.master, std::nullopt, now))
         count(Stat::Certified);
     sendToFeaturePeers(std::make_shared<Message>(toWire(*batch, false), protocol::mtTX_BATCH));
