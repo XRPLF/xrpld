@@ -941,9 +941,20 @@ class TxBatch_test : public beast::unit_test::Suite
         BEAST_EXPECT(result[jss::applied] == true);
         BEAST_EXPECT(env.current()->txExists(txs[0]->getTransactionID()));
 
+        // A fail-hard submit that fails is neither kept nor relayed.
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        auto const ahead = env.jt(pay(alice, bob, XRP(1)), Seq(env.seq(alice) + 3)).stx;
+        params[jss::tx_blob] = strHex(ahead->getSerializer().slice());
+        auto const failed = env.rpc("json", "submit", to_string(params))[jss::result];
+        BEAST_EXPECT(failed[jss::engine_result] == "terPRE_SEQ");
+        BEAST_EXPECT(failed[jss::applied] == false);
+        BEAST_EXPECT(failed[jss::kept] == false);
+        BEAST_EXPECT(failed[jss::broadcast] == false);
+
         env.app().getOverlay().txBatches().tick();
         env.app().getJobQueue().rendezvous();
-        // Its relay still reaches peers through a batch.
+        // Only the applied submit reaches peers, through a batch.
         auto const sent = sentOf<protocol::TMTxBatch>(*peer, protocol::mtTX_BATCH);
         if (BEAST_EXPECT(sent.size() == 1))
         {
