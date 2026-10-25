@@ -1,6 +1,7 @@
 #include <xrpl/basics/ShardedCowMap.h>
 
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/beast/xor_shift_engine.h>
 
 #include <gtest/gtest.h>
 
@@ -8,7 +9,6 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
-#include <random>
 #include <utility>
 #include <vector>
 
@@ -26,11 +26,11 @@ using Model = std::map<uint256, std::uint64_t>;
 // hold many keys, and probes land on shard boundaries.
 class KeySource
 {
-    std::mt19937_64& rng_;
+    beast::XorShiftEngine& rng_;
     std::vector<std::uint8_t> prefixes_{0x00, 0x00, 0x01, 0x10, 0x7f, 0x80, 0xa5, 0xff, 0xff};
 
 public:
-    explicit KeySource(std::mt19937_64& rng) : rng_(rng)
+    explicit KeySource(beast::XorShiftEngine& rng) : rng_(rng)
     {
     }
 
@@ -152,7 +152,7 @@ randomOperationsMatchStdMap()
 {
     for (std::uint64_t seed = 1; seed <= 20; ++seed)
     {
-        std::mt19937_64 rng(seed);
+        beast::XorShiftEngine rng(seed);
         KeySource nextKey(rng);
         MapT map;
         Model model;
@@ -252,7 +252,7 @@ TEST(ShardedCowMap, random_operations_match_std_map_always_sharded)
 
 TEST(ShardedCowMap, mutating_a_copy_leaves_the_original_unchanged)
 {
-    std::mt19937_64 rng(7);
+    beast::XorShiftEngine rng(7);
     KeySource nextKey(rng);
     Map original;
     Model model;
@@ -289,7 +289,7 @@ TEST(ShardedCowMap, mutating_a_copy_leaves_the_original_unchanged)
 
 TEST(ShardedCowMap, copy_shares_untouched_shards)
 {
-    std::mt19937_64 rng(11);
+    beast::XorShiftEngine rng(11);
     Map original;
     for (int i = 0; i < 20000; ++i)
     {
@@ -310,9 +310,13 @@ TEST(ShardedCowMap, copy_shares_untouched_shards)
     for (std::size_t i = 0; i < Map::kShardCount; ++i)
     {
         if (i == touched)
+        {
             EXPECT_NE(copy.shard(i), original.shard(i));
+        }
         else
+        {
             EXPECT_EQ(copy.shard(i), original.shard(i));
+        }
     }
     EXPECT_NE(original.find(key)->second, 42u);
     EXPECT_EQ(copy.find(key)->second, 42u);
@@ -347,7 +351,7 @@ TEST(ShardedCowMap, erasing_the_last_key_of_a_shard_empties_it)
 
 TEST(ShardedCowMap, starts_whole_and_splits_past_the_threshold)
 {
-    std::mt19937_64 rng(5);
+    beast::XorShiftEngine rng(5);
     KeySource nextKey(rng);
     SplitEarly map;
     Model model;
@@ -411,7 +415,7 @@ TEST(ShardedCowMap, move_keeps_the_contents)
 
 TEST(ShardedCowMap, iterators_of_a_copy_survive_writes_to_the_original)
 {
-    std::mt19937_64 rng(3);
+    beast::XorShiftEngine rng(3);
     KeySource nextKey(rng);
     Map original;
     Model model;
