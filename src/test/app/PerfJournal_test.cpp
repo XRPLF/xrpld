@@ -14,6 +14,7 @@
 #include <xrpld/overlay/Message.h>
 #include <xrpld/overlay/Overlay.h>
 #include <xrpld/overlay/TxBatches.h>
+#include <xrpld/overlay/detail/Handshake.h>
 
 #include <xrpl/basics/Log.h>
 #include <xrpl/beast/unit_test/suite.h>
@@ -36,6 +37,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -732,6 +734,12 @@ class PerfJournal_test : public beast::unit_test::Suite
         batches.tick();
         env->app().getJobQueue().rendezvous();
         env->close();
+
+        // A validator batches only for peers that take batches.
+        HttpRequestType request;
+        request.insert(
+            "X-Protocol-Ctl", makeFeaturesRequestHeader(false, false, false, false, true));
+        auto const peer = makeCapturePeer(*env, std::nullopt, std::move(request));
 
         clearLines();
         batches.admit(env->jt(pay(alice, bob, XRP(1))).stx);

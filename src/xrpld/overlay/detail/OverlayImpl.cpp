@@ -493,6 +493,7 @@ OverlayImpl::addActive(std::shared_ptr<PeerImp> const& peer)
     }
 
     list_.emplace(peer.get(), peer);
+    countTxBatchPeer(peer);
 
     JLOG(journal.debug()) << "activated";
 
@@ -640,6 +641,7 @@ OverlayImpl::activate(std::shared_ptr<PeerImp> const& peer)
             std::piecewise_construct, std::make_tuple(peer->id()), std::make_tuple(peer)));
         XRPL_ASSERT(result.second, "xrpl::OverlayImpl::activate : peer ID is inserted");
         (void)result.second;
+        countTxBatchPeer(peer);
     }
 
     JLOG(journal.debug()) << "activated";
@@ -653,6 +655,16 @@ OverlayImpl::onPeerDeactivate(Peer::ID id)
 {
     std::scoped_lock const lock(mutex_);
     ids_.erase(id);
+    txBatchPeerIds_.erase(id);
+    txBatches_->setPeerCounts(txBatchPeerIds_.size(), ids_.size());
+}
+
+void
+OverlayImpl::countTxBatchPeer(std::shared_ptr<PeerImp> const& peer)
+{
+    if (peer->supportsFeature(ProtocolFeature::TxBatch))
+        txBatchPeerIds_.insert(peer->id());
+    txBatches_->setPeerCounts(txBatchPeerIds_.size(), ids_.size());
 }
 
 void

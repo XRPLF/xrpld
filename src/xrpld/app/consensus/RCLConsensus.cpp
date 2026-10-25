@@ -400,14 +400,18 @@ RCLConsensus::Adaptor::onClose(
     // sealed before this ledger opened; otherwise the open transactions first seen long enough
     // ago. Standalone has no other validators, so it takes every open transaction.
     auto& batches = app_.getOverlay().txBatches();
-    bool const fromBatches = batches.enabled() && !app_.config().standalone();
+    bool const fromBatches = batches.enabled() && !app_.config().standalone() && batches.active();
     std::size_t positionBatched = 0;
     std::size_t positionFallback = 0;
     std::size_t youngDeferred = 0;
     if (fromBatches)
     {
+        // A validator's open ledger holds none of the batched transactions.
         positionBatched = addBatchPositionTxs(
-            initialLedger.get(), batches.store(), *initialSet, prevLedger->header().seq + 1);
+            batches.validatorPath() ? nullptr : initialLedger.get(),
+            batches.store(),
+            *initialSet,
+            prevLedger->header().seq + 1);
     }
     else
     {
@@ -774,6 +778,22 @@ RCLConsensus::Adaptor::doAccept(
         }
 
         disputesUs = perf::elapsedUs(stepStart);
+
+        // A validator's batched retries stay in the batch store for later positions.
+        if (auto& batches = app_.getOverlay().txBatches(); batches.validatorPath())
+        {
+            for (auto it = retriableTxs.begin(); it != retriableTxs.end();)
+            {
+                if (batches.store().pending(it->first.getTXID()))
+                {
+                    it = retriableTxs.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
 
         // Build new open ledger
         std::unique_lock lock{app_.getMasterMutex(), std::defer_lock};

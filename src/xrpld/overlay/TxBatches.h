@@ -3,6 +3,7 @@
 #include <xrpld/overlay/Peer.h>
 #include <xrpld/overlay/TxBatchStore.h>
 
+#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/UnorderedContainers.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/utility/Journal.h>
@@ -10,6 +11,7 @@
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/SecretKey.h>
+#include <xrpl/protocol/TER.h>
 #include <xrpl/resource/Charge.h>
 
 #include <boost/asio/steady_timer.hpp>
@@ -110,11 +112,60 @@ public:
     onGetBatches(std::shared_ptr<Peer> const& peer, protocol::TMGetTxBatches const& m);
 
     /**
-     * Queue a transaction this node admitted for its next batch. Does nothing unless authoring or
-     * when the transaction is already in a batch.
+     * @return true when at least one connected peer negotiated transaction batches
+     */
+    [[nodiscard]] bool
+    active() const
+    {
+        return enabled_ && featurePeers_.load(std::memory_order_relaxed) != 0;
+    }
+
+    /**
+     * The overlay's counts of active peers: those that negotiated transaction batches, and all.
+     */
+    void
+    setPeerCounts(std::size_t featurePeers, std::size_t activePeers)
+    {
+        featurePeers_.store(featurePeers, std::memory_order_relaxed);
+        activePeers_.store(activePeers, std::memory_order_relaxed);
+    }
+
+    /**
+     * @return true when this validator seals batches for peers that take them, so transactions
+     *         reach it only through batches: it checks them once and applies none to its open
+     *         ledger
+     */
+    [[nodiscard]] bool
+    validatorPath() const
+    {
+        return authoring() && active();
+    }
+
+    /**
+     * Queue a transaction this node admitted for its next batch. Does nothing off the validator
+     * path or when the transaction is already in a batch.
      */
     void
     admit(std::shared_ptr<STTx const> const& tx);
+
+    /**
+     * A transaction relayed by a peer to a validator on the validator path: checked once, queued
+     * for this node's next batch and relayed one by one to peers without the feature.
+     *
+     * @return false when it fails the check and is dropped
+     */
+    bool
+    acceptRelayed(std::shared_ptr<STTx const> const& tx);
+
+    /**
+     * The check a validator on the validator path runs for a client submit, against its last
+     * closed ledger: preflight, an account that exists, a sequence not already used, a fee of at
+     * least the base fee and a LastLedgerSequence not passed.
+     *
+     * @return terQUEUED when the transaction may be batched, else the result that refuses it
+     */
+    TER
+    checkSubmit(std::shared_ptr<STTx const> const& tx);
 
     /**
      * The checks a batch receiver runs once per transaction: signature (cached in HashRouter) and
@@ -204,6 +255,17 @@ private:
     void
     sendToFeaturePeers(std::shared_ptr<Message> const& m) const;
 
+    // Relays `tx` one by one to the peers without the feature, once per HashRouter relay window.
+    void
+    relayToLegacy(STTx const& tx, Slice raw);
+
+    [[nodiscard]] bool
+    hasLegacyPeers() const
+    {
+        return activePeers_.load(std::memory_order_relaxed) >
+            featurePeers_.load(std::memory_order_relaxed);
+    }
+
     bool
     checkWith(
         std::shared_ptr<STTx const> const& tx,
@@ -233,6 +295,8 @@ private:
     std::mutex sealMutex_;
     std::vector<std::shared_ptr<STTx const>> pending_;
     std::atomic<std::uint64_t> nextSeq_;
+    std::atomic<std::size_t> featurePeers_{0};
+    std::atomic<std::size_t> activePeers_{0};
 
     mutable std::mutex authorsMutex_;
     // The peer each batch author's batches arrive from, by the author's master key.

@@ -2,10 +2,13 @@
 #include <test/jtx/Env.h>
 #include <test/jtx/amount.h>
 #include <test/jtx/envconfig.h>
+#include <test/jtx/fee.h>
 #include <test/jtx/pay.h>
 #include <test/jtx/seq.h>
 #include <test/overlay/CapturePeer.h>
 
+#include <xrpld/app/ledger/BuildLedger.h>
+#include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/Transaction.h>
 #include <xrpld/core/Config.h>
@@ -17,10 +20,13 @@
 
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/basics/strHex.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/config/Constants.h>
 #include <xrpl/core/HashRouter.h>
 #include <xrpl/core/JobQueue.h>
+#include <xrpl/json/json_value.h>
+#include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/Protocol.h>
@@ -28,6 +34,7 @@
 #include <xrpl/protocol/SecretKey.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/digest.h>
+#include <xrpl/protocol/jss.h>
 #include <xrpl/protocol/tokens.h>
 #include <xrpl/resource/Charge.h>
 #include <xrpl/resource/Fees.h>
@@ -41,6 +48,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -766,6 +774,203 @@ class TxBatch_test : public beast::unit_test::Suite
             BEAST_EXPECT(first.front() == second.front());
     }
 
+    // The submit RPC's result for `stx`.
+    static json::Value
+    submit(Env& env, STTx const& stx)
+    {
+        return env.rpc("submit", strHex(stx.getSerializer().slice()))[jss::result];
+    }
+
+    void
+    testValidatorRelayedSkipsOpenLedger()
+    {
+        testcase(
+            "A validator batches a relayed transaction without applying it to its open ledger");
+        Env env{*this, batchConfig(true, {})};
+        auto const txs = payments(env, 1);
+        auto const hub = makeBatchPeer(env);
+        auto const other = makeBatchPeer(env);
+        auto const before = env.current()->txCount();
+        auto msg = std::make_shared<protocol::TMTransaction>();
+        msg->set_status(protocol::tsNEW);
+        msg->set_rawtransaction(serialized(*txs[0]));
+        hub->onMessage(msg);
+        env.app().getJobQueue().rendezvous();
+
+        auto const id = txs[0]->getTransactionID();
+        BEAST_EXPECT(!env.current()->txExists(id));
+        BEAST_EXPECT(env.current()->txCount() == before);
+        env.app().getOverlay().txBatches().tick();
+        env.app().getJobQueue().rendezvous();
+        auto const sent = sentOf<protocol::TMTxBatch>(*other, protocol::mtTX_BATCH);
+        BEAST_EXPECT(sent.size() == 1 && sent.front().transactions_size() == 1);
+
+        // A relayed transaction that fails preflight is neither batched nor applied.
+        auto bad = std::make_shared<protocol::TMTransaction>();
+        bad->set_status(protocol::tsNEW);
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        auto const malformed = env.jt(pay(alice, bob, XRP(-1)), Seq(env.seq(alice) + 1)).stx;
+        bad->set_rawtransaction(serialized(*malformed));
+        hub->onMessage(bad);
+        env.app().getJobQueue().rendezvous();
+        env.app().getOverlay().txBatches().tick();
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(sentOf<protocol::TMTxBatch>(*other, protocol::mtTX_BATCH).size() == 1);
+        BEAST_EXPECT(!env.current()->txExists(malformed->getTransactionID()));
+    }
+
+    void
+    testValidatorBatchSkipsOpenLedger()
+    {
+        testcase("A validator holds a peer's batch without its open ledger; a hub applies it");
+        auto const author = makeKeys();
+        auto run = [&](bool asValidator) {
+            Env env{*this, batchConfig(asValidator, {author.pk})};
+            auto const txs = payments(env, 1);
+            auto const peer = makeBatchPeer(env);
+            auto const m = makeWireBatch(author, 1, env.current()->seq(), {serialized(*txs[0])});
+            peer->onMessage(m);
+            env.app().getJobQueue().rendezvous();
+            BEAST_EXPECT(env.app().getOverlay().txBatches().store().held(digestOf(*m)));
+            return env.current()->txExists(txs[0]->getTransactionID());
+        };
+        BEAST_EXPECT(!run(true));
+        BEAST_EXPECT(run(false));
+    }
+
+    void
+    testValidatorClientSubmit()
+    {
+        testcase("A validator answers a client submit from one check and batches it");
+        Env env{*this, batchConfig(true, {})};
+        auto const txs = payments(env, 2);
+        auto const peer = makeBatchPeer(env);
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        env.memoize(carol);
+
+        auto result = submit(env, *txs[0]);
+        BEAST_EXPECT(result[jss::engine_result] == "terQUEUED");
+        BEAST_EXPECT(result[jss::accepted] == true);
+        BEAST_EXPECT(result[jss::queued] == true);
+        BEAST_EXPECT(result[jss::applied] == false);
+        BEAST_EXPECT(result[jss::broadcast] == false);
+        BEAST_EXPECT(result[jss::kept] == false);
+        BEAST_EXPECT(!env.current()->txExists(txs[0]->getTransactionID()));
+        // The next sequence is checked against the closed ledger, not the first submit.
+        BEAST_EXPECT(submit(env, *txs[1])[jss::engine_result] == "terQUEUED");
+
+        // Clearly failing submits are refused with their result and not batched.
+        auto const past = env.jt(pay(alice, bob, XRP(1)), Seq(env.seq(alice) - 1)).stx;
+        BEAST_EXPECT(submit(env, *past)[jss::engine_result] == "tefPAST_SEQ");
+        auto const unfunded = env.jt(pay(carol, bob, XRP(1)), Seq(1)).stx;
+        BEAST_EXPECT(submit(env, *unfunded)[jss::engine_result] == "terNO_ACCOUNT");
+        auto const cheap = env.jt(pay(alice, bob, XRP(1)), Seq(env.seq(alice) + 2), Fee(1)).stx;
+        BEAST_EXPECT(submit(env, *cheap)[jss::engine_result] == "telINSUF_FEE_P");
+
+        env.app().getOverlay().txBatches().tick();
+        env.app().getJobQueue().rendezvous();
+        auto const sent = sentOf<protocol::TMTxBatch>(*peer, protocol::mtTX_BATCH);
+        if (BEAST_EXPECT(sent.size() == 1))
+        {
+            BEAST_EXPECT(sent.front().transactions_size() == 2);
+            BEAST_EXPECT(sent.front().transactions(0) == serialized(*txs[0]));
+        }
+    }
+
+    void
+    testValidatorAdmission()
+    {
+        testcase("A validator's batched client submits stay under its admission share");
+        auto cfg = batchConfig(true, {});
+        // A share of 1 / 1000 tx/s: the bucket's one starting token, then no refill in the test.
+        auto& section = cfg->section(Sections::kTransactionQueue);
+        section.set(Keys::kAdmissionRate, "1");
+        section.set(Keys::kAdmissionNodes, "1000");
+        Env env{*this, std::move(cfg)};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.memoize(alice);
+        env.memoize(bob);
+        // Relayed funding is not a client submit, so it uses no token.
+        for (auto const& to : {alice, bob})
+        {
+            std::string reason;
+            auto tx = std::make_shared<Transaction>(
+                env.jt(pay(env.master, to, XRP(10'000))).stx, reason, env.app());
+            env.app().getOPs().processTransaction(tx, false, false, NetworkOPs::FailHard::No);
+        }
+        env.app().getJobQueue().rendezvous();
+        env.close();
+        auto const peer = makeBatchPeer(env);
+
+        auto const first = env.jt(pay(alice, bob, XRP(1))).stx;
+        auto const second = env.jt(pay(alice, bob, XRP(1)), Seq(env.seq(alice) + 1)).stx;
+        BEAST_EXPECT(submit(env, *first)[jss::engine_result] == "terQUEUED");
+        auto const refused = submit(env, *second);
+        BEAST_EXPECT(refused[jss::engine_result] == "telCAN_NOT_QUEUE");
+        BEAST_EXPECT(refused[jss::accepted] == false);
+        env.app().getOverlay().txBatches().tick();
+        env.app().getJobQueue().rendezvous();
+        auto const sent = sentOf<protocol::TMTxBatch>(*peer, protocol::mtTX_BATCH);
+        if (BEAST_EXPECT(sent.size() == 1))
+            BEAST_EXPECT(sent.front().transactions_size() == 1);
+    }
+
+    void
+    testIdenticalBuild()
+    {
+        testcase("The agreed set builds the same ledger on a validator and a hub");
+        auto const author = makeKeys();
+        Env validatorEnv{*this, batchConfig(true, {author.pk})};
+        Env hubEnv{*this, batchConfig(false, {author.pk})};
+        auto const vTxs = payments(validatorEnv, 3);
+        auto const hTxs = payments(hubEnv, 3);
+        auto const vParent = validatorEnv.closed();
+        auto const hParent = hubEnv.closed();
+        if (!BEAST_EXPECT(vParent->header().hash == hParent->header().hash))
+            return;
+
+        std::vector<std::string> raws;
+        raws.reserve(vTxs.size());
+        for (auto const& tx : vTxs)
+            raws.push_back(serialized(*tx));
+        auto const m = makeWireBatch(author, 1, vParent->seq() + 1, raws);
+        for (auto* env : {&validatorEnv, &hubEnv})
+        {
+            auto const peer = makeBatchPeer(*env);
+            peer->onMessage(m);
+            env->app().getJobQueue().rendezvous();
+        }
+        // Only the hub's open ledger holds them.
+        BEAST_EXPECT(!validatorEnv.current()->txExists(vTxs[0]->getTransactionID()));
+        BEAST_EXPECT(hubEnv.current()->txExists(hTxs[0]->getTransactionID()));
+
+        auto build = [&](Env& env) {
+            CanonicalTXSet set{uint256{7}};
+            for (auto const& tx : vTxs)
+                set.insert(tx);
+            std::set<TxID> failed;
+            auto const parent = env.app().getLedgerMaster().getClosedLedger();
+            return buildLedger(
+                parent,
+                parent->header().closeTime + parent->header().closeTimeResolution,
+                true,
+                parent->header().closeTimeResolution,
+                env.app(),
+                set,
+                failed,
+                env.journal);
+        };
+        auto const v = build(validatorEnv);
+        auto const h = build(hubEnv);
+        for (auto const& tx : vTxs)
+            BEAST_EXPECT(v->txExists(tx->getTransactionID()));
+        BEAST_EXPECT(v->header().hash == h->header().hash);
+    }
+
 public:
     void
     run() override
@@ -784,6 +989,11 @@ public:
         testServeFetch();
         testAuthorRelay();
         testHubRoute();
+        testValidatorRelayedSkipsOpenLedger();
+        testValidatorBatchSkipsOpenLedger();
+        testValidatorClientSubmit();
+        testValidatorAdmission();
+        testIdenticalBuild();
     }
 };
 

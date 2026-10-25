@@ -3252,8 +3252,17 @@ PeerImp::checkTransaction(
             return;
         }
 
-        // A batch author seals what it receives into its next batch.
-        overlay_.txBatches().admit(stx);
+        // A validator taking batches checks the transaction once and batches it; its open ledger
+        // never applies it.
+        if (auto& batches = overlay_.txBatches(); batches.validatorPath())
+        {
+            auto const processStart = PeerTxStats::Clock::now();
+            stats.add(Check::Local, PeerTxStats::nanos(processStart - start) - sigNs);
+            if (!batches.acceptRelayed(stx))
+                charge(resource::kFeeUselessData, "tx fails batch check");
+            stats.addSince(Check::Process, processStart);
+            return;
+        }
 
         bool const trusted = any(flags & HashRouterFlags::TRUSTED);
         auto const processStart = PeerTxStats::Clock::now();

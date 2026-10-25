@@ -95,6 +95,7 @@ test.consensus > test.jtx
 test.consensus > xrpl.basics
 test.consensus > xrpl.consensus
 test.consensus > xrpld.app
+test.consensus > xrpld.overlay
 test.consensus > xrpl.ledger
 test.consensus > xrpl.protocol
 test.consensus > xrpl.shamap

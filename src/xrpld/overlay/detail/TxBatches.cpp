@@ -8,6 +8,7 @@
 #include <xrpld/app/misc/ValidatorKeys.h>
 #include <xrpld/app/misc/ValidatorList.h>
 #include <xrpld/core/Config.h>
+#include <xrpld/core/TimeKeeper.h>
 #include <xrpld/overlay/Message.h>
 #include <xrpld/overlay/Overlay.h>
 #include <xrpld/overlay/Peer.h>
@@ -22,7 +23,9 @@
 #include <xrpl/core/Job.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/ledger/ApplyView.h>
+#include <xrpl/ledger/Ledger.h>
 #include <xrpl/protocol/HashPrefix.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/Rules.h>
@@ -358,13 +361,24 @@ TxBatches::receive(
     auto& router = app_.getHashRouter();
     auto& master = app_.getMasterTransaction();
     auto& ops = app_.getOPs();
-    for (auto const& tx : batch->txs)
+    // A validator holds the batch for the ledger build; a node that is not applies it to its
+    // open ledger, which relays it to peers without the feature.
+    bool const hold = validatorPath();
+    bool const legacy = hold && hasLegacyPeers();
+    for (std::size_t i = 0; i < batch->txs.size(); ++i)
     {
+        auto const& tx = batch->txs[i];
         auto const& id = tx->getTransactionID();
         if (batch->excluded.contains(id))
             continue;
         router.addSuppressionPeer(id, fromId);
         router.setFlags(id, HashRouterFlags::BATCHED);
+        if (hold)
+        {
+            if (legacy)
+                relayToLegacy(*tx, makeSlice(m->transactions(static_cast<int>(i))));
+            continue;
+        }
         // A transaction this node already processed, from a client or a peer, is not redone.
         if (master.fetchFromCache(id))
             continue;
@@ -459,9 +473,62 @@ TxBatches::onGetBatches(std::shared_ptr<Peer> const& peer, protocol::TMGetTxBatc
 }
 
 void
+TxBatches::relayToLegacy(STTx const& tx, Slice raw)
+{
+    auto const toSkip = app_.getHashRouter().shouldRelay(tx.getTransactionID());
+    if (!toSkip)
+        return;
+    using namespace std::chrono;
+    protocol::TMTransaction msg;
+    msg.set_rawtransaction(raw.data(), raw.size());
+    msg.set_status(protocol::tsCURRENT);
+    msg.set_receivetimestamp(app_.getTimeKeeper().now().time_since_epoch().count());
+    msg.set_firstseen(duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+    // The overlay sends a batched transaction only to peers without the feature.
+    overlay_.relay(tx.getTransactionID(), msg, *toSkip);
+}
+
+bool
+TxBatches::acceptRelayed(std::shared_ptr<STTx const> const& tx)
+{
+    bool excluded = false;
+    if (!check(tx, excluded) || excluded)
+        return false;
+    admit(tx);
+    if (hasLegacyPeers())
+    {
+        Serializer s;
+        tx->add(s);
+        relayToLegacy(*tx, s.slice());
+    }
+    return true;
+}
+
+TER
+TxBatches::checkSubmit(std::shared_ptr<STTx const> const& tx)
+{
+    auto const closed = app_.getLedgerMaster().getClosedLedger();
+    auto const pf = preflight(app_, closed->rules(), *tx, TapNone, j_);
+    if (!isTesSuccess(pf.ter))
+        return pf.ter;
+    auto const sle = closed->read(keylet::account(tx->getAccountID(sfAccount)));
+    if (!sle)
+        return terNO_ACCOUNT;
+    auto const seq = tx->getSeqProxy();
+    if (seq.isSeq() && seq.value() < sle->getFieldU32(sfSequence))
+        return tefPAST_SEQ;
+    if (tx->getFieldAmount(sfFee).xrp() < closed->fees().base)
+        return telINSUF_FEE_P;
+    if (tx->isFieldPresent(sfLastLedgerSequence) &&
+        tx->getFieldU32(sfLastLedgerSequence) <= closed->seq())
+        return tefMAX_LEDGER;
+    return terQUEUED;
+}
+
+void
 TxBatches::admit(std::shared_ptr<STTx const> const& tx)
 {
-    if (!authoring())
+    if (!validatorPath())
         return;
     // One batch per transaction on this node: one it holds from a peer, or its own.
     if (!app_.getHashRouter().setFlags(tx->getTransactionID(), HashRouterFlags::BATCHED))

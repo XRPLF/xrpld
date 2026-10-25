@@ -25,6 +25,7 @@
 #include <xrpld/overlay/Cluster.h>
 #include <xrpld/overlay/ClusterNode.h>
 #include <xrpld/overlay/Overlay.h>
+#include <xrpld/overlay/TxBatches.h>
 #include <xrpld/overlay/predicates.h>
 #include <xrpld/rpc/BookChanges.h>
 #include <xrpld/rpc/CTID.h>
@@ -1745,6 +1746,27 @@ NetworkOPsImp::doTransactionSync(
 {
     auto& txQ = registry_.get().getTxQ();
     auto const validators = txQ.admissionEnabled() ? admissionValidators() : 0;
+
+    // A validator taking batches answers from one check and batches the submit instead of
+    // applying it to its open ledger; fail-hard submits keep the open-ledger path.
+    if (auto& batches = registry_.get().getOverlay().txBatches();
+        failType != FailHard::Yes && batches.validatorPath())
+    {
+        transaction->clearSubmitResult();
+        auto result = batches.checkSubmit(transaction->getSTransaction());
+        if (result == terQUEUED && !txQ.admit(validators, std::chrono::steady_clock::now()))
+            result = telCAN_NOT_QUEUE;
+        transaction->setResult(result);
+        if (result != terQUEUED)
+        {
+            transaction->setStatus(TransStatus::INVALID);
+            return;
+        }
+        batches.admit(transaction->getSTransaction());
+        transaction->setStatus(TransStatus::HELD);
+        transaction->setQueued();
+        return;
+    }
 
     std::unique_lock<std::mutex> lock(mutex_);
 

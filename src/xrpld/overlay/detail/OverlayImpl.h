@@ -133,6 +133,8 @@ private:
     std::atomic<uint64_t> peerDisconnectsCharges_{0};
     PeerTxStats peerTxStats_;
     std::shared_ptr<TxBatches> txBatches_;
+    // Active peers that negotiated transaction batches; guarded by mutex_.
+    std::set<Peer::ID> txBatchPeerIds_;
 
     reduce_relay::Slots<UptimeClock> slots_;
 
@@ -278,6 +280,10 @@ public:
     // Called when an active peer is destroyed.
     void
     onPeerDeactivate(Peer::ID id);
+
+    // Counts `peer` for TxBatches, as a batch peer when it negotiated batches; mutex_ held.
+    void
+    countTxBatchPeer(std::shared_ptr<PeerImp> const& peer);
 
     // UnaryFunc will be called as
     //  void(std::shared_ptr<PeerImp>&&)
