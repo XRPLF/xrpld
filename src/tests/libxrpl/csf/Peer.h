@@ -34,8 +34,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -337,6 +339,48 @@ struct Peer
     // the time relayed with the transaction and bounded by when it arrived
     HashMap<Tx::ID, SimTime> txSeen;
 
+    // Transaction batches: this peer seals the transactions submitted to it every batchInterval
+    // and sends the batch to its linked peers, which hold it and acknowledge it to theirs; a batch
+    // acknowledged by batchCertifyAcks peers (its author included) is certified, and a position
+    // takes only certified batches sealed before the closing ledger opened.
+    bool batchMode = false;
+    SimDuration batchInterval{std::chrono::milliseconds{50}};
+    std::size_t batchCertifyAcks = 2;
+    // A certified batch this peer lacks is asked for again after this long
+    SimDuration batchFetchRetry{std::chrono::milliseconds{250}};
+    // Chance that each batch, acknowledgement, request or reply message is lost
+    double batchLoss = 0;
+    // Extra delay before this peer's batch and acknowledgement messages leave it
+    SimDuration batchSendDelay{0};
+
+    // A sealed batch: author and sequence identify it
+    struct TxBatchMsg
+    {
+        PeerID author;
+        std::uint32_t seq = 0;
+        // The ledger the author had open when it sealed the batch
+        Ledger::Seq sealedIn{0};
+        TxSetType txs;
+    };
+
+    struct TxBatchState
+    {
+        std::optional<TxBatchMsg> batch;
+        std::set<PeerID> acks;
+        std::vector<PeerID> sources;
+        std::optional<SimTime> asked;
+        std::size_t askCount = 0;
+    };
+
+    // Batches held or acknowledged, by (author, sequence)
+    std::map<std::pair<PeerID, std::uint32_t>, TxBatchState> txBatches;
+    std::vector<Tx> batchQueue;
+    std::uint32_t nextBatchSeq = 0;
+    std::mt19937_64 batchRng{static_cast<std::uint64_t>(static_cast<std::uint32_t>(id)) + 1};
+    // Batch-layer messages lost and batches fetched after a loss
+    std::size_t batchMessagesLost = 0;
+    std::size_t batchesFetched = 0;
+
     /**
      * The collectors to report events to
      */
@@ -593,10 +637,13 @@ struct Peer
         // joins at once.
         TxSetType position;
         TxSetType young;
+        auto const batched =
+            batchMode ? positionTxs(prevLedger.seq() + Ledger::Seq{1}) : TxSetType{};
         for (Tx const& tx : openTxs)
         {
             auto const seen = txSeen.find(tx.id());
-            if (seen != txSeen.end() && scheduler.now() - seen->second < txMinAge)
+            if (batchMode ? !batched.contains(tx)
+                          : (seen != txSeen.end() && scheduler.now() - seen->second < txMinAge))
             {
                 young.insert(young.end(), tx);
             }
@@ -660,6 +707,10 @@ struct Peer
             auto const removed = std::ranges::remove_if(
                 openTxs, [&](Tx const& tx) { return acceptedTxs.exists(tx.id()); });
             openTxs.erase(removed.begin(), removed.end());
+            std::erase_if(txBatches, [&newLedger](auto const& b) {
+                return b.second.batch &&
+                    b.second.batch->sealedIn + Ledger::Seq{5} < newLedger.seq();
+            });
 
             // Only send validation if the new ledger is compatible with our
             // fully validated ledger
@@ -1019,11 +1070,149 @@ struct Peer
     submit(Tx const& tx)
     {
         issue(SubmitTx{tx});
+        if (batchMode)
+        {
+            if (!lastClosedLedger.txs().contains(tx) && openTxs.insert(tx).second)
+                batchQueue.push_back(tx);
+            return;
+        }
         Tx stamped{tx};
         if (!stamped.firstSeen())
             stamped.setFirstSeen(scheduler.now());
         if (handle(stamped))
             share(stamped);
+    }
+
+    //--------------------------------------------------------------------------
+    // Transaction batch members
+
+    // Sends `f` to `to` over the link after batchSendDelay, unless the message is lost
+    template <class F>
+    void
+    sendBatchMessage(Peer* to, F&& f)
+    {
+        if (batchLoss > 0 && std::bernoulli_distribution(batchLoss)(batchRng))
+        {
+            ++batchMessagesLost;
+            return;
+        }
+        if (batchSendDelay == SimDuration{})
+        {
+            net.send(this, to, std::forward<F>(f));
+            return;
+        }
+        scheduler.in(batchSendDelay, [this, to, f = std::forward<F>(f)] { net.send(this, to, f); });
+    }
+
+    [[nodiscard]] bool
+    certified(TxBatchState const& b) const
+    {
+        return b.acks.size() >= batchCertifyAcks;
+    }
+
+    // Transactions of the certified batches held that were sealed before `closing` opened
+    [[nodiscard]] TxSetType
+    positionTxs(Ledger::Seq closing) const
+    {
+        TxSetType out;
+        for (auto const& [_, b] : txBatches)
+        {
+            if (b.batch && b.batch->sealedIn < closing && certified(b))
+                out.insert(b.batch->txs.begin(), b.batch->txs.end());
+        }
+        return out;
+    }
+
+    // Seals the queued transactions, then asks again for certified batches still missing
+    void
+    batchTick()
+    {
+        if (!batchQueue.empty())
+        {
+            TxBatchMsg const batch{
+                .author = id,
+                .seq = ++nextBatchSeq,
+                .sealedIn = lastClosedLedger.seq() + Ledger::Seq{1},
+                .txs = TxSetType(batchQueue.begin(), batchQueue.end())};
+            batchQueue.clear();
+            auto& state = txBatches[{id, batch.seq}];
+            state.batch = batch;
+            state.acks.insert(id);
+            for (auto const link : net.links(this))
+            {
+                sendBatchMessage(link.target, [to = link.target, batch, from = id] {
+                    to->receiveBatch(batch, from);
+                });
+            }
+        }
+        auto const now = scheduler.now();
+        for (auto& [key, b] : txBatches)
+        {
+            if (b.batch || !certified(b) || b.sources.empty() ||
+                (b.asked && now - *b.asked < batchFetchRetry))
+                continue;
+            askBatch(key, b, b.sources[b.askCount++ % b.sources.size()]);
+        }
+        if (completedLedgers < targetLedgers)
+            scheduler.in(batchInterval, [this] { batchTick(); });
+    }
+
+    void
+    askBatch(std::pair<PeerID, std::uint32_t> const& key, TxBatchState& b, PeerID source)
+    {
+        b.asked = scheduler.now();
+        for (auto const link : net.links(this))
+        {
+            if (link.target->id != source)
+                continue;
+            sendBatchMessage(link.target, [to = link.target, from = this, key] {
+                auto const it = to->txBatches.find(key);
+                if (it == to->txBatches.end() || !it->second.batch)
+                    return;
+                to->sendBatchMessage(from, [from, batch = *it->second.batch, by = to->id] {
+                    if (from->receiveBatch(batch, by))
+                        ++from->batchesFetched;
+                });
+            });
+        }
+    }
+
+    // Holds a batch, counts its author's acknowledgement and acknowledges it to its linked peers
+    bool
+    receiveBatch(TxBatchMsg const& batch, PeerID from)
+    {
+        auto& b = txBatches[{batch.author, batch.seq}];
+        if (b.batch)
+            return false;
+        b.batch = batch;
+        b.acks.insert(batch.author);
+        b.acks.insert(id);
+        if (std::ranges::find(b.sources, from) == b.sources.end())
+            b.sources.push_back(from);
+        for (Tx const& tx : batch.txs)
+        {
+            if (!lastClosedLedger.txs().contains(tx))
+                openTxs.insert(tx);
+        }
+        for (auto const link : net.links(this))
+        {
+            sendBatchMessage(
+                link.target, [to = link.target, key = std::pair{batch.author, batch.seq}, by = id] {
+                    to->receiveAck(key, by);
+                });
+        }
+        return true;
+    }
+
+    void
+    receiveAck(std::pair<PeerID, std::uint32_t> const& key, PeerID by)
+    {
+        auto& b = txBatches[key];
+        b.acks.insert(by);
+        if (std::ranges::find(b.sources, by) == b.sources.end())
+            b.sources.push_back(by);
+        if (!b.batch && certified(b) && !b.asked)
+            askBatch(key, b, by);
     }
 
     //--------------------------------------------------------------------------
@@ -1067,6 +1256,8 @@ struct Peer
         // TODO: Expire validations less frequently?
         validations.expire(j);
         scheduler.in(parms().ledgerGRANULARITY + timerPhase, [&] { timerEntry(); });
+        if (batchMode)
+            scheduler.in(batchInterval, [this] { batchTick(); });
         startRound();
     }
 

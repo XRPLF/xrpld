@@ -852,6 +852,28 @@ Config::loadFromString(std::string const& fileContents)
         txReduceRelayMinPeers = static_cast<std::size_t>(txMinPeers);
     }
 
+    if (exists(Sections::kTxBatch))
+    {
+        auto const& sec = section(Sections::kTxBatch);
+        txBatchEnable = sec.valueOr(Keys::kEnable, false);
+        // Signed, so a negative value is rejected instead of wrapping.
+        auto const sealMs = sec.valueOr<std::int64_t>(Keys::kSealMs, 50);
+        auto const sealTxs = sec.valueOr<std::int64_t>(Keys::kSealTxs, 2000);
+        auto const certifyAcks = sec.valueOr<std::int64_t>(Keys::kCertifyAcks, 0);
+        if (sealMs < 1 || sealMs > 1000 || sealTxs < 1 ||
+            std::cmp_greater(sealTxs, kTxBatchMaxTxs) || certifyAcks < 0)
+        {
+            Throw<std::runtime_error>(std::format(
+                "Invalid {}, seal_ms must be from 1 to 1000, seal_txs from 1 to {} and "
+                "certify_acks at least 0",
+                Sections::kTxBatch,
+                kTxBatchMaxTxs));
+        }
+        txBatchSealInterval = std::chrono::milliseconds{sealMs};
+        txBatchSealTxs = static_cast<std::size_t>(sealTxs);
+        txBatchCertifyAcks = static_cast<std::size_t>(certifyAcks);
+    }
+
     if (getSingleSection(secConfig, Sections::kMaxTransactions, strTemp, j_))
     {
         maxTransactions =

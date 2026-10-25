@@ -3,6 +3,8 @@
 #include <xrpld/app/misc/ValidatorList.h>
 #include <xrpld/app/misc/ValidatorSite.h>
 #include <xrpld/overlay/Cluster.h>
+#include <xrpld/overlay/Peer.h>
+#include <xrpld/overlay/TxBatches.h>
 #include <xrpld/overlay/detail/ConnectAttempt.h>
 #include <xrpld/overlay/detail/Handshake.h>
 #include <xrpld/overlay/detail/PeerImp.h>
@@ -208,6 +210,7 @@ OverlayImpl::OverlayImpl(
 {
     store_.open(config);
     beast::PropertyStream::Source::add(peerFinder_.get());
+    txBatches_ = std::make_shared<TxBatches>(app_, *this);
 }
 
 Handoff
@@ -490,6 +493,7 @@ OverlayImpl::addActive(std::shared_ptr<PeerImp> const& peer)
     }
 
     list_.emplace(peer.get(), peer);
+    countTxBatchPeer(peer);
 
     JLOG(journal.debug()) << "activated";
 
@@ -539,6 +543,7 @@ OverlayImpl::start()
 
     peerFinder_->setConfig(config);
     peerFinder_->start();
+    txBatches_->start();
 
     // Standalone servers (including unit tests) never connect to peers, so skip the DNS lookups.
     if (!app_.config().standalone())
@@ -585,6 +590,7 @@ OverlayImpl::start()
 void
 OverlayImpl::stop()
 {
+    txBatches_->stop();
     boost::asio::dispatch(strand_, [this] { stopChildren(); });
     {
         std::unique_lock<decltype(mutex_)> lock(mutex_);
@@ -635,6 +641,7 @@ OverlayImpl::activate(std::shared_ptr<PeerImp> const& peer)
             std::piecewise_construct, std::make_tuple(peer->id()), std::make_tuple(peer)));
         XRPL_ASSERT(result.second, "xrpl::OverlayImpl::activate : peer ID is inserted");
         (void)result.second;
+        countTxBatchPeer(peer);
     }
 
     JLOG(journal.debug()) << "activated";
@@ -648,6 +655,16 @@ OverlayImpl::onPeerDeactivate(Peer::ID id)
 {
     std::scoped_lock const lock(mutex_);
     ids_.erase(id);
+    txBatchPeerIds_.erase(id);
+    txBatches_->setPeerCounts(txBatchPeerIds_.size(), ids_.size());
+}
+
+void
+OverlayImpl::countTxBatchPeer(std::shared_ptr<PeerImp> const& peer)
+{
+    if (peer->supportsFeature(ProtocolFeature::TxBatch))
+        txBatchPeerIds_.insert(peer->id());
+    txBatches_->setPeerCounts(txBatchPeerIds_.size(), ids_.size());
 }
 
 void
@@ -1320,13 +1337,15 @@ OverlayImpl::relay(
     std::set<Peer::ID> const& toSkip)
 {
     bool relay = tx.has_value();
+    std::shared_ptr<STTx const> stx;
     if (relay)
     {
         auto const& txn = tx->get();
         SerialIter sit(makeSlice(txn.rawtransaction()));
         try
         {
-            relay = !isPseudoTx(STTx{sit});
+            stx = std::make_shared<STTx const>(sit);
+            relay = !isPseudoTx(*stx);
         }
         catch (std::exception const&)
         {
@@ -1335,6 +1354,31 @@ OverlayImpl::relay(
             return;
         }
     }
+
+    // Peers that negotiated transaction batches get a transaction in a batch; at most one of them,
+    // a batch author chosen by TxBatches::route, gets it alone first.
+    std::set<Peer::ID> skip;
+    if (relay && txBatches_->enabled())
+    {
+        skip = toSkip;
+        std::vector<std::shared_ptr<Peer>> featurePeers;
+        for (auto const& p : getActivePeers())
+        {
+            if (!p->supportsFeature(ProtocolFeature::TxBatch))
+                continue;
+            if (skip.insert(p->id()).second)
+                featurePeers.push_back(p);
+        }
+        auto const targets = txBatches_->route(*stx, featurePeers);
+        if (!targets.empty())
+        {
+            auto const sm = std::make_shared<Message>(tx->get(), protocol::mtTRANSACTION);
+            for (auto const& p : targets)
+                p->send(sm);
+        }
+        txBatches_->admit(stx);
+    }
+    auto const& legacySkip = txBatches_->enabled() && relay ? skip : toSkip;
 
     Overlay::PeerSequence peers = {};
     std::size_t total = 0;
@@ -1346,7 +1390,7 @@ OverlayImpl::relay(
         if (!app_.config().txReduceRelayEnable)
             return;
 
-        peers = getActivePeers(toSkip, total, disabled, enabledInSkip);
+        peers = getActivePeers(legacySkip, total, disabled, enabledInSkip);
         JLOG(journal_.trace()) << "not relaying tx, total peers " << peers.size();
         for (auto const& p : peers)
         {
@@ -1358,7 +1402,7 @@ OverlayImpl::relay(
 
     auto const& txn = tx->get();
     auto const sm = std::make_shared<Message>(txn, protocol::mtTRANSACTION);
-    peers = getActivePeers(toSkip, total, disabled, enabledInSkip);
+    peers = getActivePeers(legacySkip, total, disabled, enabledInSkip);
     auto const minRelay = app_.config().txReduceRelayMinPeers + disabled;
 
     if (!app_.config().txReduceRelayEnable || total <= minRelay)
@@ -1366,7 +1410,7 @@ OverlayImpl::relay(
         for (auto const& p : peers)
             p->send(sm);
         if (app_.config().txReduceRelayEnable || app_.config().txReduceRelayMetrics)
-            txMetrics_.addMetrics(total, toSkip.size(), 0);
+            txMetrics_.addMetrics(total, legacySkip.size(), 0);
         return;
     }
 
@@ -1376,13 +1420,13 @@ OverlayImpl::relay(
     auto const enabledTarget = app_.config().txReduceRelayMinPeers +
         ((total - minRelay) * app_.config().txRelayPercentage / 100);
 
-    txMetrics_.addMetrics(enabledTarget, toSkip.size(), disabled);
+    txMetrics_.addMetrics(enabledTarget, legacySkip.size(), disabled);
 
     if (enabledTarget > enabledInSkip)
         std::shuffle(peers.begin(), peers.end(), defaultPrng());
 
     JLOG(journal_.trace()) << "relaying tx, total peers " << peers.size() << " selected "
-                           << enabledTarget << " skip " << toSkip.size() << " disabled "
+                           << enabledTarget << " skip " << legacySkip.size() << " disabled "
                            << disabled;
 
     // count skipped peers with the enabled feature towards the quota

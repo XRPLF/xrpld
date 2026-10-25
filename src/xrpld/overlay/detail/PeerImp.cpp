@@ -14,6 +14,7 @@
 #include <xrpld/overlay/Peer.h>
 #include <xrpld/overlay/PeerTxStats.h>
 #include <xrpld/overlay/ReduceRelayCommon.h>
+#include <xrpld/overlay/TxBatches.h>
 #include <xrpld/overlay/detail/Handshake.h>
 #include <xrpld/overlay/detail/OverlayImpl.h>
 #include <xrpld/overlay/detail/ProtocolMessage.h>
@@ -176,6 +177,7 @@ PeerImp::PeerImp(
     , ledgerReplayEnabled_(
           peerFeatureEnabled(headers_, kFeatureLedgerReplay, app_.config().ledgerReplay))
     , ledgerReplayMsgHandler_(app, app.getLedgerReplayer())
+    , txBatchEnabled_(peerFeatureEnabled(headers_, kFeatureTxBatch, app_.config().txBatchEnable))
 {
     JLOG(journal_.info())
         << "compression enabled " << (compressionEnabled_ == Compressed::On)
@@ -550,6 +552,8 @@ PeerImp::supportsFeature(ProtocolFeature f) const
             return protocol_ >= makeProtocol(2, 3);
         case ProtocolFeature::LedgerReplay:
             return ledgerReplayEnabled_;
+        case ProtocolFeature::TxBatch:
+            return txBatchEnabled_;
     }
     return false;
 }
@@ -2926,6 +2930,39 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMTransactions> const& m)
 }
 
 void
+PeerImp::onMessage(std::shared_ptr<protocol::TMTxBatch> const& m)
+{
+    if (!txBatchEnabled_)
+    {
+        fee_.update(resource::kFeeMalformedRequest, "tx batch disabled");
+        return;
+    }
+    fee_.update(overlay_.txBatches().onBatch(shared_from_this(), m), "tx batch");
+}
+
+void
+PeerImp::onMessage(std::shared_ptr<protocol::TMBatchAck> const& m)
+{
+    if (!txBatchEnabled_)
+    {
+        fee_.update(resource::kFeeMalformedRequest, "batch ack disabled");
+        return;
+    }
+    fee_.update(overlay_.txBatches().onAck(shared_from_this(), *m), "batch ack");
+}
+
+void
+PeerImp::onMessage(std::shared_ptr<protocol::TMGetTxBatches> const& m)
+{
+    if (!txBatchEnabled_)
+    {
+        fee_.update(resource::kFeeMalformedRequest, "get tx batches disabled");
+        return;
+    }
+    fee_.update(overlay_.txBatches().onGetBatches(shared_from_this(), *m), "get tx batches");
+}
+
+void
 PeerImp::onMessage(std::shared_ptr<protocol::TMSquelch> const& m)
 {
     dispatch(strand_, [self = shared_from_this(), m] {
@@ -3212,6 +3249,18 @@ PeerImp::checkTransaction(
             }
             app_.getHashRouter().setFlags(stx->getTransactionID(), HashRouterFlags::BAD);
             charge(resource::kFeeInvalidSignature, "tx (impossible)");
+            return;
+        }
+
+        // A validator taking batches checks the transaction once and batches it; its open ledger
+        // never applies it.
+        if (auto& batches = overlay_.txBatches(); batches.validatorPath())
+        {
+            auto const processStart = PeerTxStats::Clock::now();
+            stats.add(Check::Local, PeerTxStats::nanos(processStart - start) - sigNs);
+            if (!batches.acceptRelayed(stx))
+                charge(resource::kFeeUselessData, "tx fails batch check");
+            stats.addSince(Check::Process, processStart);
             return;
         }
 

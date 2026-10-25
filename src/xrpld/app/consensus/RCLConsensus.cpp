@@ -17,6 +17,8 @@
 #include <xrpld/app/misc/ValidatorKeys.h>
 #include <xrpld/app/misc/ValidatorList.h>
 #include <xrpld/overlay/Overlay.h>
+#include <xrpld/overlay/TxBatchStore.h>
+#include <xrpld/overlay/TxBatches.h>
 #include <xrpld/overlay/predicates.h>
 
 #include <xrpl/basics/Log.h>
@@ -346,6 +348,26 @@ addInitialPositionTxs(
     return young;
 }
 
+std::size_t
+addBatchPositionTxs(
+    OpenView const* view,
+    TxBatchStore const& store,
+    SHAMap& set,
+    LedgerIndex closingSeq)
+{
+    std::size_t added = 0;
+    store.forEachPositionTx(closingSeq, [&](std::shared_ptr<STTx const> const& tx) {
+        auto const& id = tx->getTransactionID();
+        if (view && !view->txExists(id))
+            return;
+        Serializer s;
+        tx->add(s);
+        set.addItem(SHAMapNodeType::TnTransactionNm, makeShamapitem(id, s.slice()));
+        ++added;
+    });
+    return added;
+}
+
 auto
 RCLConsensus::Adaptor::onClose(
     RCLCxLedger const& ledger,
@@ -374,12 +396,30 @@ RCLConsensus::Adaptor::onClose(
     auto initialSet = std::make_shared<SHAMap>(SHAMapType::TRANSACTION, app_.getNodeFamily());
     initialSet->setUnbacked();
 
-    // Propose the open transactions the other validators almost certainly hold; standalone
-    // has no other validators, so it takes every one.
-    auto const minAge =
-        app_.config().standalone() ? std::chrono::milliseconds{0} : parms_.txMinAgeAtClose;
-    auto const youngDeferred =
-        addInitialPositionTxs(*initialLedger, *initialSet, closeWall, minAge);
+    // Propose what the other validators hold: with transaction batches, the certified batches
+    // sealed before this ledger opened; otherwise the open transactions first seen long enough
+    // ago. Standalone has no other validators, so it takes every open transaction.
+    auto& batches = app_.getOverlay().txBatches();
+    bool const fromBatches = batches.enabled() && !app_.config().standalone() && batches.active();
+    std::size_t positionBatched = 0;
+    std::size_t positionFallback = 0;
+    std::size_t youngDeferred = 0;
+    if (fromBatches)
+    {
+        // A validator's open ledger holds none of the batched transactions.
+        positionBatched = addBatchPositionTxs(
+            batches.validatorPath() ? nullptr : initialLedger.get(),
+            batches.store(),
+            *initialSet,
+            prevLedger->header().seq + 1);
+    }
+    else
+    {
+        auto const minAge =
+            app_.config().standalone() ? std::chrono::milliseconds{0} : parms_.txMinAgeAtClose;
+        youngDeferred = addInitialPositionTxs(*initialLedger, *initialSet, closeWall, minAge);
+        positionFallback = initialLedger->txCount() - youngDeferred;
+    }
 
     // Add pseudo-transactions to the set
     if (app_.config().standalone() || (proposing && !wrongLCL))
@@ -427,12 +467,16 @@ RCLConsensus::Adaptor::onClose(
                                    .count()
                             << " open_ms=" << openMs << " txs=" << initialTxs
                             << " close_resolution_s=" << closeResolution.count()
-                            << " young_deferred=" << youngDeferred;
+                            << " young_deferred=" << youngDeferred
+                            << " pos_batch=" << positionBatched
+                            << " pos_fallback=" << positionFallback;
     }
 
     // The peer transaction receive totals since the previous close; taking them resets them.
     auto const peerTx = app_.getOverlay().peerTxStats().take();
     JLOG(perfJ_.info()) << "peertx seq=" << ledger.seq() + 1 << ' ' << peerTx;
+    if (auto& batches = app_.getOverlay().txBatches(); batches.enabled())
+        JLOG(perfJ_.info()) << "txbatches seq=" << ledger.seq() + 1 << ' ' << batches.takeStats();
 
     if (!wrongLCL)
     {
@@ -588,6 +632,20 @@ RCLConsensus::Adaptor::doAccept(
         txqUs);
     auto const buildUs = perf::elapsedUs(stepStart);
 
+    // Batched transactions this ledger applied or failed for good leave later positions.
+    if (auto& batches = app_.getOverlay().txBatches(); batches.enabled())
+    {
+        HashSet<uint256> retry;
+        for (auto const& r : retriableTxs)
+            retry.insert(r.first.getTXID());
+        std::vector<uint256> resolved;
+        result.txns.map->visitLeaves([&](boost::intrusive_ptr<SHAMapItem const> const& item) {
+            if (!retry.contains(item->key()))
+                resolved.push_back(item->key());
+        });
+        batches.store().resolve(built.seq(), resolved, TxBatchStore::Clock::now());
+    }
+
     auto const newLCLHash = built.id();
     JLOG(j_.debug()) << "Built ledger #" << built.seq() << ": " << newLCLHash;
 
@@ -721,6 +779,22 @@ RCLConsensus::Adaptor::doAccept(
         }
 
         disputesUs = perf::elapsedUs(stepStart);
+
+        // A validator's batched retries stay in the batch store for later positions.
+        if (auto& batches = app_.getOverlay().txBatches(); batches.validatorPath())
+        {
+            for (auto it = retriableTxs.begin(); it != retriableTxs.end();)
+            {
+                if (batches.store().pending(it->first.getTXID()))
+                {
+                    it = retriableTxs.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
 
         // Build new open ledger
         std::unique_lock lock{app_.getMasterMutex(), std::defer_lock};

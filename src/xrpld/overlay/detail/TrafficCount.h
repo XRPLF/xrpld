@@ -178,6 +178,11 @@ public:
         // TMTransactions
         RequestedTransactions,
 
+        // TMTxBatch, TMBatchAck and TMGetTxBatches
+        TxBatch,
+        BatchAck,
+        GetTxBatches,
+
         // The total p2p bytes sent and received on the wire
         Total,
 
@@ -314,6 +319,9 @@ public:
             {Category::ReplayDeltaResponse, "replay_delta_response"},
             {Category::HaveTransactions, "have_transactions"},
             {Category::RequestedTransactions, "requested_transactions"},
+            {Category::TxBatch, "tx_batch"},
+            {Category::BatchAck, "batch_ack"},
+            {Category::GetTxBatches, "get_tx_batches"},
             {Category::Total, "total"},
         };
 
@@ -380,6 +388,9 @@ protected:
         {Category::ReplayDeltaResponse, {Category::ReplayDeltaResponse}},
         {Category::HaveTransactions, {Category::HaveTransactions}},
         {Category::RequestedTransactions, {Category::RequestedTransactions}},
+        {Category::TxBatch, {Category::TxBatch}},
+        {Category::BatchAck, {Category::BatchAck}},
+        {Category::GetTxBatches, {Category::GetTxBatches}},
         {Category::Total, {Category::Total}},
         {Category::Unknown, {Category::Unknown}},
     };

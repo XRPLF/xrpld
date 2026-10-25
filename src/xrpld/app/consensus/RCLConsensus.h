@@ -44,6 +44,7 @@ namespace xrpl {
 class InboundTransactions;
 class LocalTxs;
 class LedgerMaster;
+class TxBatchStore;
 class ValidatorKeys;
 
 /**
@@ -58,6 +59,19 @@ addInitialPositionTxs(
     SHAMap& set,
     TxSeenTime closeTime,
     std::chrono::milliseconds minAge);
+
+/**
+ * Add to `set` each unresolved transaction of the certified batches in `store` that were sealed
+ * before ledger `closingSeq` opened; with `view`, only those also in it.
+ *
+ * @return the number of transactions added
+ */
+std::size_t
+addBatchPositionTxs(
+    OpenView const* view,
+    TxBatchStore const& store,
+    SHAMap& set,
+    LedgerIndex closingSeq);
 
 /**
  * Manages the generic consensus algorithm for use by the RCL.

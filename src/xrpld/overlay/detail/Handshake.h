@@ -82,6 +82,7 @@ verifyHandshake(
  * enabled
  * @param vpReduceRelayEnabled if true then validation/proposal reduce-relay
  * feature is enabled
+ * @param txBatchEnabled if true then the transaction batch feature is enabled
  * @return http request with empty body
  */
 RequestType
@@ -90,7 +91,8 @@ makeRequest(
     bool comprEnabled,
     bool ledgerReplayEnabled,
     bool txReduceRelayEnabled,
-    bool vpReduceRelayEnabled);
+    bool vpReduceRelayEnabled,
+    bool txBatchEnabled = false);
 
 /**
  * Make http response
@@ -129,6 +131,8 @@ static constexpr char kFeatureVprr[] = "vprr";
 static constexpr char kFeatureTxrr[] = "txrr";
 // ledger replay
 static constexpr char kFeatureLedgerReplay[] = "ledgerreplay";
+// transaction batches with availability acknowledgements
+static constexpr char kFeatureTxBatch[] = "txbatch";
 static constexpr char kDelimFeature[] = ";";
 static constexpr char kDelimValue[] = ",";
 
@@ -206,6 +210,7 @@ peerFeatureEnabled(Headers const& request, std::string const& feature, bool conf
  * enabled
  * @param vpReduceRelayEnabled if true then validation/proposal reduce-relay
  * base squelch feature is enabled
+ * @param txBatchEnabled if true then the transaction batch feature is enabled
  * @return X-Protocol-Ctl header value
  */
 std::string
@@ -213,7 +218,8 @@ makeFeaturesRequestHeader(
     bool comprEnabled,
     bool ledgerReplayEnabled,
     bool txReduceRelayEnabled,
-    bool vpReduceRelayEnabled);
+    bool vpReduceRelayEnabled,
+    bool txBatchEnabled = false);
 
 /**
  * Make response header X-Protocol-Ctl value with supported features.
@@ -227,6 +233,7 @@ makeFeaturesRequestHeader(
  * enabled
  * @param vpReduceRelayEnabled if true then validation/proposal reduce-relay
  * base squelch feature is enabled
+ * @param txBatchEnabled if true then the transaction batch feature is enabled
  * @return X-Protocol-Ctl header value
  */
 std::string
@@ -235,6 +242,7 @@ makeFeaturesResponseHeader(
     bool comprEnabled,
     bool ledgerReplayEnabled,
     bool txReduceRelayEnabled,
-    bool vpReduceRelayEnabled);
+    bool vpReduceRelayEnabled,
+    bool txBatchEnabled = false);
 
 }  // namespace xrpl

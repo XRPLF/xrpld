@@ -212,6 +212,8 @@ private:
 
     bool ledgerReplayEnabled_ = false;
     LedgerReplayMsgHandler ledgerReplayMsgHandler_;
+    // true if both sides negotiated transaction batches.
+    bool txBatchEnabled_ = false;
 
     friend class OverlayImpl;
 
@@ -633,6 +635,12 @@ public:
     void
     onMessage(std::shared_ptr<protocol::TMTransactions> const& m);
     void
+    onMessage(std::shared_ptr<protocol::TMTxBatch> const& m);
+    void
+    onMessage(std::shared_ptr<protocol::TMBatchAck> const& m);
+    void
+    onMessage(std::shared_ptr<protocol::TMGetTxBatches> const& m);
+    void
     onMessage(std::shared_ptr<protocol::TMSquelch> const& m);
     void
     onMessage(std::shared_ptr<protocol::TMProofPathRequest> const& m);
@@ -813,6 +821,7 @@ PeerImp::PeerImp(
     , ledgerReplayEnabled_(
           peerFeatureEnabled(headers_, kFeatureLedgerReplay, app_.config().ledgerReplay))
     , ledgerReplayMsgHandler_(app, app.getLedgerReplayer())
+    , txBatchEnabled_(peerFeatureEnabled(headers_, kFeatureTxBatch, app_.config().txBatchEnable))
 {
     readBuffer_.commit(
         boost::asio::buffer_copy(readBuffer_.prepare(boost::asio::buffer_size(buffers)), buffers));

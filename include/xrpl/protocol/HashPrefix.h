@@ -112,6 +112,16 @@ enum class HashPrefix : std::uint32_t {
      * inner transaction to multi-sign as the sponsor
      */
     SponsorTxMultiSign = detail::makeHashPrefix('S', 'P', 'M'),
+
+    /**
+     * transaction batch a validator seals and signs
+     */
+    TxBatch = detail::makeHashPrefix('B', 'T', 'X'),
+
+    /**
+     * acknowledgement that a validator holds a transaction batch
+     */
+    TxBatchAck = detail::makeHashPrefix('B', 'A', 'K'),
 };
 
 template <class Hasher>
