@@ -832,6 +832,66 @@ TEST(ConsensusTimingTest, behind_observer_catches_up)
         EXPECT_GE(p->fullyValidatedLedger.seq() + Ledger::Seq{1}, majoritySeq) << p->id;
 }
 
+namespace {
+// Seven validators (quorum 6) boot a ledger file: a fully validated ledger past
+// genesis that closed an hour ago. Five start at once and accept the next
+// ledger before the last two start `lateBy` later. Five full validations are
+// short of quorum, so nothing validates until a late starter proposes, and it
+// proposes only after it accepts a ledger as an observer in step with the five.
+void
+lateStartersJoin(csf::SimDuration lateBy)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    Sim sim;
+    PeerGroup early = sim.createGroup(5);
+    PeerGroup late = sim.createGroup(2);
+    PeerGroup network = early + late;
+    network.trustAndConnect(network, 20ms);
+    RoundLog log;
+    sim.collectors.add(log);
+
+    Ledger const genesis{Ledger::MakeGenesis{}};
+    Ledger const seed = sim.oracle.accept(
+        genesis, TxSetType{}, genesis.closeTimeResolution(), (*early.begin())->now() - 1h);
+    for (Peer* p : network)
+    {
+        p->ledgers[seed.id()] = seed;
+        p->lastClosedLedger = seed;
+        p->fullyValidatedLedger = seed;
+    }
+    auto const start = sim.scheduler.now();
+    for (Peer* p : early)
+        p->start();
+    sim.scheduler.in(lateBy, [&late] {
+        for (Peer* p : late)
+            p->start();
+    });
+    sim.scheduler.stepFor(60s);
+
+    // The five accepted a ledger before the late starters started.
+    ASSERT_FALSE(log.acceptedAt.empty());
+    EXPECT_LT(log.acceptedAt.begin()->second.begin()->second, start + lateBy);
+    EXPECT_EQ(sim.branches(), 1u);
+    EXPECT_TRUE(log.identicalValidatedLedgers());
+    for (Peer const* p : network)
+        EXPECT_GE(p->fullyValidatedLedger.seq(), seed.seq() + Ledger::Seq{10}) << p->id;
+}
+}  // namespace
+
+TEST(ConsensusTimingTest, late_starters_join_after_one_ledger)
+{
+    using namespace std::chrono_literals;
+    lateStartersJoin(3500ms);
+}
+
+TEST(ConsensusTimingTest, late_starters_join_after_several_ledgers)
+{
+    using namespace std::chrono_literals;
+    lateStartersJoin(10s);
+}
+
 // A dispute's required agreement rises with avalanche rounds: two rounds at
 // 50 percent, then 65, then 70, then 95; checks between rounds keep it.
 TEST(ConsensusTimingTest, avalanche_thresholds_by_round)
