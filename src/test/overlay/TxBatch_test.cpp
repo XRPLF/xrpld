@@ -26,6 +26,7 @@
 #include <xrpl/core/HashRouter.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/json/json_value.h>
+#include <xrpl/json/to_string.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/KeyType.h>
@@ -925,6 +926,33 @@ class TxBatch_test : public beast::unit_test::Suite
     }
 
     void
+    testValidatorFailHardSubmit()
+    {
+        testcase("A validator applies a fail-hard client submit to its open ledger");
+        Env env{*this, batchConfig(true, {})};
+        auto const txs = payments(env, 1);
+        auto const peer = makeBatchPeer(env);
+
+        json::Value params;
+        params[jss::tx_blob] = strHex(txs[0]->getSerializer().slice());
+        params[jss::fail_hard] = true;
+        auto const result = env.rpc("json", "submit", to_string(params))[jss::result];
+        BEAST_EXPECT(result[jss::engine_result] == "tesSUCCESS");
+        BEAST_EXPECT(result[jss::applied] == true);
+        BEAST_EXPECT(env.current()->txExists(txs[0]->getTransactionID()));
+
+        env.app().getOverlay().txBatches().tick();
+        env.app().getJobQueue().rendezvous();
+        // Its relay still reaches peers through a batch.
+        auto const sent = sentOf<protocol::TMTxBatch>(*peer, protocol::mtTX_BATCH);
+        if (BEAST_EXPECT(sent.size() == 1))
+        {
+            BEAST_EXPECT(sent.front().transactions_size() == 1);
+            BEAST_EXPECT(sent.front().transactions(0) == serialized(*txs[0]));
+        }
+    }
+
+    void
     testValidatorAdmission()
     {
         testcase("A validator's batched client submits stay under its admission share");
@@ -1037,6 +1065,7 @@ public:
         testValidatorRelayedSkipsOpenLedger();
         testValidatorBatchSkipsOpenLedger();
         testValidatorClientSubmit();
+        testValidatorFailHardSubmit();
         testValidatorAdmission();
         testIdenticalBuild();
     }
