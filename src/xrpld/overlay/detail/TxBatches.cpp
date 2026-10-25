@@ -546,13 +546,13 @@ TxBatches::admit(std::shared_ptr<STTx const> const& tx)
     auto const& id = tx->getTransactionID();
     // One batch per transaction on this node while a held batch carries it unresolved; once its
     // batch expires outside a ledger, a resubmit is batched again.
-    if (!app_.getHashRouter().setFlags(id, HashRouterFlags::BATCHED) && store_.pending(id))
-        return;
+    bool const flagged = !app_.getHashRouter().setFlags(id, HashRouterFlags::BATCHED);
     bool full = false;
     {
         std::scoped_lock const lock(sealMutex_);
-        if (!queued_.insert(id).second)
+        if (queued_.contains(id) || (flagged && store_.pending(id)))
             return;
+        queued_.insert(id);
         pending_.push_back(tx);
         full = pending_.size() >= sealTxs_;
     }

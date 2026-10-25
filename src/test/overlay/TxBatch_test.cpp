@@ -44,14 +44,17 @@
 #include <xrpl.pb.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1095,6 +1098,63 @@ class TxBatch_test : public beast::unit_test::Suite
     }
 
     void
+    testConcurrentResubmit()
+    {
+        testcase("A resubmit racing a seal is batched once");
+        Env env{*this, batchConfig(true, {}, kTxBatchMaxTxs)};
+        constexpr std::size_t kRounds = 400;
+        constexpr std::size_t kPerRound = 25;
+        constexpr std::size_t kResubmitters = 3;
+        auto const txs = payments(env, kRounds * kPerRound);
+        auto& batches = env.app().getOverlay().txBatches();
+        auto const peer = makeBatchPeer(env);
+
+        for (std::size_t round = 0; round < kRounds; ++round)
+        {
+            auto const first = txs.begin() + round * kPerRound;
+            auto const last = first + kPerRound;
+            for (auto it = first; it != last; ++it)
+                batches.admit(*it);
+            std::atomic<bool> sealed{false};
+            std::vector<std::thread> resubmitters;
+            resubmitters.reserve(kResubmitters);
+            for (std::size_t t = 0; t < kResubmitters; ++t)
+            {
+                resubmitters.emplace_back([&] {
+                    while (!sealed.load())
+                    {
+                        for (auto it = first; it != last; ++it)
+                            batches.admit(*it);
+                    }
+                });
+            }
+            batches.tick();
+            sealed = true;
+            for (auto& t : resubmitters)
+                t.join();
+        }
+        batches.tick();
+        env.app().getJobQueue().rendezvous();
+
+        std::set<uint256> digests;
+        std::map<uint256, std::size_t> carried;
+        for (auto const& m : sentOf<protocol::TMTxBatch>(*peer, protocol::mtTX_BATCH))
+        {
+            if (!digests.insert(digestOf(m)).second)
+                continue;
+            for (auto const& raw : m.transactions())
+                ++carried[sha512Half(HashPrefix::TransactionId, makeSlice(raw))];
+        }
+        std::size_t duplicated = 0;
+        for (auto const& tx : txs)
+        {
+            if (carried[tx->getTransactionID()] != 1)
+                ++duplicated;
+        }
+        BEAST_EXPECT(duplicated == 0);
+    }
+
+    void
     testValidatorAdmission()
     {
         testcase("A validator's batched client submits stay under its admission share");
@@ -1211,6 +1271,7 @@ public:
         testValidatorClientSubmit();
         testValidatorFailHardSubmit();
         testResubmitAfterExpiry();
+        testConcurrentResubmit();
         testValidatorAdmission();
         testIdenticalBuild();
     }
