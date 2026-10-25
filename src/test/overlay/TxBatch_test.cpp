@@ -313,6 +313,34 @@ class TxBatch_test : public beast::unit_test::Suite
     }
 
     void
+    testUncertifiedResend()
+    {
+        testcase("An author's batch that stays uncertified is due to be sent again");
+        using namespace std::chrono_literals;
+        auto const author = makeKeys();
+        auto const other = makeKeys();
+        auto const v2 = makeKeys();
+        auto const now = Clock::now();
+        TxBatchStore store{2};
+        auto const mine = makeStoreBatch(author, 1, 5, {});
+        auto const theirs = makeStoreBatch(other, 1, 5, {});
+        for (auto const& b : {mine, theirs})
+        {
+            store.add(b, now);
+            store.addAck(b->digest, PublicKey{b->author}, std::nullopt, now);
+        }
+        BEAST_EXPECT(store.uncertified(author.pk, now + 100ms, 250ms).empty());
+        auto due = store.uncertified(author.pk, now + 300ms, 250ms);
+        if (BEAST_EXPECT(due.size() == 1))
+            BEAST_EXPECT(due.front()->digest == mine->digest);
+        // Not again until another retry interval passes.
+        BEAST_EXPECT(store.uncertified(author.pk, now + 400ms, 250ms).empty());
+        BEAST_EXPECT(store.uncertified(author.pk, now + 600ms, 250ms).size() == 1);
+        store.addAck(mine->digest, v2.pk, 3, now);
+        BEAST_EXPECT(store.uncertified(author.pk, now + 2s, 250ms).empty());
+    }
+
+    void
     testPositionTxs()
     {
         testcase("Positions take certified batches sealed before the closing ledger");
@@ -746,6 +774,7 @@ public:
         testCertification();
         testClaim();
         testFetchList();
+        testUncertifiedResend();
         testPositionTxs();
         testConfig();
         testSealing();

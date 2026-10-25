@@ -179,6 +179,22 @@ TxBatchStore::ask(uint256 const& digest, Clock::time_point now, Clock::duration 
     return true;
 }
 
+std::vector<std::shared_ptr<TxBatch const>>
+TxBatchStore::uncertified(PublicKey const& author, Clock::time_point now, Clock::duration retry)
+{
+    std::vector<std::shared_ptr<TxBatch const>> out;
+    std::scoped_lock const lock(mutex_);
+    for (auto& [_, e] : entries_)
+    {
+        if (!e.batch || e.batch->author != author || certifiedLocked(e) ||
+            now - e.asked.value_or(e.created) < retry)
+            continue;
+        e.asked = now;
+        out.push_back(e.batch);
+    }
+    return out;
+}
+
 void
 TxBatchStore::forEachPositionTx(
     LedgerIndex closingSeq,

@@ -562,8 +562,17 @@ void
 TxBatches::tick()
 {
     updateCertifyAcks();
-    if (authoring())
+    if (keys_)
+    {
+        auto const& signing = keys_->signing;
         seal();
+        // An uncertified batch of ours goes out again, marked so a copy is not charged.
+        for (auto const& b : store_.uncertified(signing, TxBatchStore::Clock::now(), kFetchRetry))
+        {
+            sendToFeaturePeers(std::make_shared<Message>(toWire(*b, true), protocol::mtTX_BATCH));
+            count(Stat::Resent);
+        }
+    }
     fetch();
 }
 
@@ -621,7 +630,8 @@ TxBatches::takeStats()
         "asked",
         "fetched",
         "rejected",
-        "excluded"};
+        "excluded",
+        "resent"};
     std::string out;
     for (std::size_t i = 0; i < stats_.size(); ++i)
     {

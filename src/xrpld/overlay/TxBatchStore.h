@@ -155,6 +155,13 @@ public:
     ask(uint256 const& digest, Clock::time_point now, Clock::duration retry);
 
     /**
+     * Batches signed by `author` that this node holds and that are not certified, sent or last
+     * returned more than `retry` before `now`; each is marked returned at `now`.
+     */
+    std::vector<std::shared_ptr<TxBatch const>>
+    uncertified(PublicKey const& author, Clock::time_point now, Clock::duration retry);
+
+    /**
      * Call `f` once for each unresolved transaction of the certified batches this node holds that
      * were sealed before ledger `closingSeq` opened.
      */

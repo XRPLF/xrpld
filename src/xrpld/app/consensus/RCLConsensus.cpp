@@ -348,6 +348,26 @@ addInitialPositionTxs(
     return young;
 }
 
+std::size_t
+addBatchPositionTxs(
+    OpenView const* view,
+    TxBatchStore const& store,
+    SHAMap& set,
+    LedgerIndex closingSeq)
+{
+    std::size_t added = 0;
+    store.forEachPositionTx(closingSeq, [&](std::shared_ptr<STTx const> const& tx) {
+        auto const& id = tx->getTransactionID();
+        if (view && !view->txExists(id))
+            return;
+        Serializer s;
+        tx->add(s);
+        set.addItem(SHAMapNodeType::TnTransactionNm, makeShamapitem(id, s.slice()));
+        ++added;
+    });
+    return added;
+}
+
 auto
 RCLConsensus::Adaptor::onClose(
     RCLCxLedger const& ledger,
@@ -376,12 +396,26 @@ RCLConsensus::Adaptor::onClose(
     auto initialSet = std::make_shared<SHAMap>(SHAMapType::TRANSACTION, app_.getNodeFamily());
     initialSet->setUnbacked();
 
-    // Propose the open transactions the other validators almost certainly hold; standalone
-    // has no other validators, so it takes every one.
-    auto const minAge =
-        app_.config().standalone() ? std::chrono::milliseconds{0} : parms_.txMinAgeAtClose;
-    auto const youngDeferred =
-        addInitialPositionTxs(*initialLedger, *initialSet, closeWall, minAge);
+    // Propose what the other validators hold: with transaction batches, the certified batches
+    // sealed before this ledger opened; otherwise the open transactions first seen long enough
+    // ago. Standalone has no other validators, so it takes every open transaction.
+    auto& batches = app_.getOverlay().txBatches();
+    bool const fromBatches = batches.enabled() && !app_.config().standalone();
+    std::size_t positionBatched = 0;
+    std::size_t positionFallback = 0;
+    std::size_t youngDeferred = 0;
+    if (fromBatches)
+    {
+        positionBatched = addBatchPositionTxs(
+            initialLedger.get(), batches.store(), *initialSet, prevLedger->header().seq + 1);
+    }
+    else
+    {
+        auto const minAge =
+            app_.config().standalone() ? std::chrono::milliseconds{0} : parms_.txMinAgeAtClose;
+        youngDeferred = addInitialPositionTxs(*initialLedger, *initialSet, closeWall, minAge);
+        positionFallback = initialLedger->txCount() - youngDeferred;
+    }
 
     // Add pseudo-transactions to the set
     if (app_.config().standalone() || (proposing && !wrongLCL))
@@ -429,7 +463,9 @@ RCLConsensus::Adaptor::onClose(
                                    .count()
                             << " open_ms=" << openMs << " txs=" << initialTxs
                             << " close_resolution_s=" << closeResolution.count()
-                            << " young_deferred=" << youngDeferred;
+                            << " young_deferred=" << youngDeferred
+                            << " pos_batch=" << positionBatched
+                            << " pos_fallback=" << positionFallback;
     }
 
     // The peer transaction receive totals since the previous close; taking them resets them.

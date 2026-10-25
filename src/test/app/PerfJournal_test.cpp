@@ -541,7 +541,15 @@ class PerfJournal_test : public beast::unit_test::Suite
         {
             auto const& fl = closes.front();
             BEAST_EXPECT(hasCounts(
-                fl, {"seq", "close_ms", "open_ms", "txs", "close_resolution_s", "young_deferred"}));
+                fl,
+                {"seq",
+                 "close_ms",
+                 "open_ms",
+                 "txs",
+                 "close_resolution_s",
+                 "young_deferred",
+                 "pos_batch",
+                 "pos_fallback"}));
             BEAST_EXPECT(fl.at("seq") == seq);
             BEAST_EXPECT(fl.at("txs") == "3");
             // Standalone closes take every open transaction.
@@ -745,6 +753,7 @@ class PerfJournal_test : public beast::unit_test::Suite
             "fetched",
             "rejected",
             "excluded",
+            "resent",
             "held",
             "certify_acks"};
         auto lines = events("txbatches");

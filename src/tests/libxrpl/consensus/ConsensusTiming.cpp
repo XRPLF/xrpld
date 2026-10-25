@@ -1,3 +1,4 @@
+#include <xrpl/beast/utility/Journal.h>
 #include <xrpl/consensus/Consensus.h>
 #include <xrpl/consensus/ConsensusCheckThrottle.h>
 #include <xrpl/consensus/ConsensusParms.h>
@@ -9,6 +10,7 @@
 #include <csf/Sim.h>
 #include <csf/SimTime.h>
 #include <csf/Tx.h>
+#include <csf/Validation.h>
 #include <csf/events.h>
 #include <csf/ledgers.h>
 #include <csf/random.h>
@@ -19,7 +21,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -337,6 +341,8 @@ struct JitterRun
     std::int64_t maxDisputes = 0;
     double meanEstablishMs = 0;
     std::size_t rounds = 0;
+    std::size_t batchMessagesLost = 0;
+    std::size_t batchesFetched = 0;
 };
 
 // Seven validators on 20 ms links take `tps` transactions per second for
@@ -344,7 +350,7 @@ struct JitterRun
 // each one 0 to 300 ms after it arrives, so at close some hold a transaction
 // that others do not yet. The run then goes on for `drain` without load.
 // With `spread`, the validators' heartbeats are spread across one period, so
-// they do not close at the same instant.
+// they do not close at the same instant. `setup` adjusts the peers before the run.
 JitterRun
 runRelayJitter(
     std::chrono::milliseconds txMinAge,
@@ -352,7 +358,8 @@ runRelayJitter(
     std::chrono::seconds load,
     std::chrono::seconds drain,
     TxLog& txLog,
-    bool spread = false)
+    bool spread = false,
+    std::function<void(csf::PeerGroup&)> const& setup = {})
 {
     using namespace csf;
     using namespace std::chrono_literals;
@@ -367,6 +374,8 @@ runRelayJitter(
     }
     if (spread)
         spreadHeartbeats(peers, ConsensusParms{});
+    if (setup)
+        setup(peers);
     RoundLog log;
     sim.collectors.add(log);
     sim.collectors.add(txLog);
@@ -404,6 +413,11 @@ runRelayJitter(
     run.maxDisputes = disputes.empty() ? -1 : std::ranges::max(disputes);
     run.meanEstablishMs = mean(fieldValues(peers, "establish_ms", 3));
     run.rounds = disputes.size() / peers.size();
+    for (Peer const* p : peers)
+    {
+        run.batchMessagesLost += p->batchMessagesLost;
+        run.batchesFetched += p->batchesFetched;
+    }
     return run;
 }
 
@@ -798,8 +812,8 @@ TEST(ConsensusTimingTest, behind_observer_catches_up)
 
     Sim sim;
     PeerGroup minority = sim.createGroup(2);
-    PeerGroup majorityA = sim.createGroup(3);
-    PeerGroup majorityB = sim.createGroup(5);
+    PeerGroup const majorityA = sim.createGroup(3);
+    PeerGroup const majorityB = sim.createGroup(5);
     PeerGroup majority = majorityA + majorityB;
     minority.trustAndConnect(minority + majorityA, 50ms);
     majority.trustAndConnect(majority, 50ms);
@@ -1022,6 +1036,54 @@ TEST(ConsensusTimingTest, young_tx_in_later_ledger)
     // A transaction waits at most for txMinAgeAtClose, the close after it
     // (rounds take about 1.25 s) and that round's establish and accept.
     EXPECT_LT(slowest, parms.txMinAgeAtClose + 2000ms);
+}
+
+// With transaction batches a position names only certified batches sealed before the closing
+// ledger opened, which every validator holds by then: no transaction in flight at close is
+// disputed, even with 5 percent of batch messages lost and one author 200 ms slower than the rest.
+// The same load relayed one transaction at a time disputes the transactions in flight, and K4's
+// first-seen age leaves a few.
+TEST(ConsensusTimingTest, batch_positions_no_in_flight_disputes)
+{
+    using namespace std::chrono_literals;
+    ConsensusParms const parms{};
+
+    TxLog beforeTxs;
+    auto const before = runRelayJitter(0ms, 200, 60s, 10s, beforeTxs, true);
+    TxLog ageTxs;
+    auto const age = runRelayJitter(parms.txMinAgeAtClose, 200, 60s, 10s, ageTxs, true);
+    TxLog batchTxs;
+    auto const batches =
+        runRelayJitter(0ms, 200, 60s, 10s, batchTxs, true, [](csf::PeerGroup& peers) {
+            for (csf::Peer* p : peers)
+            {
+                p->batchMode = true;
+                p->batchLoss = 0.05;
+            }
+            (*peers.begin())->batchSendDelay = 200ms;
+        });
+
+    for (auto const& [name, run] :
+         {std::pair{"before", before}, std::pair{"age", age}, std::pair{"batches", batches}})
+    {
+        ::testing::Test::RecordProperty(
+            std::string{name} + "_mean_disputes", std::to_string(run.meanDisputes));
+        ::testing::Test::RecordProperty(
+            std::string{name} + "_max_disputes", std::to_string(run.maxDisputes));
+        ::testing::Test::RecordProperty(
+            std::string{name} + "_mean_establish_ms", std::to_string(run.meanEstablishMs));
+        ::testing::Test::RecordProperty(std::string{name} + "_rounds", std::to_string(run.rounds));
+    }
+    ::testing::Test::RecordProperty("batches_lost", std::to_string(batches.batchMessagesLost));
+    ::testing::Test::RecordProperty("batches_fetched", std::to_string(batches.batchesFetched));
+
+    EXPECT_GE(before.meanDisputes, 10.0);
+    EXPECT_GE(batches.rounds, 20u);
+    EXPECT_EQ(batches.maxDisputes, 0);
+    // Losses happened and the fetch path recovered them.
+    EXPECT_GT(batches.batchMessagesLost, 0u);
+    EXPECT_GT(batches.batchesFetched, 0u);
+    EXPECT_LE(batches.meanEstablishMs, before.meanEstablishMs);
 }
 
 }  // namespace xrpl::test

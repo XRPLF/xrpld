@@ -168,6 +168,7 @@ private:
         Fetched,
         Rejected,
         Excluded,
+        Resent,
         Size
     };
 

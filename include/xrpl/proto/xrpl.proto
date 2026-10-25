@@ -358,7 +358,7 @@ message TMTxBatch {
   required uint32 ledgerSeq = 3;    // the author's open ledger sequence when it sealed the batch
   repeated bytes transactions = 4;  // serialized transactions
   required bytes signature = 5;     // the author's signature over the batch digest
-  optional bool fetched = 6;        // sent in reply to TMGetTxBatches
+  optional bool fetched = 6;        // sent again: a TMGetTxBatches reply or an author's re-send
 }
 
 // A validator holds the batch with this digest.
