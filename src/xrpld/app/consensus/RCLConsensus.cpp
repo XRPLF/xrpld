@@ -476,7 +476,9 @@ RCLConsensus::Adaptor::onClose(
     auto const peerTx = app_.getOverlay().peerTxStats().take();
     JLOG(perfJ_.info()) << "peertx seq=" << ledger.seq() + 1 << ' ' << peerTx;
     if (auto& batches = app_.getOverlay().txBatches(); batches.enabled())
+    {
         JLOG(perfJ_.info()) << "txbatches seq=" << ledger.seq() + 1 << ' ' << batches.takeStats();
+    }
 
     if (!wrongLCL)
     {
