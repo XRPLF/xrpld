@@ -457,6 +457,10 @@ TxBatches::onGetBatches(std::shared_ptr<Peer> const& peer, protocol::TMGetTxBatc
     digests.reserve(m.digests_size());
     for (auto const& d : m.digests())
         digests.push_back(uint256::fromRaw(d));
+    // Each digest is served once per request.
+    std::ranges::sort(digests);
+    auto const [last, end] = std::ranges::unique(digests);
+    digests.erase(last, end);
     app_.getJobQueue().addJob(
         JtRequestedTxn,
         "TxBatchReply",

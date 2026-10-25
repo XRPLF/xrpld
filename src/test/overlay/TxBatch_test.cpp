@@ -736,6 +736,15 @@ class TxBatch_test : public beast::unit_test::Suite
             BEAST_EXPECT(digestOf(replies.front()) == digest);
             BEAST_EXPECT(replies.front().signature() == m->signature());
         }
+
+        // A digest named many times in one request is served once.
+        auto repeat = std::make_shared<protocol::TMGetTxBatches>();
+        for (int i = 0; i < 64; ++i)
+            repeat->add_digests(digest.data(), digest.size());
+        asker->onMessage(repeat);
+        env.app().getJobQueue().rendezvous();
+        auto const again = sentOf<protocol::TMTxBatch>(*asker, protocol::mtTX_BATCH);
+        BEAST_EXPECTS(again.size() == 2, std::to_string(again.size()));
     }
 
     void
