@@ -120,7 +120,8 @@ public:
     add(std::shared_ptr<TxBatch const> batch, Clock::time_point now);
 
     /**
-     * Record that `validator` (a master key) holds `digest`, as told by peer `from`.
+     * Record that `validator` (a master key) holds `digest`, as told by peer `from`; `sealedIn` is
+     * the sealing ledger named by the author's signed batch, when this node has seen it.
      *
      * @return true when this acknowledgement certified the batch
      */
@@ -129,7 +130,8 @@ public:
         uint256 const& digest,
         PublicKey const& validator,
         std::optional<PeerId> from,
-        Clock::time_point now);
+        Clock::time_point now,
+        std::optional<LedgerIndex> sealedIn = std::nullopt);
 
     [[nodiscard]] bool
     held(uint256 const& digest) const;
@@ -184,6 +186,30 @@ public:
         std::function<void(std::shared_ptr<STTx const> const&)> const& f) const;
 
     /**
+     * @return true when `forEachPositionTx(closingSeq, ...)` yields `txId`
+     */
+    [[nodiscard]] bool
+    positionTx(uint256 const& txId, LedgerIndex closingSeq) const;
+
+    /**
+     * Certified batches this node does not hold and has not rejected.
+     */
+    struct Unheld
+    {
+        /**
+         * Sealed before ledger `closingSeq` opened, by the author's signed batch.
+         */
+        std::size_t eligible = 0;
+        /**
+         * Known only from acknowledgements, so their sealing ledger is unknown.
+         */
+        std::size_t unknownSeal = 0;
+    };
+
+    [[nodiscard]] Unheld
+    unheld(LedgerIndex closingSeq) const;
+
+    /**
      * @return true when `txId` is in a batch this node holds and no ledger has resolved it
      */
     [[nodiscard]] bool
@@ -210,6 +236,8 @@ private:
         std::vector<PeerId> sources;
         Clock::time_point created;
         std::optional<Clock::time_point> asked;
+        // The sealing ledger the author's signed batch names, once seen.
+        std::optional<LedgerIndex> sealedIn;
         bool certified = false;
         bool rejected = false;
     };
@@ -223,8 +251,8 @@ private:
     std::map<std::pair<PublicKey, std::uint64_t>, uint256> claims_;
     // Transactions a built ledger resolved, by the sequence of that ledger.
     HashMap<uint256, LedgerIndex> resolved_;
-    // Held batches that carry each transaction.
-    HashMap<uint256, std::size_t> txRefs_;
+    // Digests of the held batches that carry each transaction.
+    HashMap<uint256, std::vector<uint256>> txBatches_;
     LedgerIndex lastBuilt_ = 0;
 };
 

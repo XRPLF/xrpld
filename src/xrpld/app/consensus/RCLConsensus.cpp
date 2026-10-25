@@ -368,6 +368,33 @@ addBatchPositionTxs(
     return added;
 }
 
+bool
+isBatchPositionTx(
+    OpenView const* view,
+    TxBatchStore const& store,
+    uint256 const& txId,
+    LedgerIndex closingSeq)
+{
+    return store.positionTx(txId, closingSeq) && ((view == nullptr) || view->txExists(txId));
+}
+
+bool
+RCLConsensus::Adaptor::positionFromBatches() const
+{
+    auto const& batches = app_.getOverlay().txBatches();
+    return batches.enabled() && !app_.config().standalone() && batches.active();
+}
+
+bool
+RCLConsensus::Adaptor::mustInclude(RCLCxLedger const& prevLedger, RCLCxTx const& tx) const
+{
+    if (!positionFromBatches())
+        return false;
+    auto& batches = app_.getOverlay().txBatches();
+    auto const open = batches.validatorPath() ? nullptr : app_.getOpenLedger().current();
+    return isBatchPositionTx(open.get(), batches.store(), tx.id(), prevLedger.seq() + 1);
+}
+
 auto
 RCLConsensus::Adaptor::onClose(
     RCLCxLedger const& ledger,
@@ -400,7 +427,7 @@ RCLConsensus::Adaptor::onClose(
     // sealed before this ledger opened; otherwise the open transactions first seen long enough
     // ago. Standalone has no other validators, so it takes every open transaction.
     auto& batches = app_.getOverlay().txBatches();
-    bool const fromBatches = batches.enabled() && !app_.config().standalone() && batches.active();
+    bool const fromBatches = positionFromBatches();
     std::size_t positionBatched = 0;
     std::size_t positionFallback = 0;
     std::size_t youngDeferred = 0;
@@ -461,6 +488,9 @@ RCLConsensus::Adaptor::onClose(
         // The close time resolution Consensus uses for this round.
         auto const closeResolution = getNextLedgerTimeResolution(
             ledger.closeTimeResolution(), ledger.closeAgree(), ledger.seq() + 1);
+        // Certified batches peers may propose that this node does not hold yet.
+        auto const unheld =
+            batches.enabled() ? batches.store().unheld(ledger.seq() + 1) : TxBatchStore::Unheld{};
         JLOG(perfJ_.info()) << "close seq=" << ledger.seq() + 1 << " close_ms="
                             << std::chrono::duration_cast<std::chrono::milliseconds>(
                                    closeWall.time_since_epoch())
@@ -469,7 +499,9 @@ RCLConsensus::Adaptor::onClose(
                             << " close_resolution_s=" << closeResolution.count()
                             << " young_deferred=" << youngDeferred
                             << " pos_batch=" << positionBatched
-                            << " pos_fallback=" << positionFallback;
+                            << " pos_fallback=" << positionFallback
+                            << " unheld_eligible=" << unheld.eligible
+                            << " unheld_unknown=" << unheld.unknownSeal;
     }
 
     // The peer transaction receive totals since the previous close; taking them resets them.

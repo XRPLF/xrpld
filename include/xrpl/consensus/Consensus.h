@@ -265,6 +265,11 @@ checkConsensus(
  *     // Whether any transactions are in the open ledger
  *     bool hasOpenTransactions() const;
  *
+ *     // Whether the ledger after prevLedger must carry the disputed tx; such
+ *     // a tx is adopted, not voted on, once no consensus without it can form,
+ *     // until the late avalanche state
+ *     bool mustInclude(Ledger const & prevLedger, Tx const & tx) const;
+ *
  *     // Number of proposers that have validated the given ledger
  *     std::size_t proposersValidated(Ledger::ID const & prevLedger) const;
  *
@@ -1663,8 +1668,36 @@ Consensus<Adaptor>::updateOurPositions(
     // Update votes on disputed transactions
     {
         std::optional<typename TxSetT::MutableTxSet> mutableSet;
+        // checkConsensus declares among three quarters of the proposers, minConsensusPct of them
+        // agreeing, so no consensus without a transaction can form once more than the rest of
+        // the participants include it; those not heard from count as excluding it.
+        bool const proposing = mode_.get() == ConsensusMode::Proposing;
+        auto const participants =
+            std::max(prevProposers_, currPeerPositions_.size()) + (proposing ? 1 : 0);
+        auto const leftOutPct = 100 - (parms.minConsensusPct * 3 / 4);
+        // Adoption ends at the late avalanche state, so a transaction some participants never
+        // hold is voted on after it.
+        bool const adopting = convergePercent_ <
+            parms.avalancheCutoffs.at(ConsensusParms::AvalancheState::Late).consensusTime;
         for (auto& [txId, dispute] : result_->disputes)
         {
+            // A transaction the adaptor requires is adopted, not voted on, once no consensus
+            // without it can form.
+            auto const including = static_cast<std::size_t>(dispute.yays()) +
+                (proposing && dispute.getOurVote() ? 1 : 0);
+            if (adopting && including * 100 > leftOutPct * participants &&
+                adaptor_.mustInclude(previousLedger_, dispute.tx()))
+            {
+                if (!dispute.getOurVote())
+                {
+                    dispute.setOurVote(true);
+                    if (!mutableSet)
+                        mutableSet.emplace(result_->txns);
+                    mutableSet->insert(dispute.tx());
+                }
+                continue;
+            }
+
             // Because the threshold for inclusion increases,
             //  time can change our position on a dispute
             if (dispute.updateVote(

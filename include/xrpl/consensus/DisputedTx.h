@@ -71,6 +71,15 @@ public:
     }
 
     /**
+     * The number of peers voting to include the transaction.
+     */
+    [[nodiscard]] int
+    yays() const
+    {
+        return yays_;
+    }
+
+    /**
      * Are we and our peers "stalled" where we probably won't change
      * our vote?
      */

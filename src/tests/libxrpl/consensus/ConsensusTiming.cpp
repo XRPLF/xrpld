@@ -268,6 +268,10 @@ struct TxLog
     std::map<csf::Tx::ID, csf::SimTime> firstAcceptedAt;
     // (sequence being closed, transactions left out) for every close of every peer
     std::vector<std::pair<std::uint32_t, csf::TxSetType>> young;
+    // (ledger closed on, initial position) for every close of every peer
+    std::vector<std::pair<csf::Ledger, csf::TxSetType>> positions;
+    // Every ledger a peer accepted, by ID
+    std::map<csf::Ledger::ID, csf::Ledger> accepted;
 
     template <class E>
     void
@@ -286,6 +290,7 @@ struct TxLog
     {
         if (!e.young.empty())
             young.emplace_back(static_cast<std::uint32_t>(e.prevLedger.seq()) + 1, e.young);
+        positions.emplace_back(e.prevLedger, e.txs);
     }
 
     void
@@ -293,6 +298,36 @@ struct TxLog
     {
         for (csf::Tx const& tx : e.ledger.txs())
             firstAcceptedAt.emplace(tx.id(), when);
+        accepted.emplace(e.ledger.id(), e.ledger);
+    }
+
+    // Transactions that at least `proposers` initial positions taken on a ledger of `validated`'s
+    // chain carried and the next ledger of that chain left out.
+    [[nodiscard]] std::size_t
+    droppedFromPositions(csf::Ledger const& validated, std::size_t proposers) const
+    {
+        std::map<csf::Ledger::ID, std::map<csf::Tx::ID, std::size_t>> carried;
+        for (auto const& [prev, txs] : positions)
+        {
+            if (prev.seq() >= validated.seq() || validated[prev.seq()] != prev.id())
+                continue;
+            for (csf::Tx const& tx : txs)
+                ++carried[prev.id()][tx.id()];
+        }
+        std::size_t dropped = 0;
+        for (auto const& [prevId, counts] : carried)
+        {
+            auto const prev = accepted.find(prevId);
+            auto const built = prev == accepted.end()
+                ? accepted.end()
+                : accepted.find(validated[prev->second.seq() + csf::Ledger::Seq{1}]);
+            if (built == accepted.end())
+                continue;
+            dropped += std::ranges::count_if(counts, [&](auto const& c) {
+                return c.second >= proposers && !built->second.txs().contains(csf::Tx{c.first});
+            });
+        }
+        return dropped;
     }
 
     [[nodiscard]] std::size_t
@@ -343,6 +378,14 @@ struct JitterRun
     std::size_t rounds = 0;
     std::size_t batchMessagesLost = 0;
     std::size_t batchesFetched = 0;
+    // Initial-position transactions the validated ledger built on that position's ledger left out
+    std::size_t positionTxsDropped = 0;
+    // Of those, the ones carried by more than 100 - minConsensusPct * 3 / 4 percent of the initial
+    // positions, which no consensus can leave out
+    std::size_t sharedTxsDropped = 0;
+    // Rounds whose avalanche state passed init, and passed mid
+    std::size_t avalanchePastInit = 0;
+    std::size_t avalanchePastMid = 0;
 };
 
 // Seven validators on 20 ms links take `tps` transactions per second for
@@ -392,7 +435,6 @@ runRelayJitter(
         sim.rng);
     sim.run(load + drain);
     recordTiming(log, peers);
-
     EXPECT_EQ(sim.branches(), 1u);
     EXPECT_TRUE(log.identicalValidatedLedgers());
     for (Peer const* p : peers)
@@ -417,7 +459,22 @@ runRelayJitter(
     {
         run.batchMessagesLost += p->batchMessagesLost;
         run.batchesFetched += p->batchesFetched;
+        for (auto const& line : p->consensusLines)
+        {
+            auto const fields = parseConsensusLine(line);
+            if (asInt(fields, "seq") < 3)
+                continue;
+            auto const& state = fields.at("avalanche");
+            if (state != "init")
+                ++run.avalanchePastInit;
+            if (state != "init" && state != "mid")
+                ++run.avalanchePastMid;
+        }
     }
+    ConsensusParms const parms{};
+    auto const shared = ((100 - (parms.minConsensusPct * 3 / 4)) * peers.size() / 100) + 1;
+    run.positionTxsDropped = txLog.droppedFromPositions(peers[1]->fullyValidatedLedger, 1);
+    run.sharedTxsDropped = txLog.droppedFromPositions(peers[1]->fullyValidatedLedger, shared);
     return run;
 }
 
@@ -1150,6 +1207,78 @@ TEST(ConsensusTimingTest, batch_positions_no_in_flight_disputes)
     EXPECT_GT(batches.batchMessagesLost, 0u);
     EXPECT_GT(batches.batchesFetched, 0u);
     EXPECT_LE(batches.meanEstablishMs, before.meanEstablishMs);
+}
+
+namespace {
+
+// Runs the batch scenario of batch_positions_no_in_flight_disputes (every peer in batch mode,
+// 5 percent of batch messages lost) with `skew` applied to the peers, and records the run.
+JitterRun
+runBatchSkew(std::function<void(csf::PeerGroup&)> const& skew)
+{
+    using namespace std::chrono_literals;
+    TxLog txs;
+    auto const run = runRelayJitter(0ms, 200, 60s, 10s, txs, true, [&skew](csf::PeerGroup& peers) {
+        for (csf::Peer* p : peers)
+        {
+            p->batchMode = true;
+            p->batchLoss = 0.05;
+        }
+        skew(peers);
+    });
+    ::testing::Test::RecordProperty("mean_disputes", std::to_string(run.meanDisputes));
+    ::testing::Test::RecordProperty("mean_establish_ms", std::to_string(run.meanEstablishMs));
+    ::testing::Test::RecordProperty("rounds", std::to_string(run.rounds));
+    ::testing::Test::RecordProperty("position_txs_dropped", std::to_string(run.positionTxsDropped));
+    ::testing::Test::RecordProperty("shared_txs_dropped", std::to_string(run.sharedTxsDropped));
+    ::testing::Test::RecordProperty("avalanche_past_init", std::to_string(run.avalanchePastInit));
+    ::testing::Test::RecordProperty("avalanche_past_mid", std::to_string(run.avalanchePastMid));
+    return run;
+}
+
+// Every 5 s the peer's next accept takes 3 s: it closes late, holding batches the others did not
+// hold at their close, and the batches it seals meanwhile name the ledger it still has open.
+struct SlowAccepts
+{
+    csf::Peer* peer;
+
+    void
+    operator()() const
+    {
+        using namespace std::chrono_literals;
+        peer->delays.ledgerAccept = 3000ms;
+        peer->scheduler.in(1s, [p = peer] { p->delays.ledgerAccept = 0ms; });
+        peer->scheduler.in(5s, *this);
+    }
+};
+
+}  // namespace
+
+// Three validators accept a ledger 3 s late every 5 s, so they close later than the other four
+// with more certified batches, sealed before the closing ledger opened. Three of seven positions
+// carry those transactions, so no consensus can form without them and every validator holding
+// their batches adopts them: none is left out, and no round's avalanche reaches its late state.
+TEST(ConsensusTimingTest, batch_positions_adopt_slow_accept)
+{
+    using namespace std::chrono_literals;
+    auto const run = runBatchSkew([](csf::PeerGroup& peers) {
+        for (std::size_t i = 0; i < 3; ++i)
+            peers[i]->scheduler.in(5s, SlowAccepts{peers[i]});
+    });
+    EXPECT_GE(run.rounds, 20u);
+    EXPECT_EQ(run.sharedTxsDropped, 0u);
+    EXPECT_EQ(run.avalanchePastMid, 0u);
+}
+
+// One author's batch and acknowledgement messages leave it 3 s late, so its batches reach the
+// others a ledger or more after they were sealed and land between their closes.
+TEST(ConsensusTimingTest, batch_positions_adopt_late_batches)
+{
+    using namespace std::chrono_literals;
+    auto const run = runBatchSkew([](csf::PeerGroup& peers) { peers[0]->batchSendDelay = 3000ms; });
+    EXPECT_GE(run.rounds, 20u);
+    EXPECT_EQ(run.sharedTxsDropped, 0u);
+    EXPECT_EQ(run.avalanchePastMid, 0u);
 }
 
 }  // namespace xrpl::test
