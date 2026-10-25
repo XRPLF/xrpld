@@ -368,6 +368,39 @@ addBatchPositionTxs(
     return added;
 }
 
+std::size_t
+addConsensusTxs(
+    SHAMap const& set,
+    ParsedTxs& parsed,
+    CanonicalTXSet& txs,
+    std::set<TxID>& failed,
+    beast::Journal j)
+{
+    std::size_t count = 0;
+    for (auto const& item : set)
+    {
+        ++count;
+        if (auto const it = parsed.find(item.key()); it != parsed.end())
+        {
+            txs.insert(it->second);
+            continue;
+        }
+        try
+        {
+            auto tx = std::make_shared<STTx const>(SerialIter{item.slice()});
+            txs.insert(tx);
+            parsed.emplace(item.key(), std::move(tx));
+            JLOG(j.debug()) << "    Tx: " << item.key();
+        }
+        catch (std::exception const& ex)
+        {
+            failed.insert(item.key());
+            JLOG(j.warn()) << "    Tx: " << item.key() << " throws: " << ex.what();
+        }
+    }
+    return count;
+}
+
 auto
 RCLConsensus::Adaptor::onClose(
     RCLCxLedger const& ledger,
@@ -600,24 +633,17 @@ RCLConsensus::Adaptor::doAccept(
     JLOG(j_.debug()) << "Building canonical tx set: " << retriableTxs.key();
 
     auto stepStart = SteadyClock::now();
-    std::size_t txCount = 0;
+    // Transactions batches hold are already parsed; the rest are parsed from the set.
     ParsedTxs parsed;
-    for (auto const& item : *result.txns.map)
+    if (auto& batches = app_.getOverlay().txBatches(); batches.enabled())
     {
-        ++txCount;
-        try
-        {
-            auto tx = std::make_shared<STTx const>(SerialIter{item.slice()});
-            retriableTxs.insert(tx);
-            parsed.emplace(item.key(), std::move(tx));
-            JLOG(j_.debug()) << "    Tx: " << item.key();
-        }
-        catch (std::exception const& ex)
-        {
-            failed.insert(item.key());
-            JLOG(j_.warn()) << "    Tx: " << item.key() << " throws: " << ex.what();
-        }
+        std::vector<uint256> ids;
+        result.txns.map->visitLeaves([&ids](boost::intrusive_ptr<SHAMapItem const> const& item) {
+            ids.push_back(item->key());
+        });
+        batches.store().findTxs(ids, parsed);
     }
+    auto const txCount = addConsensusTxs(*result.txns.map, parsed, retriableTxs, failed, j_);
     auto const canonicalUs = perf::elapsedUs(stepStart);
 
     stepStart = SteadyClock::now();

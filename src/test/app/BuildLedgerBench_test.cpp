@@ -2,10 +2,12 @@
 #include <test/jtx/Env.h>
 #include <test/jtx/envconfig.h>
 
+#include <xrpld/app/consensus/RCLConsensus.h>
 #include <xrpld/app/ledger/BuildLedger.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/misc/TxQ.h>
 #include <xrpld/core/Config.h>
+#include <xrpld/overlay/TxBatchStore.h>
 
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
@@ -35,6 +37,7 @@
 #include <xrpl/shamap/SHAMapMissingNode.h>
 #include <xrpl/shamap/SHAMapTreeNode.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -55,8 +58,9 @@ namespace xrpl::test {
  * Times the steps of a validator's accept over a ledger of kPayments XRP
  * Payments to random recipients among kAccounts accounts, on a NuDB NodeStore,
  * after reading each sender and recipient through CachedSLEs as the open ledger
- * does: the canonical set from the consensus tx set, buildLedger and
- * TxQ::processClosedLedger. Manual suite; run it by name:
+ * does: the canonical set from the consensus tx set and the batches holding
+ * its transactions, buildLedger and TxQ::processClosedLedger. Manual suite;
+ * run it by name:
  *   xrpld --unittest=BuildLedgerBench
  * Debug numbers are directional only; compare builds of the same type.
  */
@@ -262,6 +266,22 @@ public:
                         makeShamapitem(tx->getTransactionID(), s.slice()));
                 }
 
+                // Batches this node holds carry the Payments, as on a validator.
+                TxBatchStore store{1};
+                for (std::size_t first = 0; first < txs.size(); first += kTxBatchMaxTxs)
+                {
+                    auto batch = std::make_shared<TxBatch>(senders[0].pk());
+                    batch->seq = first + 1;
+                    batch->ledgerSeq = base->seq() + 1;
+                    auto const last = std::min(txs.size(), first + kTxBatchMaxTxs);
+                    batch->txs.assign(txs.begin() + first, txs.begin() + last);
+                    std::vector<uint256> ids;
+                    for (auto const& tx : batch->txs)
+                        ids.push_back(tx->getTransactionID());
+                    batch->digest = txBatchDigest(batch->author, batch->seq, batch->ledgerSeq, ids);
+                    store.add(batch, TxBatchStore::Clock::now());
+                }
+
                 // The open ledger's reads of these Payments, untimed.
                 {
                     CachedLedger const open(base, app.getCachedSLEs());
@@ -277,12 +297,14 @@ public:
                 auto const canonicalStart = std::chrono::steady_clock::now();
                 CanonicalTXSet set{txSet.getHash().asUInt256()};
                 ParsedTxs parsed;
-                for (auto const& item : txSet)
                 {
-                    auto tx = std::make_shared<STTx const>(SerialIter{item.slice()});
-                    set.insert(tx);
-                    parsed.emplace(item.key(), std::move(tx));
+                    std::vector<uint256> ids;
+                    txSet.visitLeaves([&ids](boost::intrusive_ptr<SHAMapItem const> const& item) {
+                        ids.push_back(item->key());
+                    });
+                    store.findTxs(ids, parsed);
                 }
+                addConsensusTxs(txSet, parsed, set, failed, j);
                 rep.canonicalUs = perf::elapsedUs(canonicalStart);
 
                 auto const start = std::chrono::steady_clock::now();

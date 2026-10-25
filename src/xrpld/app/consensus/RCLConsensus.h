@@ -75,6 +75,21 @@ addBatchPositionTxs(
     LedgerIndex closingSeq);
 
 /**
+ * Insert into `txs` each transaction of the consensus set `set`: the one `parsed` holds under its
+ * ID, or else one parsed from `set` and added to `parsed`. An item that does not parse goes to
+ * `failed`.
+ *
+ * @return the number of items in `set`
+ */
+std::size_t
+addConsensusTxs(
+    SHAMap const& set,
+    ParsedTxs& parsed,
+    CanonicalTXSet& txs,
+    std::set<TxID>& failed,
+    beast::Journal j);
+
+/**
  * Manages the generic consensus algorithm for use by the RCL.
  */
 class RCLConsensus

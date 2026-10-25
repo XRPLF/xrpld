@@ -2,6 +2,7 @@
 
 #include <xrpl/basics/UnorderedContainers.h>
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
@@ -289,6 +290,35 @@ TxBatchStore::heldCount() const
             ++n;
     }
     return n;
+}
+
+void
+TxBatchStore::findTxs(std::span<uint256 const> txIds, ParsedTxs& parsed) const
+{
+    HashSet<uint256> wanted;
+    for (auto const& id : txIds)
+    {
+        if (!parsed.contains(id))
+            wanted.insert(id);
+    }
+    if (wanted.empty())
+        return;
+
+    std::scoped_lock const lock(mutex_);
+    for (auto const& [_, e] : entries_)
+    {
+        if (!e.batch)
+            continue;
+        for (auto const& tx : e.batch->txs)
+        {
+            auto const& id = tx->getTransactionID();
+            if (wanted.erase(id) == 0)
+                continue;
+            parsed.emplace(id, tx);
+            if (wanted.empty())
+                return;
+        }
+    }
 }
 
 }  // namespace xrpl

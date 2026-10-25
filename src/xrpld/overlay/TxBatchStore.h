@@ -3,6 +3,7 @@
 #include <xrpl/basics/Buffer.h>
 #include <xrpl/basics/UnorderedContainers.h>
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/STTx.h>
@@ -201,6 +202,13 @@ public:
      */
     [[nodiscard]] std::size_t
     heldCount() const;
+
+    /**
+     * Add to `parsed` each transaction of `txIds` that `parsed` lacks and a batch this node holds
+     * carries.
+     */
+    void
+    findTxs(std::span<uint256 const> txIds, ParsedTxs& parsed) const;
 
 private:
     struct Entry
