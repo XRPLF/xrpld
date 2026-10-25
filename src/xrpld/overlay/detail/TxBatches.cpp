@@ -591,7 +591,7 @@ TxBatches::seal()
 void
 TxBatches::fetch()
 {
-    std::map<Peer::ID, protocol::TMGetTxBatches> requests;
+    std::map<Peer::ID, std::vector<protocol::TMGetTxBatches>> requests;
     std::map<Peer::ID, std::shared_ptr<Peer>> peers;
     for (auto const& [digest, sources] : store_.toFetch(TxBatchStore::Clock::now(), kFetchRetry))
     {
@@ -603,14 +603,20 @@ TxBatches::fetch()
             auto peer = overlay_.findPeerByShortID(id);
             if (!peer)
                 continue;
-            requests[id].add_digests(digest.data(), digest.size());
+            auto& chunks = requests[id];
+            if (chunks.empty() || chunks.back().digests_size() >= kMaxGetDigests)
+                chunks.emplace_back();
+            chunks.back().add_digests(digest.data(), digest.size());
             peers.emplace(id, std::move(peer));
             count(Stat::Asked);
             break;
         }
     }
-    for (auto const& [id, req] : requests)
-        peers[id]->send(std::make_shared<Message>(req, protocol::mtGET_TX_BATCHES));
+    for (auto const& [id, chunks] : requests)
+    {
+        for (auto const& req : chunks)
+            peers[id]->send(std::make_shared<Message>(req, protocol::mtGET_TX_BATCHES));
+    }
 }
 
 void

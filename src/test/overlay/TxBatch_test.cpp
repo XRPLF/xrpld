@@ -665,6 +665,50 @@ class TxBatch_test : public beast::unit_test::Suite
     }
 
     void
+    testFetchChunks()
+    {
+        testcase("A tick requests missing certified batches in chunks of at most 64 digests");
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        Env env{*this, batchConfig(false, {author.pk, v2.pk})};
+        auto& batches = env.app().getOverlay().txBatches();
+        auto const peerA = makeBatchPeer(env);
+        auto const peerB = makeBatchPeer(env);
+
+        constexpr std::size_t kMissing = 150;
+        std::set<uint256> missing;
+        auto const now = TxBatchStore::Clock::now();
+        for (std::size_t i = 0; i < kMissing; ++i)
+        {
+            uint256 const digest{1000 + i};
+            missing.insert(digest);
+            batches.store().addAck(digest, author.pk, peerA->id(), now);
+            batches.store().addAck(digest, v2.pk, peerB->id(), now);
+            BEAST_EXPECT(batches.store().certified(digest));
+        }
+
+        batches.tick();
+        env.app().getJobQueue().rendezvous();
+
+        std::set<uint256> requested;
+        std::size_t requests = 0;
+        for (auto const& peer : {peerA, peerB})
+        {
+            for (auto const& req :
+                 sentOf<protocol::TMGetTxBatches>(*peer, protocol::mtGET_TX_BATCHES))
+            {
+                ++requests;
+                BEAST_EXPECT(req.digests_size() > 0);
+                BEAST_EXPECT(req.digests_size() <= 64);
+                for (auto const& d : req.digests())
+                    requested.insert(uint256::fromRaw(d));
+            }
+        }
+        BEAST_EXPECT(requests >= 3);
+        BEAST_EXPECT(requested == missing);
+    }
+
+    void
     testServeFetch()
     {
         testcase("A node answers a batch request with the batches it holds");
@@ -986,6 +1030,7 @@ public:
         testAckOnReceive();
         testRejected();
         testFetchOnMiss();
+        testFetchChunks();
         testServeFetch();
         testAuthorRelay();
         testHubRoute();
