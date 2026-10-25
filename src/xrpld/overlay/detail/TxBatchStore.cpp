@@ -148,6 +148,16 @@ TxBatchStore::get(uint256 const& digest) const
     return it == entries_.end() ? nullptr : it->second.batch;
 }
 
+void
+TxBatchStore::reject(uint256 const& digest, Clock::time_point now)
+{
+    std::scoped_lock const lock(mutex_);
+    auto [it, inserted] = entries_.try_emplace(digest);
+    if (inserted)
+        it->second.created = now;
+    it->second.rejected = true;
+}
+
 std::vector<std::pair<uint256, std::vector<TxBatchStore::PeerId>>>
 TxBatchStore::toFetch(Clock::time_point now, Clock::duration retry)
 {
@@ -155,7 +165,7 @@ TxBatchStore::toFetch(Clock::time_point now, Clock::duration retry)
     std::scoped_lock const lock(mutex_);
     for (auto& [digest, e] : entries_)
     {
-        if (e.batch || e.sources.empty() || !certifiedLocked(e))
+        if (e.batch || e.rejected || e.sources.empty() || !certifiedLocked(e))
             continue;
         if (e.asked && now - *e.asked < retry)
             continue;
@@ -173,7 +183,7 @@ TxBatchStore::ask(uint256 const& digest, Clock::time_point now, Clock::duration 
     if (it == entries_.end())
         return false;
     auto& e = it->second;
-    if (e.batch || !certifiedLocked(e) || (e.asked && now - *e.asked < retry))
+    if (e.batch || e.rejected || !certifiedLocked(e) || (e.asked && now - *e.asked < retry))
         return false;
     e.asked = now;
     return true;

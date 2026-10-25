@@ -300,8 +300,9 @@ TxBatches::receive(
     PublicKey const& author,
     Peer::ID fromId)
 {
-    auto reject = [this, &from](resource::Charge const& fee, std::string_view why) {
+    auto reject = [this, &from, &digest](resource::Charge const& fee, std::string_view why) {
         count(Stat::Rejected);
+        store_.reject(digest, TxBatchStore::Clock::now());
         JLOG(j_.debug()) << "Rejected batch: " << why;
         if (auto const peer = from.lock())
             peer->charge(fee, std::string{"tx batch "}.append(why));
@@ -350,7 +351,11 @@ TxBatches::receive(
         batch->txs.push_back(std::move(tx));
     }
 
-    if (store_.add(batch, TxBatchStore::Clock::now()) != TxBatchStore::Added::New)
+    auto const now = TxBatchStore::Clock::now();
+    auto const added = store_.add(batch, now);
+    if (added == TxBatchStore::Added::Stale)
+        store_.reject(digest, now);
+    if (added != TxBatchStore::Added::New)
         return;
     count(Stat::Received);
     count(Stat::ReceivedTxs, batch->txs.size());

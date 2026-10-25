@@ -739,6 +739,46 @@ class TxBatch_test : public beast::unit_test::Suite
     }
 
     void
+    testRejectedNotFetched()
+    {
+        testcase("A certified batch this node rejected is asked for once");
+        using namespace std::chrono_literals;
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        Env env{*this, batchConfig(false, {author.pk, v2.pk})};
+        auto const txs = payments(env, 2);
+        auto& store = env.app().getOverlay().txBatches().store();
+        auto const seq = env.current()->seq();
+        // A ledger built past seq + kTxBatchHoldLedgers makes a batch sealed at seq stale.
+        LedgerIndex const built = seq + kTxBatchHoldLedgers + 1;
+        store.resolve(built, {}, Clock::now());
+
+        auto bad = serialized(*txs[1]);
+        bad[bad.size() - 3] ^= 0x01;
+        auto const stale = makeWireBatch(author, 1, seq, {serialized(*txs[0])});
+        auto const broken = makeWireBatch(author, 2, built, {bad});
+        auto const peer = makeBatchPeer(env);
+        for (auto const& m : {stale, broken})
+        {
+            auto const digest = digestOf(*m);
+            peer->onMessage(makeAck(author, digest));
+            peer->onMessage(makeAck(v2, digest));
+            BEAST_EXPECT(store.certified(digest));
+            m->set_fetched(true);
+            peer->onMessage(m);
+            env.app().getJobQueue().rendezvous();
+            BEAST_EXPECT(!store.held(digest));
+        }
+        // Each was asked for once, on certification, and is not asked for again.
+        BEAST_EXPECT(
+            sentOf<protocol::TMGetTxBatches>(*peer, protocol::mtGET_TX_BATCHES).size() == 2);
+        auto const later = Clock::now() + 1s;
+        BEAST_EXPECT(store.toFetch(later, 250ms).empty());
+        BEAST_EXPECT(!store.ask(digestOf(*stale), later + 1s, 250ms));
+        BEAST_EXPECT(!store.ask(digestOf(*broken), later + 1s, 250ms));
+    }
+
+    void
     testAuthorRelay()
     {
         testcase("A validator batches a relayed transaction instead of relaying it to batch peers");
@@ -1111,6 +1151,7 @@ public:
         testFetchOnMiss();
         testFetchChunks();
         testServeFetch();
+        testRejectedNotFetched();
         testAuthorRelay();
         testHubRoute();
         testValidatorRelayedSkipsOpenLedger();

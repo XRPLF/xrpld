@@ -141,15 +141,22 @@ public:
     get(uint256 const& digest) const;
 
     /**
-     * Certified batches this node does not hold and has not asked for within `retry`, each with
-     * the peers that told it of the batch; each returned batch is marked asked at `now`.
+     * Record that this node rejected the batch `digest`, so it is never asked for again.
+     */
+    void
+    reject(uint256 const& digest, Clock::time_point now);
+
+    /**
+     * Certified batches this node does not hold, has not rejected and has not asked for within
+     * `retry`, each with the peers that told it of the batch; each returned batch is marked asked
+     * at `now`.
      */
     std::vector<std::pair<uint256, std::vector<PeerId>>>
     toFetch(Clock::time_point now, Clock::duration retry);
 
     /**
-     * Whether to ask for `digest` now: certified, not held and not asked within `retry`; if so it
-     * is marked asked at `now`.
+     * Whether to ask for `digest` now: certified, not held, not rejected and not asked within
+     * `retry`; if so it is marked asked at `now`.
      */
     bool
     ask(uint256 const& digest, Clock::time_point now, Clock::duration retry);
@@ -198,6 +205,7 @@ private:
         Clock::time_point created;
         std::optional<Clock::time_point> asked;
         bool certified = false;
+        bool rejected = false;
     };
 
     bool
