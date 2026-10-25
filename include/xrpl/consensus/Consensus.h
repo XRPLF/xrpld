@@ -1996,8 +1996,8 @@ Consensus<Adaptor>::minConsensusWaived() const
         return true;
     if (mode_.get() == ConsensusMode::Proposing)
         return false;
-    // An observer waits for 3/4 of the previous proposers, counted from trusted full validations of
-    // prevLedgerID_ when it missed that round.
+    // An observer waits for 3/4 of the larger of the proposers it saw and the trusted full
+    // validations of prevLedgerID_.
     std::size_t const prevProposers =
         std::max(prevProposers_, adaptor_.proposersValidated(prevLedgerID_));
     return prevProposers > 0 && currPeerPositions_.size() >= prevProposers * 3 / 4;
