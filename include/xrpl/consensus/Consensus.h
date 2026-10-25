@@ -1996,11 +1996,8 @@ Consensus<Adaptor>::minConsensusWaived() const
         return true;
     if (mode_.get() == ConsensusMode::Proposing)
         return false;
-    // An observer shares no position, and once it falls behind it can only
-    // catch up by finishing rounds as fast as the proposers do, so it waits
-    // only for 3/4 of the previous round's proposers: the more of those it
-    // saw and of the trusted validators whose full validations name the ledger
-    // this round builds on, which still counts them when it took no part.
+    // An observer waits for 3/4 of the previous proposers, counted from trusted full validations of
+    // prevLedgerID_ when it missed that round.
     std::size_t const prevProposers =
         std::max(prevProposers_, adaptor_.proposersValidated(prevLedgerID_));
     return prevProposers > 0 && currPeerPositions_.size() >= prevProposers * 3 / 4;

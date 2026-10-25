@@ -870,9 +870,15 @@ lateStartersJoin(csf::SimDuration lateBy)
     });
     sim.scheduler.stepFor(60s);
 
-    // The five accepted a ledger before the late starters started.
+    // Each of the five accepted a ledger before the late starters started.
     ASSERT_FALSE(log.acceptedAt.empty());
-    EXPECT_LT(log.acceptedAt.begin()->second.begin()->second, start + lateBy);
+    auto const& firstAccepts = log.acceptedAt.begin()->second;
+    for (Peer const* p : early)
+    {
+        auto const it = firstAccepts.find(p->id);
+        ASSERT_NE(it, firstAccepts.end()) << p->id;
+        EXPECT_LT(it->second, start + lateBy) << p->id;
+    }
     EXPECT_EQ(sim.branches(), 1u);
     EXPECT_TRUE(log.identicalValidatedLedgers());
     for (Peer const* p : network)
