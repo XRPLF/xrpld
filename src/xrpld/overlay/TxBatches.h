@@ -131,9 +131,9 @@ public:
     }
 
     /**
-     * @return true when this validator seals batches for peers that take them, so transactions
-     *         reach it only through batches: it checks them once and applies none to its open
-     *         ledger
+     * @return true when this validator seals batches for peers that take them, so it checks
+     *         client submits and relayed transactions once and batches them without its open
+     *         ledger; a fail-hard submit is applied to its open ledger, then batched
      */
     [[nodiscard]] bool
     validatorPath() const

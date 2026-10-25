@@ -406,7 +406,7 @@ RCLConsensus::Adaptor::onClose(
     std::size_t youngDeferred = 0;
     if (fromBatches)
     {
-        // A validator's open ledger holds none of the batched transactions.
+        // A validator proposes them all; another node only those its open ledger holds.
         positionBatched = addBatchPositionTxs(
             batches.validatorPath() ? nullptr : initialLedger.get(),
             batches.store(),
