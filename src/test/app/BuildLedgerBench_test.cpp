@@ -15,6 +15,7 @@
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
+#include <xrpl/ledger/ReadView.h>
 #include <xrpl/nodestore/Database.h>
 #include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/nodestore/Types.h>
@@ -275,8 +276,13 @@ public:
                 std::set<TxID> failed;
                 auto const canonicalStart = std::chrono::steady_clock::now();
                 CanonicalTXSet set{txSet.getHash().asUInt256()};
+                ParsedTxs parsed;
                 for (auto const& item : txSet)
-                    set.insert(std::make_shared<STTx const>(SerialIter{item.slice()}));
+                {
+                    auto tx = std::make_shared<STTx const>(SerialIter{item.slice()});
+                    set.insert(tx);
+                    parsed.emplace(item.key(), std::move(tx));
+                }
                 rep.canonicalUs = perf::elapsedUs(canonicalStart);
 
                 auto const start = std::chrono::steady_clock::now();
@@ -293,7 +299,7 @@ public:
                 rep.buildUs = perf::elapsedUs(start);
 
                 auto const txqStart = std::chrono::steady_clock::now();
-                app.getTxQ().processClosedLedger(app, *built, false);
+                app.getTxQ().processClosedLedger(app, *built, false, &parsed);
                 rep.txqUs = perf::elapsedUs(txqStart);
 
                 auto const writeStart = std::chrono::steady_clock::now();

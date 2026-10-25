@@ -19,6 +19,7 @@
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/RippleLedgerHash.h>
@@ -424,6 +425,7 @@ class RCLConsensus
          * @param retriableTxs On entry, the set of transactions to apply to
          *                     the ledger; on return, the set of transactions
          *                     to retry in the next round.
+         * @param parsed The consensus transactions, parsed, by ID.
          * @param closeTime The time the ledger closed
          * @param closeTimeCorrect Whether consensus agreed on close time
          * @param closeResolution Resolution used to determine consensus close
@@ -439,6 +441,7 @@ class RCLConsensus
         buildLCL(
             RCLCxLedger const& previousLedger,
             CanonicalTXSet& retriableTxs,
+            ParsedTxs const& parsed,
             NetClock::time_point closeTime,
             bool closeTimeCorrect,
             NetClock::duration closeResolution,

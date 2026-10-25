@@ -414,9 +414,16 @@ public:
      * Any transactions for which the `LastLedgerSequence` has
      * passed are removed from the queue, and any account objects
      * that have no candidates under them are removed.
+     *
+     * @param parsed When set, transactions of `view` already parsed, taken
+     *        in place of parsing them from the view.
      */
     void
-    processClosedLedger(Application& app, ReadView const& view, bool timeLeap);
+    processClosedLedger(
+        Application& app,
+        ReadView const& view,
+        bool timeLeap,
+        ParsedTxs const* parsed = nullptr);
 
     /**
      * Return the next sequence that would go in the TxQ for an account.
@@ -570,9 +577,10 @@ private:
          *
          * @param view View of the LCL that was just closed or received.
          * @param j Journal for transactions whose level cannot be computed.
+         * @param parsed When set, transactions of `view` already parsed.
          */
         static LedgerFeeLevels
-        collect(ReadView const& view, beast::Journal j);
+        collect(ReadView const& view, beast::Journal j, ParsedTxs const* parsed);
 
         /**
          * Updates fee metrics from the fee levels of a closed ledger

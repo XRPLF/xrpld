@@ -601,12 +601,15 @@ RCLConsensus::Adaptor::doAccept(
 
     auto stepStart = SteadyClock::now();
     std::size_t txCount = 0;
+    ParsedTxs parsed;
     for (auto const& item : *result.txns.map)
     {
         ++txCount;
         try
         {
-            retriableTxs.insert(std::make_shared<STTx const>(SerialIter{item.slice()}));
+            auto tx = std::make_shared<STTx const>(SerialIter{item.slice()});
+            retriableTxs.insert(tx);
+            parsed.emplace(item.key(), std::move(tx));
             JLOG(j_.debug()) << "    Tx: " << item.key();
         }
         catch (std::exception const& ex)
@@ -623,6 +626,7 @@ RCLConsensus::Adaptor::doAccept(
     auto const built = buildLCL(
         prevLedger,
         retriableTxs,
+        parsed,
         consensusCloseTime,
         closeTimeCorrect,
         closeResolution,
@@ -936,6 +940,7 @@ RCLCxLedger
 RCLConsensus::Adaptor::buildLCL(
     RCLCxLedger const& previousLedger,
     CanonicalTXSet& retriableTxs,
+    ParsedTxs const& parsed,
     NetClock::time_point closeTime,
     bool closeTimeCorrect,
     NetClock::duration closeResolution,
@@ -967,7 +972,7 @@ RCLConsensus::Adaptor::buildLCL(
     // Update fee computations based on accepted txs
     using namespace std::chrono_literals;
     auto const txqStart = std::chrono::steady_clock::now();
-    app_.getTxQ().processClosedLedger(app_, *built, roundTime > 5s);
+    app_.getTxQ().processClosedLedger(app_, *built, roundTime > 5s, &parsed);
     txqUs = perf::elapsedUs(txqStart);
 
     // And stash the ledger in the ledger master

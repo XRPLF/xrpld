@@ -39,7 +39,7 @@ ReadView::SlesType::upperBound(key_type const& key) const -> Iterator
 }
 
 void
-ReadView::forEachTx(std::function<void(STTx const&)> const& f) const
+ReadView::forEachTx(std::function<void(STTx const&)> const& f, ParsedTxs const*) const
 {
     for (auto const& [tx, meta] : txs)
         f(*tx);

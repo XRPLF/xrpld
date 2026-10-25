@@ -18,6 +18,7 @@
 #include <xrpl/protocol/LedgerHeader.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/Rules.h>
+#include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/Serializer.h>
@@ -177,12 +178,14 @@ public:
     }
 
     void
-    forEachTx(std::function<void(STTx const&)> const& f) const override
+    forEachTx(std::function<void(STTx const&)> const& f, ParsedTxs const* parsed) const override
     {
-        base_.forEachTx([&](STTx const& tx) {
-            ++withoutMeta;
-            f(tx);
-        });
+        base_.forEachTx(
+            [&](STTx const& tx) {
+                ++withoutMeta;
+                f(tx);
+            },
+            parsed);
     }
 };
 
@@ -296,9 +299,59 @@ class TxQFeeMetrics_test : public beast::unit_test::Suite
             viaTxs.push_back(tx->getTransactionID());
         }
         std::vector<TxID> viaForEach;
-        closed->forEachTx([&](STTx const& tx) { viaForEach.push_back(tx.getTransactionID()); });
+        closed->forEachTx(
+            [&](STTx const& tx) { viaForEach.push_back(tx.getTransactionID()); }, nullptr);
         BEAST_EXPECT(viaTxs.size() == 5);
         BEAST_EXPECT(viaForEach == viaTxs);
+    }
+
+    void
+    testParsedTxs()
+    {
+        testcase("fee metrics take the transactions already parsed");
+        using namespace jtx;
+        Env env(*this);
+        Account const alice{"alice"}, bob{"bob"};
+        env.fund(XRP(100'000), alice, bob);
+        env.close();
+        for (int i = 0; i < 5; ++i)
+            env(pay(alice, bob, XRP(1)), Fee(10'000 * (i + 1)));
+        env.close();
+        auto const closed = env.app().getLedgerMaster().getClosedLedger();
+        auto& txq = env.app().getTxQ();
+
+        // The ledger's own transactions, parsed: the metrics match those from the ledger.
+        ParsedTxs same;
+        for (auto const& [tx, meta] : closed->txs)
+            same.emplace(tx->getTransactionID(), tx);
+        BEAST_EXPECT(same.size() == 5);
+        txq.processClosedLedger(env.app(), *closed, false);
+        auto const fromLedger = txq.getMetrics(*env.current());
+        txq.processClosedLedger(env.app(), *closed, false, &same);
+        auto const fromParsed = txq.getMetrics(*env.current());
+        BEAST_EXPECT(fromParsed.medFeeLevel == fromLedger.medFeeLevel);
+        BEAST_EXPECT(fromParsed.medFeeLevel == FeeLevel64{768'000});
+        BEAST_EXPECT(fromParsed.txPerLedger == fromLedger.txPerLedger);
+        BEAST_EXPECT(fromParsed.txCount == fromLedger.txCount);
+
+        // A parsed transaction is taken in place of the ledger's under its ID: three of the five
+        // stand in at a fee of 100,000, so the median level is 2,560,000.
+        ParsedTxs standIns;
+        std::size_t n = 0;
+        for (auto const& [tx, meta] : closed->txs)
+        {
+            if (n++ == 3)
+                break;
+            auto const jt =
+                env.jt(pay(alice, bob, XRP(1)), Fee(100'000), Seq(tx->getFieldU32(sfSequence)));
+            standIns.emplace(tx->getTransactionID(), jt.stx);
+        }
+        BEAST_EXPECT(standIns.size() == 3);
+        CountingView const view(*closed);
+        txq.processClosedLedger(env.app(), view, false, &standIns);
+        BEAST_EXPECT(view.withMeta == 0);
+        BEAST_EXPECT(view.withoutMeta == 5);
+        BEAST_EXPECT(txq.getMetrics(*env.current()).medFeeLevel == FeeLevel64{2'560'000});
     }
 
 public:
@@ -308,6 +361,7 @@ public:
         testKnownAnswer();
         testMetadataNotRead();
         testCountingView();
+        testParsedTxs();
     }
 };
 

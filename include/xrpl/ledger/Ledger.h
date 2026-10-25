@@ -7,6 +7,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/ledger/CachedView.h>
 #include <xrpl/ledger/RawView.h>
+#include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/Fees.h>
 #include <xrpl/protocol/Keylet.h>
 #include <xrpl/protocol/LedgerHeader.h>
@@ -212,10 +213,11 @@ public:
     txRead(key_type const& key) const override;
 
     /**
-     * Parse only the transaction half of each tx map item.
+     * Parse only the transaction half of each tx map item, and only when
+     * `parsed` does not hold it.
      */
     void
-    forEachTx(std::function<void(STTx const&)> const& f) const override;
+    forEachTx(std::function<void(STTx const&)> const& f, ParsedTxs const* parsed) const override;
 
     //
     // DigestAwareReadView
