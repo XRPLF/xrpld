@@ -5,6 +5,8 @@
 
 #include <boost/predef.h>
 
+#include <chrono>
+#include <cstdint>
 #include <string_view>
 
 #if defined(__GLIBC__) && BOOST_OS_LINUX
@@ -158,6 +160,16 @@ mallocTrim(std::string_view tag, beast::Journal journal)
     return report;
 
     // LCOV_EXCL_STOP
+}
+
+bool
+isIdleForMallocTrim(std::uint64_t jobsAdded, std::chrono::steady_clock::duration elapsed)
+{
+    // jobsAdded / seconds <= max, compared in milliseconds without dividing.
+    auto const ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+    if (ms <= 0)
+        return jobsAdded == 0;
+    return jobsAdded * 1000 <= kMallocTrimMaxJobsPerSecond * static_cast<std::uint64_t>(ms);
 }
 
 }  // namespace xrpl

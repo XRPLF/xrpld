@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <string>
 
 using namespace xrpl;
@@ -210,4 +211,36 @@ TEST(MallocTrim, repeated_calls)
         EXPECT_EQ(report.supported, false);
 #endif
     }
+}
+
+TEST(MallocTrimIdle, idle_node_trims)
+{
+    using namespace std::chrono_literals;
+    EXPECT_TRUE(isIdleForMallocTrim(0, 30s));
+}
+
+TEST(MallocTrimIdle, rate_at_threshold_trims)
+{
+    using namespace std::chrono_literals;
+    EXPECT_TRUE(isIdleForMallocTrim(kMallocTrimMaxJobsPerSecond * 30, 30s));
+}
+
+TEST(MallocTrimIdle, rate_above_threshold_skips)
+{
+    using namespace std::chrono_literals;
+    EXPECT_FALSE(isIdleForMallocTrim((kMallocTrimMaxJobsPerSecond * 30) + 1, 30s));
+}
+
+TEST(MallocTrimIdle, client_submit_load_skips)
+{
+    using namespace std::chrono_literals;
+    // 5,000 client submits per second over admin WebSocket, one WS-Client job each.
+    EXPECT_FALSE(isIdleForMallocTrim(5000 * 30, 30s));
+}
+
+TEST(MallocTrimIdle, no_elapsed_time)
+{
+    using namespace std::chrono_literals;
+    EXPECT_TRUE(isIdleForMallocTrim(0, 0s));
+    EXPECT_FALSE(isIdleForMallocTrim(1, 0s));
 }

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -156,6 +157,13 @@ JobQueue::getJobCountGE(JobType t) const
     }
 
     return ret;
+}
+
+std::uint64_t
+JobQueue::getJobsAdded() const
+{
+    std::scoped_lock const lock(mutex_);
+    return lastJob_;
 }
 
 std::unique_ptr<LoadEvent>

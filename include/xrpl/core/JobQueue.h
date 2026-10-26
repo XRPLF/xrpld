@@ -256,6 +256,12 @@ public:
     isStopped() const;
 
     /**
+     * Jobs added since construction.
+     */
+    [[nodiscard]] std::uint64_t
+    getJobsAdded() const;
+
+    /**
      * Coroutine stacks mapped from the system since construction.
      */
     [[nodiscard]] std::uint64_t

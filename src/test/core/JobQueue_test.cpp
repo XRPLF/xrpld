@@ -130,12 +130,32 @@ class JobQueue_test : public beast::unit_test::Suite
         }
     }
 
+    void
+    testJobsAdded()
+    {
+        testcase("jobs added");
+        jtx::Env env{*this};
+
+        JobQueue& jQueue = env.app().getJobQueue();
+        jQueue.rendezvous();
+        auto const before = jQueue.getJobsAdded();
+
+        static int const kN = 3;
+        for (int i = 0; i < kN; ++i)
+            BEAST_EXPECT(jQueue.addJob(JtClient, "JobsAddedTest", [] {}));
+        jQueue.rendezvous();
+
+        // Timers of the running application may add jobs of their own.
+        BEAST_EXPECT(jQueue.getJobsAdded() - before >= kN);
+    }
+
 public:
     void
     run() override
     {
         testAddJob();
         testPostCoro();
+        testJobsAdded();
     }
 };
 
