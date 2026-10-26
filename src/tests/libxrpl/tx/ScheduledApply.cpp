@@ -9,12 +9,17 @@
 // conflicting transactions in different groups, the roots would diverge here.
 
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/beast/hash/uhash.h>
 #include <xrpl/core/ServiceRegistry.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/ledger/ReadView.h>
+#include <xrpl/protocol/Fees.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
+#include <xrpl/protocol/Keylet.h>
+#include <xrpl/protocol/LedgerHeader.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STAmount.h>
 #include <xrpl/protocol/STArray.h>
@@ -40,8 +45,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <print>
+#include <ratio>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -166,6 +175,122 @@ scheduledPass(
     EXPECT_TRUE(next->setAccepted(closeTime, closed.header().closeTimeResolution, true));
     return {next, res};
 }
+
+// Forwards every call to `base`, counting the reads of each ledger entry key.
+class CountingReadView final : public ReadView
+{
+public:
+    explicit CountingReadView(ReadView const& base) : base_(base)
+    {
+    }
+
+    // Reads of `key` through read() and exists().
+    [[nodiscard]] std::size_t
+    reads(uint256 const& key) const
+    {
+        std::scoped_lock const lock(mutex_);
+        auto const it = reads_.find(key);
+        return it == reads_.end() ? 0 : it->second;
+    }
+
+    [[nodiscard]] LedgerHeader const&
+    header() const override
+    {
+        return base_.header();
+    }
+
+    [[nodiscard]] bool
+    open() const override
+    {
+        return base_.open();
+    }
+
+    [[nodiscard]] Fees const&
+    fees() const override
+    {
+        return base_.fees();
+    }
+
+    [[nodiscard]] Rules const&
+    rules() const override
+    {
+        return base_.rules();
+    }
+
+    [[nodiscard]] bool
+    exists(Keylet const& k) const override
+    {
+        count(k.key);
+        return base_.exists(k);
+    }
+
+    [[nodiscard]] std::optional<key_type>
+    succ(key_type const& key, std::optional<key_type> const& last) const override
+    {
+        return base_.succ(key, last);
+    }
+
+    [[nodiscard]] SLE::const_pointer
+    read(Keylet const& k) const override
+    {
+        count(k.key);
+        return base_.read(k);
+    }
+
+    [[nodiscard]] std::unique_ptr<SlesType::IterBase>
+    slesBegin() const override
+    {
+        return base_.slesBegin();
+    }
+
+    [[nodiscard]] std::unique_ptr<SlesType::IterBase>
+    slesEnd() const override
+    {
+        return base_.slesEnd();
+    }
+
+    [[nodiscard]] std::unique_ptr<SlesType::IterBase>
+    slesUpperBound(key_type const& key) const override
+    {
+        return base_.slesUpperBound(key);
+    }
+
+    [[nodiscard]] std::unique_ptr<TxsType::IterBase>
+    txsBegin() const override
+    {
+        return base_.txsBegin();
+    }
+
+    [[nodiscard]] std::unique_ptr<TxsType::IterBase>
+    txsEnd() const override
+    {
+        return base_.txsEnd();
+    }
+
+    [[nodiscard]] bool
+    txExists(key_type const& key) const override
+    {
+        return base_.txExists(key);
+    }
+
+    [[nodiscard]] TxType
+    txRead(key_type const& key) const override
+    {
+        return base_.txRead(key);
+    }
+
+private:
+    void
+    count(uint256 const& key) const
+    {
+        std::scoped_lock const lock(mutex_);
+        ++reads_[key];
+    }
+
+    ReadView const& base_;
+    std::mutex mutable mutex_;
+    std::unordered_map<uint256, std::size_t, beast::Uhash<>> mutable reads_;
+};
 
 }  // namespace
 
@@ -391,6 +516,60 @@ TEST(ScheduledApply, shared_delegatee_matches_serial)
     EXPECT_EQ(scheduled->header().txHash, serial->header().txHash);
 }
 
+TEST(ScheduledApply, declared_entries_read_once_from_closed)
+{
+    TxTest env;
+    Account const a("a"), b("b"), c("c"), d("d"), e("e"), f("f");
+    std::vector<Account const*> const accounts{&a, &b, &c, &d, &e, &f};
+    for (auto const* acct : accounts)
+        env.createAccount(*acct, XRP(10000));
+    env.close();
+
+    auto const& closed = *env.getClosedLedgerPtr();
+    auto const seq = [&](Account const& acct) {
+        return env.getAccountRoot(acct.id()).getSequence();
+    };
+
+    // Two groups, {a, b, c} and {d, e, f}; every account is in two transactions.
+    std::vector<std::shared_ptr<STTx const>> const txns{
+        payment(a, b, XRP(1), seq(a)),
+        payment(a, c, XRP(2), seq(a) + 1),
+        payment(b, c, XRP(3), seq(b)),
+        payment(d, e, XRP(4), seq(d)),
+        payment(e, f, XRP(5), seq(e)),
+        payment(f, d, XRP(6), seq(f)),
+    };
+    auto const [serial, serialOutcomes] = serialPass(env, closed, txns, true);
+
+    for (unsigned const workers : {1u, 4u})
+    {
+        CountingReadView const counted(closed);
+        auto const closeTime = env.getCloseTime() + closed.header().closeTimeResolution;
+        auto next = std::make_shared<Ledger>(closed, closeTime);
+        auto const res = applySchedule(
+            env.getServiceRegistry(),
+            counted,
+            *next,
+            scheduleApply(txns, closed),
+            true,
+            env.getServiceRegistry().getJournal("apply"),
+            workers);
+        ASSERT_TRUE(next->setAccepted(closeTime, closed.header().closeTimeResolution, true));
+
+        EXPECT_FALSE(res.fullySerial);
+        EXPECT_EQ(res.groupCount, 2u);
+        EXPECT_EQ(res.outcomes, serialOutcomes);
+        EXPECT_EQ(next->header().accountHash, serial->header().accountHash);
+        EXPECT_EQ(next->header().txHash, serial->header().txHash);
+        // The groups read each declared AccountRoot from the map filled before them.
+        for (auto const* acct : accounts)
+        {
+            EXPECT_EQ(counted.reads(keylet::account(acct->id()).key), 1u)
+                << acct->name() << " with " << workers << " workers";
+        }
+    }
+}
+
 // Throughput benchmark: time applyScheduled over many disjoint payments at
 // increasing worker counts. Run explicitly:
 //   xrpl.test.tx --gtest_filter='ScheduledApply.ThroughputBenchmark'
@@ -470,11 +649,11 @@ namespace {
 double
 peakRssMiB()
 {
-#if defined(__APPLE__)
+#ifdef __APPLE__
     rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
     return static_cast<double>(usage.ru_maxrss) / (1024.0 * 1024.0);
-#elif defined(__linux__)
+#elifdef __linux__
     rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
     return static_cast<double>(usage.ru_maxrss) / 1024.0;
@@ -572,8 +751,10 @@ TEST(ScheduledApply, sandbox_batch_benchmark)
         {
             OpenView sandbox(&*closed);
             for (auto const& tx : txns)
+            {
                 EXPECT_TRUE(
                     apply(env.getServiceRegistry(), sandbox, *tx, TapNone, journal).applied);
+            }
         }
         auto const t1 = std::chrono::steady_clock::now();
         us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());

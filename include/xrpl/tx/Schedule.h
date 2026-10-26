@@ -1,14 +1,16 @@
 #pragma once
 
+#include <xrpl/basics/base_uint.h>
+#include <xrpl/beast/hash/uhash.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/ledger/RawView.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/STTx.h>
-#include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/apply.h>
 
 #include <cstddef>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace xrpl {
@@ -47,6 +49,15 @@ struct Schedule
     std::vector<ConflictGroup> groups;
     std::vector<std::shared_ptr<STTx const>> serial;
     bool fullySerial = false;
+    /**
+     * Every distinct ledger entry key the transactions declare, in the order
+     * first declared; empty when `fullySerial`.
+     */
+    std::vector<uint256> keys;
+    /**
+     * The index in `keys` of each declared key.
+     */
+    std::unordered_map<uint256, std::size_t, beast::Uhash<>> keyIndex;
 
     /**
      * Total transactions scheduled, across groups or the serial list.
@@ -105,7 +116,10 @@ struct ScheduledApplyResult
  *
  * Each transaction goes through `applyTransaction` with `retryAssured`, exactly
  * as one pass of the serial consensus apply loop would, and its result is
- * reported in `outcomes`. Independent groups are applied in their own `OpenView`
+ * reported in `outcomes`. Each ledger entry in `sched.keys` is read from
+ * `closed` once, up to `workers` threads at a time, before any group applies;
+ * the groups' reads of those entries are then served from that map without
+ * reading `closed`. Independent groups are applied in their own `OpenView`
  * over the immutable `closed` snapshot, up to `workers` at a time, and their
  * write-sets are merged into `to` in fixed group order. If two groups wrote the
  * same ledger entry (an access set that missed an entry, such as a directory
@@ -123,7 +137,8 @@ struct ScheduledApplyResult
  * @param sched        the schedule from `scheduleApply(txns, closed)`.
  * @param retryAssured passed to `applyTransaction` for every transaction.
  * @param j            journal.
- * @param workers      max concurrent group-apply threads.
+ * @param workers      max concurrent threads reading the declared entries and
+ *                     applying groups.
  */
 ScheduledApplyResult
 applySchedule(

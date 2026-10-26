@@ -2,16 +2,20 @@
 
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/hash/uhash.h>
+#include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/ledger/detail/ReadViewFwdRange.h>
 #include <xrpl/ledger/entries/AmendmentsEntry.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Keylet.h>
 #include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/STTx.h>
 
+#include <cstddef>
 #include <functional>
 #include <optional>
+#include <span>
 #include <unordered_set>
 
 namespace xrpl {
@@ -36,6 +40,14 @@ auto
 ReadView::SlesType::upperBound(key_type const& key) const -> Iterator
 {
     return Iterator(view_, view_->slesUpperBound(key));
+}
+
+void
+ReadView::readBatch(std::span<key_type const> keys, std::span<SLE::const_pointer> out) const
+{
+    XRPL_ASSERT(keys.size() == out.size(), "xrpl::ReadView::readBatch : one output per key");
+    for (std::size_t i = 0; i < keys.size(); ++i)
+        out[i] = read(keylet::unchecked(keys[i]));
 }
 
 void

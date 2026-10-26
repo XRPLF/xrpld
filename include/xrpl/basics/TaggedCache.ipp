@@ -7,6 +7,9 @@
 #include <xrpl/beast/utility/instrumentation.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <span>
+#include <vector>
 
 namespace xrpl {
 
@@ -720,9 +723,68 @@ TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash,
     std::scoped_lock const l(mutex_);
     ++misses_;
     auto const [it, inserted] = cache_.emplace(digest, Entry(clock_.now(), std::move(sle)));
-    if (!inserted)
+    if (inserted)
+    {
+        ++cacheCount_;
+    }
+    else
+    {
         it->second.touch(clock_.now());
+    }
     return it->second.ptr.getStrong();
+}
+
+template <
+    class Key,
+    class T,
+    bool IsKeyCache,
+    class SharedWeakUnionPointer,
+    class SharedPointerType,
+    class Hash,
+    class KeyEqual,
+    class Mutex>
+template <class Handler>
+inline void
+TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash, KeyEqual, Mutex>::
+    fetchBatch(
+        std::span<key_type const> digests,
+        std::span<SharedPointerType> out,
+        Handler const& h)
+{
+    XRPL_ASSERT(digests.size() == out.size(), "xrpl::TaggedCache::fetchBatch : one output per key");
+    std::vector<std::size_t> missed;
+    {
+        std::scoped_lock const l(mutex_);
+        for (std::size_t i = 0; i < digests.size(); ++i)
+        {
+            out[i] = initialFetch(digests[i], l);
+            if (!out[i])
+                missed.push_back(i);
+        }
+    }
+    if (missed.empty())
+        return;
+
+    for (auto const i : missed)
+        out[i] = h(i);
+
+    std::scoped_lock const l(mutex_);
+    for (auto const i : missed)
+    {
+        if (!out[i])
+            continue;
+        ++misses_;
+        auto const [it, inserted] = cache_.emplace(digests[i], Entry(clock_.now(), out[i]));
+        if (inserted)
+        {
+            ++cacheCount_;
+        }
+        else
+        {
+            it->second.touch(clock_.now());
+        }
+        out[i] = it->second.ptr.getStrong();
+    }
 }
 // End CachedSLEs functions.
 

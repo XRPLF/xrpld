@@ -25,6 +25,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <unordered_set>
 #include <utility>
 
@@ -177,6 +178,16 @@ public:
      */
     [[nodiscard]] virtual SLE::const_pointer
     read(Keylet const& k) const = 0;
+
+    /**
+     * Read several ledger entries of any type: out[i] is
+     * read(keylet::unchecked(keys[i])). A view may read them together.
+     *
+     * @param keys the entries' keys.
+     * @param out  receives each entry, or null; the same size as `keys`.
+     */
+    virtual void
+    readBatch(std::span<key_type const> keys, std::span<SLE::const_pointer> out) const;
 
     // Accounts in a payment are not allowed to use assets acquired during that
     // payment. The PaymentSandbox tracks the debits, credits, and owner count

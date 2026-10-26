@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <type_traits>
 #include <unordered_map>
 
@@ -47,6 +48,13 @@ public:
 
     SLE::const_pointer
     read(Keylet const& k) const override;
+
+    /**
+     * Each entry's digest from the base without a lock, then the entries from
+     * CachedSLEs with two cache lock acquisitions for the whole batch.
+     */
+    void
+    readBatch(std::span<key_type const> keys, std::span<SLE::const_pointer> out) const override;
 
     bool
     open() const override
