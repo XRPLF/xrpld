@@ -2,6 +2,7 @@
 
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/basics/runOnThreads.h>
 #include <xrpl/beast/hash/uhash.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/instrumentation.h>
@@ -29,7 +30,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -39,7 +39,6 @@
 #include <optional>
 #include <span>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -169,31 +168,6 @@ namespace {
 
 // Declared keys each thread reads from the base per claim while filling a DeclaredReadView.
 constexpr std::size_t kFillChunk = 256;
-
-// Runs fn(i) for every i in [0, count) on up to `threads` threads, each taking the next index.
-template <class Fn>
-void
-forEachIndex(std::size_t count, unsigned threads, Fn const& fn)
-{
-    auto const n = std::min<std::size_t>(std::max(threads, 1u), count);
-    if (n <= 1)
-    {
-        for (std::size_t i = 0; i < count; ++i)
-            fn(i);
-        return;
-    }
-    std::atomic<std::size_t> next{0};
-    auto const worker = [&]() {
-        for (std::size_t i = next.fetch_add(1); i < count; i = next.fetch_add(1))
-            fn(i);
-    };
-    std::vector<std::thread> pool;
-    pool.reserve(n);
-    for (std::size_t t = 0; t < n; ++t)
-        pool.emplace_back(worker);
-    for (auto& th : pool)
-        th.join();
-}
 
 // `base` with a schedule's declared ledger entries read once: read() and exists() of a declared
 // key answer from the filled slot without locking or reading `base`; every other call goes to
@@ -583,7 +557,7 @@ applySchedule(
     auto stepStart = std::chrono::steady_clock::now();
     auto declared = std::make_unique<DeclaredReadView>(closed, sched);
     auto const keyCount = sched.keys.size();
-    forEachIndex((keyCount + kFillChunk - 1) / kFillChunk, workers, [&](std::size_t chunk) {
+    runOnThreads((keyCount + kFillChunk - 1) / kFillChunk, workers, [&](std::size_t chunk) {
         declared->fill(chunk * kFillChunk, std::min(keyCount, (chunk + 1) * kFillChunk));
     });
     res.fillUs = perf::elapsedUs(stepStart);
@@ -592,7 +566,7 @@ applySchedule(
     // merge below follows the deterministic group order, not completion order.
     stepStart = std::chrono::steady_clock::now();
     std::vector<std::unique_ptr<GroupResult>> slots(sched.groups.size());
-    forEachIndex(sched.groups.size(), workers, [&](std::size_t i) {
+    runOnThreads(sched.groups.size(), workers, [&](std::size_t i) {
         slots[i] = std::make_unique<GroupResult>(
             applyGroupIsolated(registry, *declared, sched.groups[i].txns, retryAssured, j));
     });
