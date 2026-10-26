@@ -133,9 +133,9 @@ class RCLConsensus_test : public beast::unit_test::Suite
                 batch->digest = txBatchDigest(authorPk, batch->seq, sealedIn, ids);
                 batch->txs = std::move(txs);
                 store.add(batch, now);
-                store.addAck(batch->digest, authorPk, std::nullopt, now);
+                store.addAck(batch->digest, authorPk, std::nullopt, now, sealedIn);
                 if (certify)
-                    store.addAck(batch->digest, otherPk, 1, now);
+                    store.addAck(batch->digest, otherPk, 1, now, sealedIn);
             };
         addBatch(closing - 1, {open[0], open[1], absent}, true);
         // Sealed while the closing ledger was open: a later position.

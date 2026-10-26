@@ -49,9 +49,9 @@ txBatchDigest(
 }
 
 uint256
-txBatchAckDigest(uint256 const& batchDigest)
+txBatchAckDigest(uint256 const& batchDigest, LedgerIndex ledgerSeq)
 {
-    return sha512Half(HashPrefix::TxBatchAck, batchDigest);
+    return sha512Half(HashPrefix::TxBatchAck, batchDigest, ledgerSeq);
 }
 
 TxBatchStore::TxBatchStore(std::size_t certifyAcks) : certifyAcks_(certifyAcks)
@@ -106,26 +106,54 @@ TxBatchStore::add(std::shared_ptr<TxBatch const> batch, Clock::time_point now)
 }
 
 bool
+TxBatchStore::addAckLocked(
+    Entry& e,
+    PublicKey const& validator,
+    std::optional<PeerId> from,
+    LedgerIndex sealedIn) const
+{
+    if (from && std::ranges::find(e.sources, *from) == e.sources.end())
+        e.sources.push_back(*from);
+    if (!e.sealedIn)
+        e.sealedIn = sealedIn;
+    if (!e.acks.insert(validator).second || e.certified)
+        return false;
+    e.certified = e.acks.size() >= certifyAcks_;
+    return e.certified;
+}
+
+bool
 TxBatchStore::addAck(
     uint256 const& digest,
     PublicKey const& validator,
     std::optional<PeerId> from,
     Clock::time_point now,
-    std::optional<LedgerIndex> sealedIn)
+    LedgerIndex sealedIn)
+{
+    std::scoped_lock const lock(mutex_);
+    auto [it, inserted] = entries_.try_emplace(digest);
+    if (inserted)
+        it->second.created = now;
+    return addAckLocked(it->second, validator, from, sealedIn);
+}
+
+bool
+TxBatchStore::arrived(
+    uint256 const& digest,
+    PublicKey const& author,
+    PeerId from,
+    Clock::time_point now,
+    LedgerIndex sealedIn)
 {
     std::scoped_lock const lock(mutex_);
     auto [it, inserted] = entries_.try_emplace(digest);
     auto& e = it->second;
     if (inserted)
         e.created = now;
-    if (from && std::ranges::find(e.sources, *from) == e.sources.end())
-        e.sources.push_back(*from);
-    if (sealedIn)
-        e.sealedIn = sealedIn;
-    if (!e.acks.insert(validator).second || e.certified)
-        return false;
-    e.certified = e.acks.size() >= certifyAcks_;
-    return e.certified;
+    e.checking = true;
+    // The author's signature over the digest covers its sealing ledger.
+    e.sealedIn = sealedIn;
+    return addAckLocked(e, author, from, sealedIn);
 }
 
 bool
@@ -169,7 +197,7 @@ TxBatchStore::toFetch(Clock::time_point now, Clock::duration retry)
     std::scoped_lock const lock(mutex_);
     for (auto& [digest, e] : entries_)
     {
-        if (e.batch || e.rejected || e.sources.empty() || !certifiedLocked(e))
+        if (e.batch || e.rejected || e.checking || e.sources.empty() || !certifiedLocked(e))
             continue;
         if (e.asked && now - *e.asked < retry)
             continue;
@@ -187,7 +215,8 @@ TxBatchStore::ask(uint256 const& digest, Clock::time_point now, Clock::duration 
     if (it == entries_.end())
         return false;
     auto& e = it->second;
-    if (e.batch || e.rejected || !certifiedLocked(e) || (e.asked && now - *e.asked < retry))
+    if (e.batch || e.rejected || e.checking || !certifiedLocked(e) ||
+        (e.asked && now - *e.asked < retry))
         return false;
     e.asked = now;
     return true;
@@ -255,23 +284,18 @@ TxBatchStore::positionTx(uint256 const& txId, LedgerIndex closingSeq) const
     });
 }
 
-TxBatchStore::Unheld
+std::size_t
 TxBatchStore::unheld(LedgerIndex closingSeq) const
 {
-    Unheld out;
+    std::size_t out = 0;
     std::scoped_lock const lock(mutex_);
     for (auto const& [_, e] : entries_)
     {
-        if (e.batch || e.rejected || !certifiedLocked(e))
+        // A batch sealed too long ago would be rejected as stale on arrival.
+        if (e.batch || e.rejected || !e.sealedIn || *e.sealedIn >= closingSeq ||
+            *e.sealedIn + kTxBatchHoldLedgers < lastBuilt_ || !certifiedLocked(e))
             continue;
-        if (!e.sealedIn)
-        {
-            ++out.unknownSeal;
-        }
-        else if (*e.sealedIn < closingSeq)
-        {
-            ++out.eligible;
-        }
+        ++out;
     }
     return out;
 }

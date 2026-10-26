@@ -45,9 +45,10 @@ class Rules;
  * A validator seals the transactions it admitted into a signed batch every seal interval or at
  * the seal size and sends it to every peer that negotiated the feature. A receiver checks each
  * transaction once, holds the batch, and a validator receiver sends a signed acknowledgement to
- * the same peers. A batch acknowledged by `certifyAcks` validators is certified; a node told of a
- * certified batch it lacks asks a peer that acknowledged it. A node that is not a validator sends
- * each client transaction to one batch author instead of every peer.
+ * the same peers, naming the batch's sealing ledger. A batch acknowledged by `certifyAcks`
+ * validators is certified; a node told of a certified batch it lacks, with no copy of it being
+ * checked, asks a peer that acknowledged it. A node that is not a validator sends each client
+ * transaction to one batch author instead of every peer.
  */
 class TxBatches : public std::enable_shared_from_this<TxBatches>
 {
@@ -241,7 +242,7 @@ private:
         Peer::ID fromId);
 
     void
-    acknowledge(uint256 const& digest);
+    acknowledge(uint256 const& digest, LedgerIndex ledgerSeq);
 
     void
     seal();

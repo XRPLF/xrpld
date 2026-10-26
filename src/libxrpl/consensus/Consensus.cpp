@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -184,6 +185,7 @@ consensusPerfLine(std::uint32_t seq, ConsensusRoundStats const& stats)
 {
     std::ostringstream ss;
     ss << "consensus seq=" << seq << " open_ms=" << stats.openTime.count()
+       << " close_wait_ms=" << stats.closeWait.count()
        << " establish_ms=" << stats.establishTime.count()
        << " ticks_in_establish=" << stats.establishTicks
        << " avalanche_rounds=" << stats.avalancheRounds

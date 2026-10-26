@@ -366,6 +366,7 @@ message TMBatchAck {
   required bytes digest = 1;
   required bytes validatorKey = 2;  // the acknowledging validator's signing public key
   required bytes signature = 3;     // signature over the acknowledgement digest
+  required uint32 ledgerSeq = 4;    // the batch's sealing ledger, as its author signed it
 }
 
 // Asks a peer for the batches with these digests.

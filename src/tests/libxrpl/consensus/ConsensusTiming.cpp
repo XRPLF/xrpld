@@ -571,6 +571,7 @@ TEST(ConsensusTimingTest, perf_line_fields)
             for (auto const* key :
                  {"seq",
                   "open_ms",
+                  "close_wait_ms",
                   "establish_ms",
                   "ticks_in_establish",
                   "position_updates",
@@ -588,6 +589,7 @@ TEST(ConsensusTimingTest, perf_line_fields)
             }
             EXPECT_EQ(asInt(fields, "seq"), static_cast<std::int64_t>(i + 1));
             EXPECT_GE(asInt(fields, "open_ms"), 0);
+            EXPECT_EQ(asInt(fields, "close_wait_ms"), 0);
             EXPECT_GE(asInt(fields, "establish_ms"), 0);
             EXPECT_GE(asInt(fields, "ticks_in_establish"), 1);
             EXPECT_EQ(asInt(fields, "peer_positions_at_accept"), 4);

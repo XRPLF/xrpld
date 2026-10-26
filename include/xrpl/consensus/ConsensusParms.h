@@ -103,6 +103,15 @@ struct ConsensusParms
     std::chrono::milliseconds ledgerMinOpen = std::chrono::seconds{1};
 
     /**
+     * Longest a close waits for input the initial position still lacks, such as
+     * a certified transaction batch whose copy is being fetched or checked. A
+     * close that waits much longer falls behind the proposers that already
+     * closed, which then reach consensus without it; a round that starts behind
+     * most of them does not wait.
+     */
+    std::chrono::milliseconds const ledgerMaxCloseWait = std::chrono::seconds{1};
+
+    /**
      * How often the heartbeat checks state or changes positions. Peer
      * proposals and acquired transaction sets also trigger checks, so this
      * bounds how long a check waits only when no message arrives.
