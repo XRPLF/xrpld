@@ -1281,4 +1281,22 @@ TEST(ConsensusTimingTest, batch_positions_adopt_late_batches)
     EXPECT_EQ(run.avalanchePastMid, 0u);
 }
 
+// Three validators hold each batch they receive 800 ms after it arrives, as their check job waits
+// under load, so the other validators' acknowledgements certify most batches there before they
+// are held. Each closes once it holds the certified batches sealed before the closing ledger
+// opened, waiting up to ledgerMaxCloseWait: the positions agree and no round's avalanche passes
+// init.
+TEST(ConsensusTimingTest, batch_positions_slow_check)
+{
+    using namespace std::chrono_literals;
+    auto const run = runBatchSkew([](csf::PeerGroup& peers) {
+        for (std::size_t i = 4; i < peers.size(); ++i)
+            peers[i]->batchCheckDelay = 800ms;
+    });
+    EXPECT_GE(run.rounds, 20u);
+    EXPECT_EQ(run.maxDisputes, 0);
+    EXPECT_EQ(run.sharedTxsDropped, 0u);
+    EXPECT_EQ(run.avalanchePastInit, 0u);
+}
+
 }  // namespace xrpl::test

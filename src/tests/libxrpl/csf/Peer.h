@@ -352,6 +352,8 @@ struct Peer
     double batchLoss = 0;
     // Extra delay before this peer's batch and acknowledgement messages leave it
     SimDuration batchSendDelay{0};
+    // Time from a batch's arrival to this peer holding it, as the check job waits under load
+    SimDuration batchCheckDelay{0};
 
     // A sealed batch: author and sequence identify it
     struct TxBatchMsg
@@ -366,6 +368,8 @@ struct Peer
     struct TxBatchState
     {
         std::optional<TxBatchMsg> batch;
+        // A copy arrived and waits batchCheckDelay to be held
+        bool checking = false;
         std::set<PeerID> acks;
         std::vector<PeerID> sources;
         std::optional<SimTime> asked;
@@ -1196,9 +1200,26 @@ struct Peer
         }
     }
 
-    // Holds a batch, counts its author's acknowledgement and acknowledges it to its linked peers
+    // Takes the first copy of a batch and holds it after batchCheckDelay; later copies are dropped
     bool
     receiveBatch(TxBatchMsg const& batch, PeerID from)
+    {
+        auto& b = txBatches[{batch.author, batch.seq}];
+        if (b.batch || b.checking)
+            return false;
+        if (batchCheckDelay == SimDuration{})
+            return holdBatch(batch, from);
+        b.checking = true;
+        scheduler.in(batchCheckDelay, [this, batch, from] {
+            txBatches[{batch.author, batch.seq}].checking = false;
+            holdBatch(batch, from);
+        });
+        return true;
+    }
+
+    // Holds a batch, counts its author's acknowledgement and acknowledges it to its linked peers
+    bool
+    holdBatch(TxBatchMsg const& batch, PeerID from)
     {
         // A batch sealed too long before the last closed ledger is stale, as TxBatchStore::add
         if (batch.sealedIn + Ledger::Seq{5} < lastClosedLedger.seq())
