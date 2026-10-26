@@ -74,6 +74,16 @@ addBatchPositionTxs(
     LedgerIndex closingSeq);
 
 /**
+ * @return true when `addBatchPositionTxs(view, store, set, closingSeq)` adds `txId`
+ */
+bool
+isBatchPositionTx(
+    OpenView const* view,
+    TxBatchStore const& store,
+    uint256 const& txId,
+    LedgerIndex closingSeq);
+
+/**
  * Manages the generic consensus algorithm for use by the RCL.
  */
 class RCLConsensus
@@ -272,6 +282,19 @@ class RCLConsensus
          */
         bool
         hasOpenTransactions() const;
+
+        /**
+         * Whether the ledger after `prevLedger` must carry the disputed transaction `tx`: with
+         * transaction batches, one this node's initial position for that ledger would take.
+         */
+        bool
+        mustInclude(RCLCxLedger const& prevLedger, RCLCxTx const& tx) const;
+
+        /**
+         * Whether positions come from certified transaction batches instead of the open ledger.
+         */
+        bool
+        positionFromBatches() const;
 
         /**
          * Number of proposers that have validated the given ledger

@@ -13,15 +13,20 @@
 #include <xrpld/core/Config.h>
 #include <xrpld/overlay/Message.h>
 #include <xrpld/overlay/Overlay.h>
+#include <xrpld/overlay/TxBatchStore.h>
 #include <xrpld/overlay/TxBatches.h>
 #include <xrpld/overlay/detail/Handshake.h>
 
 #include <xrpl/basics/Log.h>
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/core/PerfLog.h>
+#include <xrpl/protocol/KeyType.h>
+#include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/SecretKey.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/tx/Schedule.h>
@@ -586,7 +591,9 @@ class PerfJournal_test : public beast::unit_test::Suite
                  "close_resolution_s",
                  "young_deferred",
                  "pos_batch",
-                 "pos_fallback"}));
+                 "pos_fallback",
+                 "unheld_eligible",
+                 "unheld_unknown"}));
             BEAST_EXPECT(fl.at("seq") == seq);
             BEAST_EXPECT(fl.at("txs") == "3");
             // Standalone closes take every open transaction.
@@ -827,6 +834,55 @@ class PerfJournal_test : public beast::unit_test::Suite
         BEAST_EXPECT(events("txbatches").empty());
     }
 
+    void
+    testCloseUnheld()
+    {
+        testcase("close line counts certified batches not held at close by sealing ledger");
+        using namespace jtx;
+        auto cfg = envconfig(validator, "");
+        cfg->txBatchEnable = true;
+        auto env = makeEnv(std::move(cfg));
+        env->close();
+        auto& store = env->app().getOverlay().txBatches().store();
+        auto const [aPk, aSk] = randomKeyPair(KeyType::Secp256k1);
+        auto const [bPk, bSk] = randomKeyPair(KeyType::Secp256k1);
+        auto const now = TxBatchStore::Clock::now();
+        auto const lastClosed = env->closed()->seq();
+        auto const certify = [&](std::uint32_t d, std::optional<LedgerIndex> sealedIn) {
+            store.addAck(uint256{d}, aPk, 1, now, sealedIn);
+            store.addAck(uint256{d}, bPk, 2, now);
+        };
+        // Sealed while the last closed ledger was open: eligible for the closing ledger.
+        certify(1, lastClosed);
+        certify(2, lastClosed);
+        // Sealed in the closing ledger itself.
+        certify(3, lastClosed + 1);
+        // Known only from acknowledgements.
+        certify(4, std::nullopt);
+
+        clearLines();
+        env->close();
+        auto const closes = events("close");
+        if (BEAST_EXPECT(closes.size() == 1) &&
+            BEAST_EXPECT(hasCounts(closes.front(), {"unheld_eligible", "unheld_unknown"})))
+        {
+            BEAST_EXPECT(closes.front().at("unheld_eligible") == "2");
+            BEAST_EXPECT(closes.front().at("unheld_unknown") == "1");
+        }
+
+        // A server without the feature counts none.
+        auto plain = makeEnv();
+        clearLines();
+        plain->close();
+        auto const plainCloses = events("close");
+        if (BEAST_EXPECT(plainCloses.size() == 1) &&
+            BEAST_EXPECT(hasCounts(plainCloses.front(), {"unheld_eligible", "unheld_unknown"})))
+        {
+            BEAST_EXPECT(plainCloses.front().at("unheld_eligible") == "0");
+            BEAST_EXPECT(plainCloses.front().at("unheld_unknown") == "0");
+        }
+    }
+
 public:
     void
     run() override
@@ -841,6 +897,7 @@ public:
         testCloseTimes();
         testPeerTx();
         testTxBatches();
+        testCloseUnheld();
     }
 };
 

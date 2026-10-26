@@ -947,6 +947,10 @@ struct Peer
         if (!trusts(p.nodeID()))
             return p.prevLedger() == lastClosedLedger.id();
 
+        // Our own proposal relayed back is dropped, as NetworkOPs does
+        if (p.nodeID() == id)
+            return false;
+
         // TODO: This always suppresses relay of peer positions already seen
         // Should it allow forwarding if for a recent ledger ?
         auto& dest = peerPositions[p.prevLedger()];
@@ -1123,6 +1127,21 @@ struct Peer
         return out;
     }
 
+    // A disputed transaction is adopted when a certified batch this peer holds, sealed before the
+    // ledger after `prevLedger` opened, carries it and `prevLedger` does not
+    [[nodiscard]] bool
+    mustInclude(Ledger const& prevLedger, Tx const& tx) const
+    {
+        if (!batchMode || prevLedger.txs().contains(tx))
+            return false;
+        auto const closing = prevLedger.seq() + Ledger::Seq{1};
+        return std::ranges::any_of(txBatches, [&](auto const& entry) {
+            auto const& b = entry.second;
+            return b.batch && b.batch->sealedIn < closing && certified(b) &&
+                b.batch->txs.contains(tx);
+        });
+    }
+
     // Seals the queued transactions, then asks again for certified batches still missing
     void
     batchTick()
@@ -1181,6 +1200,9 @@ struct Peer
     bool
     receiveBatch(TxBatchMsg const& batch, PeerID from)
     {
+        // A batch sealed too long before the last closed ledger is stale, as TxBatchStore::add
+        if (batch.sealedIn + Ledger::Seq{5} < lastClosedLedger.seq())
+            return false;
         auto& b = txBatches[{batch.author, batch.seq}];
         if (b.batch)
             return false;

@@ -99,7 +99,7 @@ TxBatchStore::add(std::shared_ptr<TxBatch const> batch, Clock::time_point now)
     if (e.acks.empty() && e.sources.empty())
         e.created = now;
     for (auto const& tx : batch->txs)
-        ++txRefs_[tx->getTransactionID()];
+        txBatches_[tx->getTransactionID()].push_back(batch->digest);
     e.batch = std::move(batch);
     return Added::New;
 }
@@ -109,7 +109,8 @@ TxBatchStore::addAck(
     uint256 const& digest,
     PublicKey const& validator,
     std::optional<PeerId> from,
-    Clock::time_point now)
+    Clock::time_point now,
+    std::optional<LedgerIndex> sealedIn)
 {
     std::scoped_lock const lock(mutex_);
     auto [it, inserted] = entries_.try_emplace(digest);
@@ -118,6 +119,8 @@ TxBatchStore::addAck(
         e.created = now;
     if (from && std::ranges::find(e.sources, *from) == e.sources.end())
         e.sources.push_back(*from);
+    if (sealedIn)
+        e.sealedIn = sealedIn;
     if (!e.acks.insert(validator).second || e.certified)
         return false;
     e.certified = e.acks.size() >= certifyAcks_;
@@ -235,10 +238,48 @@ TxBatchStore::forEachPositionTx(
 }
 
 bool
+TxBatchStore::positionTx(uint256 const& txId, LedgerIndex closingSeq) const
+{
+    std::scoped_lock const lock(mutex_);
+    auto const digests = txBatches_.find(txId);
+    if (digests == txBatches_.end() || resolved_.contains(txId))
+        return false;
+    return std::ranges::any_of(digests->second, [&](uint256 const& digest) {
+        auto const it = entries_.find(digest);
+        if (it == entries_.end())
+            return false;
+        auto const& e = it->second;
+        return e.batch && e.batch->ledgerSeq < closingSeq && certifiedLocked(e) &&
+            !e.batch->excluded.contains(txId);
+    });
+}
+
+TxBatchStore::Unheld
+TxBatchStore::unheld(LedgerIndex closingSeq) const
+{
+    Unheld out;
+    std::scoped_lock const lock(mutex_);
+    for (auto const& [_, e] : entries_)
+    {
+        if (e.batch || e.rejected || !certifiedLocked(e))
+            continue;
+        if (!e.sealedIn)
+        {
+            ++out.unknownSeal;
+        }
+        else if (*e.sealedIn < closingSeq)
+        {
+            ++out.eligible;
+        }
+    }
+    return out;
+}
+
+bool
 TxBatchStore::pending(uint256 const& txId) const
 {
     std::scoped_lock const lock(mutex_);
-    return txRefs_.contains(txId) && !resolved_.contains(txId);
+    return txBatches_.contains(txId) && !resolved_.contains(txId);
 }
 
 void
@@ -263,9 +304,12 @@ TxBatchStore::resolve(LedgerIndex builtSeq, std::span<uint256 const> txIds, Cloc
         {
             for (auto const& tx : e.batch->txs)
             {
-                auto const ref = txRefs_.find(tx->getTransactionID());
-                if (ref != txRefs_.end() && --ref->second == 0)
-                    txRefs_.erase(ref);
+                auto const ref = txBatches_.find(tx->getTransactionID());
+                if (ref == txBatches_.end())
+                    continue;
+                std::erase(ref->second, it->first);
+                if (ref->second.empty())
+                    txBatches_.erase(ref);
             }
         }
         it = entries_.erase(it);
@@ -274,7 +318,7 @@ TxBatchStore::resolve(LedgerIndex builtSeq, std::span<uint256 const> txIds, Cloc
     // Claims and resolutions go with the batches that needed them.
     std::erase_if(claims_, [this](auto const& c) { return !entries_.contains(c.second); });
     std::erase_if(resolved_, [this](auto const& r) {
-        return r.second + kTxBatchHoldLedgers < lastBuilt_ && !txRefs_.contains(r.first);
+        return r.second + kTxBatchHoldLedgers < lastBuilt_ && !txBatches_.contains(r.first);
     });
 }
 

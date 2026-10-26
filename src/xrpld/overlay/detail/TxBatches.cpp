@@ -239,8 +239,8 @@ TxBatches::onBatch(std::shared_ptr<Peer> const& peer, std::shared_ptr<protocol::
         std::scoped_lock const lock(authorsMutex_);
         authorPeers_[*master] = peer->id();
     }
-    // The author's signature shows it holds the batch.
-    if (store_.addAck(digest, *master, peer->id(), TxBatchStore::Clock::now()))
+    // The author's signature shows it holds the batch and covers its sealing ledger.
+    if (store_.addAck(digest, *master, peer->id(), TxBatchStore::Clock::now(), m->ledgerseq()))
         count(Stat::Certified);
 
     app_.getJobQueue().addJob(

@@ -412,6 +412,116 @@ class TxBatch_test : public beast::unit_test::Suite
         BEAST_EXPECT(!store.held(stale->digest));
     }
 
+    void
+    testPositionTxLookup()
+    {
+        testcase("A transaction is a position transaction by the batches that carry it");
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        auto const now = Clock::now();
+        Env env{*this, envconfig()};
+        auto const txs = payments(env, 6);
+        auto const id = [&txs](std::size_t i) { return txs[i]->getTransactionID(); };
+        TxBatchStore store{2};
+        auto const early = makeStoreBatch(author, 1, 5, {txs[0], txs[1]});
+        auto const late = makeStoreBatch(author, 2, 6, {txs[2]});
+        auto const uncertified = makeStoreBatch(author, 3, 5, {txs[3]});
+        auto failedPreflight = std::make_shared<TxBatch>(*makeStoreBatch(author, 4, 5, {txs[4]}));
+        failedPreflight->excluded.insert(id(4));
+        std::shared_ptr<TxBatch const> const excluding = std::move(failedPreflight);
+        for (auto const& b : {early, late, uncertified, excluding})
+        {
+            store.add(b, now);
+            store.addAck(b->digest, author.pk, std::nullopt, now);
+        }
+        for (auto const& b : {early, late})
+            store.addAck(b->digest, v2.pk, 1, now);
+        store.addAck(excluding->digest, v2.pk, 1, now);
+        // Certified but not held.
+        auto const unheld = makeStoreBatch(v2, 1, 5, {txs[5]});
+        store.addAck(unheld->digest, author.pk, 1, now, 5);
+        store.addAck(unheld->digest, v2.pk, 1, now);
+
+        // Held, certified, sealed before the closing ledger opened and unresolved.
+        BEAST_EXPECT(store.positionTx(id(0), 6));
+        BEAST_EXPECT(store.positionTx(id(1), 6));
+        // Sealed while the closing ledger was open.
+        BEAST_EXPECT(!store.positionTx(id(2), 6));
+        BEAST_EXPECT(store.positionTx(id(2), 7));
+        BEAST_EXPECT(!store.positionTx(id(0), 5));
+        // Not certified, failed this node's preflight, or not held.
+        BEAST_EXPECT(!store.positionTx(id(3), 6));
+        BEAST_EXPECT(!store.positionTx(id(4), 6));
+        BEAST_EXPECT(!store.positionTx(id(5), 6));
+        // In no batch.
+        BEAST_EXPECT(!store.positionTx(uint256{1}, 6));
+
+        // A second batch carrying a transaction qualifies it on its own.
+        auto const repeat = makeStoreBatch(v2, 2, 4, {txs[2]});
+        store.add(repeat, now);
+        store.addAck(repeat->digest, author.pk, 1, now);
+        store.addAck(repeat->digest, v2.pk, 1, now);
+        BEAST_EXPECT(store.positionTx(id(2), 6));
+
+        // Resolved by a built ledger.
+        std::vector<uint256> const applied{id(0)};
+        store.resolve(6, applied, now);
+        BEAST_EXPECT(!store.positionTx(id(0), 7));
+        BEAST_EXPECT(store.positionTx(id(1), 7));
+
+        // Dropped with its batch.
+        store.resolve(5 + kTxBatchHoldLedgers + 1, {}, now);
+        BEAST_EXPECT(!store.positionTx(id(1), 5 + kTxBatchHoldLedgers + 2));
+        BEAST_EXPECT(store.positionTx(id(2), 5 + kTxBatchHoldLedgers + 2));
+    }
+
+    void
+    testUnheldCount()
+    {
+        testcase("Certified batches not held count by their sealing ledger");
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        auto const now = Clock::now();
+        Env env{*this, envconfig()};
+        auto const txs = payments(env, 5);
+        TxBatchStore store{2};
+        auto const certify = [&](std::shared_ptr<TxBatch const> const& b,
+                                 std::optional<LedgerIndex> sealedIn) {
+            store.addAck(b->digest, author.pk, 1, now, sealedIn);
+            store.addAck(b->digest, v2.pk, 2, now);
+        };
+        auto const eligible = makeStoreBatch(author, 1, 5, {txs[0]});
+        certify(eligible, 5);
+        auto const later = makeStoreBatch(author, 2, 6, {txs[1]});
+        certify(later, 6);
+        // Known only from acknowledgements.
+        auto const unknown = makeStoreBatch(author, 3, 5, {txs[2]});
+        certify(unknown, std::nullopt);
+        // Held, rejected, or not certified: not counted.
+        auto const held = makeStoreBatch(author, 4, 5, {txs[3]});
+        certify(held, 5);
+        store.add(held, now);
+        auto const rejected = makeStoreBatch(author, 5, 5, {txs[4]});
+        certify(rejected, 5);
+        store.reject(rejected->digest, now);
+        auto const single = makeStoreBatch(v2, 1, 5, {txs[4]});
+        store.addAck(single->digest, v2.pk, 2, now, 5);
+
+        auto u = store.unheld(6);
+        BEAST_EXPECT(u.eligible == 1);
+        BEAST_EXPECT(u.unknownSeal == 1);
+        u = store.unheld(7);
+        BEAST_EXPECT(u.eligible == 2);
+        BEAST_EXPECT(u.unknownSeal == 1);
+        u = store.unheld(5);
+        BEAST_EXPECT(u.eligible == 0);
+        BEAST_EXPECT(u.unknownSeal == 1);
+
+        // Once held, a batch leaves the count.
+        store.add(eligible, now);
+        BEAST_EXPECT(store.unheld(6).eligible == 0);
+    }
+
     //--------------------------------------------------------------------------
     // TxBatches over CapturePeers
 
@@ -1104,7 +1214,7 @@ class TxBatch_test : public beast::unit_test::Suite
         Env env{*this, batchConfig(true, {}, kTxBatchMaxTxs)};
         constexpr std::size_t kRounds = 400;
         constexpr std::size_t kPerRound = 25;
-        constexpr std::size_t kResubmitters = 3;
+        constexpr std::size_t kResubmitThreads = 3;
         auto const txs = payments(env, kRounds * kPerRound);
         auto& batches = env.app().getOverlay().txBatches();
         auto const peer = makeBatchPeer(env);
@@ -1116,11 +1226,11 @@ class TxBatch_test : public beast::unit_test::Suite
             for (auto it = first; it != last; ++it)
                 batches.admit(*it);
             std::atomic<bool> sealed{false};
-            std::vector<std::thread> resubmitters;
-            resubmitters.reserve(kResubmitters);
-            for (std::size_t t = 0; t < kResubmitters; ++t)
+            std::vector<std::thread> resubmitThreads;
+            resubmitThreads.reserve(kResubmitThreads);
+            for (std::size_t t = 0; t < kResubmitThreads; ++t)
             {
-                resubmitters.emplace_back([&] {
+                resubmitThreads.emplace_back([&] {
                     while (!sealed.load())
                     {
                         for (auto it = first; it != last; ++it)
@@ -1130,7 +1240,7 @@ class TxBatch_test : public beast::unit_test::Suite
             }
             batches.tick();
             sealed = true;
-            for (auto& t : resubmitters)
+            for (auto& t : resubmitThreads)
                 t.join();
         }
         batches.tick();
@@ -1255,6 +1365,8 @@ public:
         testFetchList();
         testUncertifiedResend();
         testPositionTxs();
+        testPositionTxLookup();
+        testUnheldCount();
         testConfig();
         testSealing();
         testAckOnReceive();

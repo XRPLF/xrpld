@@ -175,6 +175,30 @@ class RCLConsensus_test : public beast::unit_test::Suite
         // The next ledger's position takes the later batch too.
         set = makeSet();
         BEAST_EXPECT(addBatchPositionTxs(&view, store, *set, closing + 1) == 3);
+
+        testcase("a disputed transaction is adopted when the initial position would take it");
+        auto const all = std::vector{open[0], open[1], open[2], absent};
+        for (auto const at : {closing, closing + 1})
+        {
+            for (OpenView const* v : {&view, static_cast<OpenView const*>(nullptr)})
+            {
+                set = makeSet();
+                addBatchPositionTxs(v, store, *set, at);
+                for (auto const& tx : all)
+                {
+                    auto const& id = tx->getTransactionID();
+                    BEAST_EXPECT(isBatchPositionTx(v, store, id, at) == set->hasItem(id));
+                }
+            }
+        }
+        BEAST_EXPECT(isBatchPositionTx(nullptr, store, absent->getTransactionID(), closing));
+        BEAST_EXPECT(!isBatchPositionTx(&view, store, absent->getTransactionID(), closing));
+        BEAST_EXPECT(!isBatchPositionTx(nullptr, store, open[2]->getTransactionID(), closing));
+        BEAST_EXPECT(isBatchPositionTx(nullptr, store, open[2]->getTransactionID(), closing + 1));
+        // Resolved by a built ledger.
+        std::vector<uint256> const applied{open[0]->getTransactionID()};
+        store.resolve(closing, applied, TxBatchStore::Clock::now());
+        BEAST_EXPECT(!isBatchPositionTx(nullptr, store, open[0]->getTransactionID(), closing + 1));
     }
 
 public:
