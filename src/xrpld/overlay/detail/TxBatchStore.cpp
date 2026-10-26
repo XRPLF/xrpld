@@ -349,18 +349,30 @@ TxBatchStore::findTxs(std::span<uint256 const> txIds, ParsedTxs& parsed) const
         return;
 
     std::scoped_lock const lock(mutex_);
-    for (auto const& [_, e] : entries_)
+    // Only the held batches that carry a wanted transaction are scanned.
+    HashSet<uint256> digests;
+    for (auto const& id : wanted)
     {
-        if (!e.batch)
+        auto const refs = txBatches_.find(id);
+        if (refs == txBatches_.end())
             continue;
-        for (auto const& tx : e.batch->txs)
+        for (auto const& digest : refs->second)
+        {
+            auto const e = entries_.find(digest);
+            if (e != entries_.end() && e->second.batch)
+            {
+                digests.insert(digest);
+                break;
+            }
+        }
+    }
+    for (auto const& digest : digests)
+    {
+        for (auto const& tx : entries_.at(digest).batch->txs)
         {
             auto const& id = tx->getTransactionID();
-            if (wanted.erase(id) == 0)
-                continue;
-            parsed.emplace(id, tx);
-            if (wanted.empty())
-                return;
+            if (wanted.erase(id) != 0)
+                parsed.emplace(id, tx);
         }
     }
 }

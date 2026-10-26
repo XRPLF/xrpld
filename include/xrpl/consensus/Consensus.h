@@ -1668,9 +1668,9 @@ Consensus<Adaptor>::updateOurPositions(
     // Update votes on disputed transactions
     {
         std::optional<typename TxSetT::MutableTxSet> mutableSet;
-        // checkConsensus declares among three quarters of the proposers, minConsensusPct of them
-        // agreeing, so no consensus without a transaction can form once more than the rest of
-        // the participants include it; those not heard from count as excluding it.
+        // A required transaction is adopted once more than 100 - minConsensusPct * 3 / 4 percent
+        // of the participants include it, the share checkConsensus needs to declare without it;
+        // those not heard from count as excluding it.
         bool const proposing = mode_.get() == ConsensusMode::Proposing;
         auto const participants =
             std::max(prevProposers_, currPeerPositions_.size()) + (proposing ? 1 : 0);
@@ -1681,8 +1681,7 @@ Consensus<Adaptor>::updateOurPositions(
             parms.avalancheCutoffs.at(ConsensusParms::AvalancheState::Late).consensusTime;
         for (auto& [txId, dispute] : result_->disputes)
         {
-            // A transaction the adaptor requires is adopted, not voted on, once no consensus
-            // without it can form.
+            // Adopt a required transaction once the share including it passes that bound.
             auto const including = static_cast<std::size_t>(dispute.yays()) +
                 (proposing && dispute.getOurVote() ? 1 : 0);
             if (adopting && including * 100 > leftOutPct * participants &&
