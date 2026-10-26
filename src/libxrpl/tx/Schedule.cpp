@@ -5,6 +5,7 @@
 #include <xrpl/beast/hash/uhash.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/instrumentation.h>
+#include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/RawView.h>
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -376,6 +378,7 @@ applySchedule(
             applyGroupIsolated(registry, closed, sched.groups[i].txns, retryAssured, j));
     };
 
+    auto stepStart = std::chrono::steady_clock::now();
     unsigned const nThreads =
         std::min<unsigned>(std::max<unsigned>(workers, 1u), static_cast<unsigned>(slots.size()));
 
@@ -398,12 +401,17 @@ applySchedule(
         for (auto& th : pool)
             th.join();
     }
+    res.groupsUs = perf::elapsedUs(stepStart);
 
+    stepStart = std::chrono::steady_clock::now();
     if (writeSetsOverlap(slots))
     {
         JLOG(j.warn()) << "applySchedule: groups wrote the same ledger entry; applying serially";
         return applySerially();
     }
+    res.overlapUs = perf::elapsedUs(stepStart);
+
+    stepStart = std::chrono::steady_clock::now();
 
     for (std::size_t g = 0; g < sched.groups.size(); ++g)
     {
@@ -431,6 +439,11 @@ applySchedule(
     IndexingTxsView target(to, indices);
     for (auto const& slot : slots)
         slot->view.apply(target);
+    res.mergeUs = perf::elapsedUs(stepStart);
+
+    stepStart = std::chrono::steady_clock::now();
+    slots.clear();
+    res.freeUs = perf::elapsedUs(stepStart);
     return res;
 }
 

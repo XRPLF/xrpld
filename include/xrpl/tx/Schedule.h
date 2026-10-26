@@ -8,6 +8,7 @@
 #include <xrpl/tx/apply.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -98,6 +99,15 @@ struct ScheduledApplyResult
      * applyTransaction's result for each input transaction, by input index.
      */
     std::vector<ApplyTransactionResult> outcomes;
+    /**
+     * Microseconds applying the groups, checking their write-sets for overlap,
+     * merging them into the target and destroying their views; zero for a
+     * step the call did not take.
+     */
+    std::int64_t groupsUs = 0;
+    std::int64_t overlapUs = 0;
+    std::int64_t mergeUs = 0;
+    std::int64_t freeUs = 0;
 };
 
 /**

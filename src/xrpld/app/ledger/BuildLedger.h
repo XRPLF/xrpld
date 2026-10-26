@@ -27,14 +27,55 @@ struct BuildLedgerTimes
      */
     std::int64_t pass0Us = 0;
     /**
+     * Microseconds of the first pass in scheduleApply, partitioning the
+     * transactions into conflict groups.
+     */
+    std::int64_t scheduleUs = 0;
+    /**
+     * Microseconds of the first pass applying the conflict groups on the workers.
+     */
+    std::int64_t groupsUs = 0;
+    /**
+     * Microseconds of the first pass checking that no two groups wrote the same entry.
+     */
+    std::int64_t overlapUs = 0;
+    /**
+     * Microseconds of the first pass merging the groups' writes into the build's view.
+     */
+    std::int64_t mergeUs = 0;
+    /**
+     * Microseconds of the first pass destroying the groups' views.
+     */
+    std::int64_t groupsFreeUs = 0;
+    /**
      * Microseconds in OpenView::apply, writing the applied view into the ledger.
      */
     std::int64_t accumApplyUs = 0;
+    /**
+     * Microseconds destroying the applied view once the ledger holds its writes.
+     */
+    std::int64_t accumFreeUs = 0;
+    /**
+     * Microseconds in Ledger::updateSkipList.
+     */
+    std::int64_t skipListUs = 0;
     /**
      * Microseconds hashing the state and transaction maps and handing their
      * nodes to the NodeStore.
      */
     std::int64_t flushUs = 0;
+    /**
+     * Microseconds in Ledger::unshare.
+     */
+    std::int64_t unshareUs = 0;
+    /**
+     * Microseconds in Ledger::setAccepted.
+     */
+    std::int64_t acceptedUs = 0;
+    /**
+     * Microseconds in LedgerMaster::storeLedger, set by the consensus caller.
+     */
+    std::int64_t storeLedgerUs = 0;
 };
 
 /**

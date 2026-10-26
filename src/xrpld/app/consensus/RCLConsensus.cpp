@@ -945,7 +945,12 @@ RCLConsensus::Adaptor::doAccept(
     JLOG(perfJ_.info()) << "accept seq=" << built.seq() << " txs=" << txCount
                         << " canonical_us=" << canonicalUs << " build_us=" << buildUs
                         << " accum_apply_us=" << buildTimes.accumApplyUs
-                        << " flush_us=" << buildTimes.flushUs << " txq_us=" << txqUs
+                        << " accumfree_us=" << buildTimes.accumFreeUs
+                        << " skiplist_us=" << buildTimes.skipListUs
+                        << " flush_us=" << buildTimes.flushUs
+                        << " unshare_us=" << buildTimes.unshareUs
+                        << " accepted_us=" << buildTimes.acceptedUs
+                        << " storeledger_us=" << buildTimes.storeLedgerUs << " txq_us=" << txqUs
                         << " notify_us=" << notifyUs << " censorship_us=" << censorshipUs
                         << " validate_us=" << validateUs
                         << " consensusbuilt_us=" << consensusBuiltUs
@@ -1036,7 +1041,10 @@ RCLConsensus::Adaptor::buildLCL(
     txqUs = perf::elapsedUs(txqStart);
 
     // And stash the ledger in the ledger master
-    if (ledgerMaster_.storeLedger(built))
+    auto const storeStart = std::chrono::steady_clock::now();
+    bool const alreadyHad = ledgerMaster_.storeLedger(built);
+    times.storeLedgerUs = perf::elapsedUs(storeStart);
+    if (alreadyHad)
     {
         JLOG(j_.debug()) << "Consensus built ledger we already had";
     }

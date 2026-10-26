@@ -59,7 +59,9 @@ namespace xrpl::test {
  * Payments to random recipients among kAccounts accounts, on a NuDB NodeStore,
  * after reading each sender and recipient through CachedSLEs as the open ledger
  * does: the canonical set from the consensus tx set and the batches holding
- * its transactions, buildLedger and TxQ::processClosedLedger. Manual suite;
+ * its transactions, buildLedger, TxQ::processClosedLedger and
+ * LedgerMaster::storeLedger, with each serial step of the build timed on its
+ * own. Manual suite;
  * run it by name:
  *   xrpld --unittest=BuildLedgerBench
  * Debug numbers are directional only; compare builds of the same type.
@@ -76,6 +78,7 @@ class BuildLedgerBench_test : public beast::unit_test::Suite
         std::int64_t buildUs = 0;
         BuildLedgerTimes times;
         std::int64_t txqUs = 0;
+        std::int64_t storeUs = 0;
         std::int64_t writeUs = 0;
         std::size_t written = 0;
         std::size_t txs = 0;
@@ -109,11 +112,56 @@ class BuildLedgerBench_test : public beast::unit_test::Suite
             << perTx([](Rep const& r) { return r.canonicalUs; }) << ", txq "
             << perTx([](Rep const& r) { return r.txqUs; }) << ", accept "
             << perTx([](Rep const& r) { return r.canonicalUs + r.buildUs + r.txqUs; }) << std::endl;
+
+        // The serial steps of the accept around the first pass's workers, each its best rep.
+        struct Piece
+        {
+            char const* name;
+            std::int64_t (*field)(Rep const&);
+        };
+        static constexpr Piece kPieces[] = {
+            {.name = "schedule", .field = [](Rep const& r) { return r.times.scheduleUs; }},
+            {.name = "groups (workers)", .field = [](Rep const& r) { return r.times.groupsUs; }},
+            {.name = "overlap", .field = [](Rep const& r) { return r.times.overlapUs; }},
+            {.name = "merge", .field = [](Rep const& r) { return r.times.mergeUs; }},
+            {.name = "groups_free", .field = [](Rep const& r) { return r.times.groupsFreeUs; }},
+            {.name = "pass0 other",
+             .field =
+                 [](Rep const& r) {
+                     return r.times.pass0Us - r.times.scheduleUs - r.times.groupsUs -
+                         r.times.overlapUs - r.times.mergeUs - r.times.groupsFreeUs;
+                 }},
+            {.name = "accum_apply", .field = [](Rep const& r) { return r.times.accumApplyUs; }},
+            {.name = "accum_free", .field = [](Rep const& r) { return r.times.accumFreeUs; }},
+            {.name = "skiplist", .field = [](Rep const& r) { return r.times.skipListUs; }},
+            {.name = "flush", .field = [](Rep const& r) { return r.times.flushUs; }},
+            {.name = "unshare", .field = [](Rep const& r) { return r.times.unshareUs; }},
+            {.name = "accepted", .field = [](Rep const& r) { return r.times.acceptedUs; }},
+            {.name = "store_ledger", .field = [](Rep const& r) { return r.storeUs; }},
+            {.name = "build other",
+             .field =
+                 [](Rep const& r) {
+                     return r.buildUs - r.times.pass0Us - r.times.accumApplyUs -
+                         r.times.accumFreeUs - r.times.skipListUs - r.times.flushUs -
+                         r.times.unshareUs - r.times.acceptedUs;
+                 }},
+            {.name = "serial (build - groups + store_ledger)",
+             .field = [](Rep const& r) { return r.buildUs - r.times.groupsUs + r.storeUs; }},
+        };
+        log << label << " serial pieces us/tx (best of " << reps.size() << "):";
+        for (auto const& piece : kPieces)
+            log << " " << piece.name << " " << perTx(piece.field) << ";";
+        log << std::endl;
         for (auto const& r : reps)
         {
             log << "  txs=" << r.txs << " canonical_us=" << r.canonicalUs
-                << " pass0_us=" << r.times.pass0Us << " build_us=" << r.buildUs
-                << " accum_apply_us=" << r.times.accumApplyUs << " flush_us=" << r.times.flushUs
+                << " pass0_us=" << r.times.pass0Us << " schedule_us=" << r.times.scheduleUs
+                << " groups_us=" << r.times.groupsUs << " overlap_us=" << r.times.overlapUs
+                << " merge_us=" << r.times.mergeUs << " groupsfree_us=" << r.times.groupsFreeUs
+                << " build_us=" << r.buildUs << " accum_apply_us=" << r.times.accumApplyUs
+                << " accumfree_us=" << r.times.accumFreeUs << " skiplist_us=" << r.times.skipListUs
+                << " flush_us=" << r.times.flushUs << " unshare_us=" << r.times.unshareUs
+                << " accepted_us=" << r.times.acceptedUs << " storeledger_us=" << r.storeUs
                 << " txq_us=" << r.txqUs << " write_us=" << r.writeUs << " written=" << r.written
                 << std::endl;
         }
@@ -323,6 +371,10 @@ public:
                 auto const txqStart = std::chrono::steady_clock::now();
                 app.getTxQ().processClosedLedger(app, *built, false, &parsed);
                 rep.txqUs = perf::elapsedUs(txqStart);
+
+                auto const storeStart = std::chrono::steady_clock::now();
+                app.getLedgerMaster().storeLedger(built);
+                rep.storeUs = perf::elapsedUs(storeStart);
 
                 auto const writeStart = std::chrono::steady_clock::now();
                 rep.written = app.getNodeStore().writeDeferred();
