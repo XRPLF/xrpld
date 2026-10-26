@@ -9,6 +9,8 @@
 #include <xrpl/basics/contract.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/instrumentation.h>
+#include <xrpl/core/Job.h>
+#include <xrpl/core/JobQueue.h>
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
@@ -75,6 +77,17 @@ parallelApplyWorkers()
     return kWorkers;
 }
 
+// Destroys `held` on a JtReleaseViews job rather than on the calling thread; at once when the
+// job queue takes no more jobs.
+void
+releaseOnJob(Application& app, std::shared_ptr<void const> held)
+{
+    if (!held)
+        return;
+    app.getJobQueue().addJob(
+        JtReleaseViews, "releaseViews", [held = std::move(held)]() mutable { held.reset(); });
+}
+
 }  // namespace
 
 /* Generic buildLedgerImpl that dispatches to ApplyTxs invocable with signature
@@ -113,14 +126,17 @@ buildLedgerImpl(
     {
         // Reads go through CachedSLEs by digest; built is unchanged until accum.apply.
         CachedLedger const base(built, app.getCachedSLEs());
-        OpenView accum(&base);
-        XRPL_ASSERT(!accum.open(), "xrpl::buildLedgerImpl : valid ledger state");
-        applyTxs(accum, base);
+        // Freed on a job once applied; destroying a view does not read its base, so it may
+        // outlive `base`.
+        auto accum = std::make_shared<OpenView>(&base);
+        XRPL_ASSERT(!accum->open(), "xrpl::buildLedgerImpl : valid ledger state");
+        applyTxs(*accum, base);
         stepStart = std::chrono::steady_clock::now();
-        accum.apply(*built, workers);
+        accum->apply(*built, workers);
         if (times)
             times->accumApplyUs = perf::elapsedUs(stepStart);
         stepStart = std::chrono::steady_clock::now();
+        releaseOnJob(app, std::move(accum));
     }
     if (times)
         times->accumFreeUs = perf::elapsedUs(stepStart);
@@ -247,13 +263,15 @@ applyFirstPassScheduled(
         return std::nullopt;
     }
 
-    auto const res = applySchedule(app, built, view, sched, true, j, parallelApplyWorkers());
+    auto res = applySchedule(app, built, view, sched, true, j, parallelApplyWorkers());
+    auto const releaseStart = std::chrono::steady_clock::now();
+    releaseOnJob(app, std::move(res.views));
     if (times != nullptr)
     {
         times->groupsUs = res.groupsUs;
         times->overlapUs = res.overlapUs;
         times->mergeUs = res.mergeUs;
-        times->groupsFreeUs = res.freeUs;
+        times->groupsFreeUs = perf::elapsedUs(releaseStart);
     }
 
     std::size_t pos = 0;

@@ -4,7 +4,6 @@
 #include <xrpl/ledger/RawView.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/STTx.h>
-#include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/apply.h>
 
 #include <cstddef>
@@ -100,14 +99,17 @@ struct ScheduledApplyResult
      */
     std::vector<ApplyTransactionResult> outcomes;
     /**
-     * Microseconds applying the groups, checking their write-sets for overlap,
-     * merging them into the target and destroying their views; zero for a
-     * step the call did not take.
+     * Microseconds applying the groups, checking their write-sets for overlap
+     * and merging them into the target; zero for a step the call did not take.
      */
     std::int64_t groupsUs = 0;
     std::int64_t overlapUs = 0;
     std::int64_t mergeUs = 0;
-    std::int64_t freeUs = 0;
+    /**
+     * The groups' views once merged, for the caller to destroy where it
+     * chooses; null when no group views were kept.
+     */
+    std::shared_ptr<void const> views;
 };
 
 /**

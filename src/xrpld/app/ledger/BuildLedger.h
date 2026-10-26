@@ -44,7 +44,8 @@ struct BuildLedgerTimes
      */
     std::int64_t mergeUs = 0;
     /**
-     * Microseconds of the first pass destroying the groups' views.
+     * Microseconds of the first pass handing the groups' views to a
+     * JtReleaseViews job, which destroys them.
      */
     std::int64_t groupsFreeUs = 0;
     /**
@@ -52,7 +53,8 @@ struct BuildLedgerTimes
      */
     std::int64_t accumApplyUs = 0;
     /**
-     * Microseconds destroying the applied view once the ledger holds its writes.
+     * Microseconds handing the applied view, once the ledger holds its writes,
+     * to a JtReleaseViews job, which destroys it.
      */
     std::int64_t accumFreeUs = 0;
     /**

@@ -441,9 +441,7 @@ applySchedule(
         slot->view.apply(target);
     res.mergeUs = perf::elapsedUs(stepStart);
 
-    stepStart = std::chrono::steady_clock::now();
-    slots.clear();
-    res.freeUs = perf::elapsedUs(stepStart);
+    res.views = std::make_shared<std::vector<std::unique_ptr<GroupResult>>>(std::move(slots));
     return res;
 }
 

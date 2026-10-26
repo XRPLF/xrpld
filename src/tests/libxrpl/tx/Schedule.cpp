@@ -13,6 +13,7 @@
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/protocol_autogen/transactions/OfferCreate.h>
 #include <xrpl/protocol_autogen/transactions/Payment.h>
+#include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/applySteps.h>
 
 #include <gtest/gtest.h>
