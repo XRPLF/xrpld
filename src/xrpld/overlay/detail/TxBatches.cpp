@@ -570,6 +570,12 @@ TxBatches::admit(std::shared_ptr<STTx const> const& tx)
 }
 
 void
+TxBatches::consensusReached(LedgerIndex seq)
+{
+    sealFloor_.store(seq + 1, std::memory_order_relaxed);
+}
+
+void
 TxBatches::seal()
 {
     std::vector<std::shared_ptr<STTx const>> txs;
@@ -587,7 +593,8 @@ TxBatches::seal()
     for (auto const& tx : txs)
         ids.push_back(tx->getTransactionID());
     batch->seq = nextSeq_.fetch_add(1, std::memory_order_relaxed);
-    batch->ledgerSeq = app_.getOpenLedger().current()->seq();
+    batch->ledgerSeq =
+        std::max(app_.getOpenLedger().current()->seq(), sealFloor_.load(std::memory_order_relaxed));
     batch->digest = txBatchDigest(batch->author, batch->seq, batch->ledgerSeq, ids);
     batch->signature = signDigest(k.signing, k.secret, batch->digest);
     batch->txs = std::move(txs);

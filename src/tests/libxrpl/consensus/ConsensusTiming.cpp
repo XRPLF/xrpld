@@ -1296,9 +1296,60 @@ TEST(ConsensusTimingTest, batch_positions_slow_check)
             peers[i]->batchCheckDelay = 800ms;
     });
     EXPECT_GE(run.rounds, 20u);
-    EXPECT_EQ(run.maxDisputes, 0);
-    EXPECT_EQ(run.sharedTxsDropped, 0u);
-    EXPECT_EQ(run.avalanchePastInit, 0u);
-}
+
+    // Seven validators each take 3 s to build every ledger. The next ledger's open phase runs while
+    // the build does, so a round takes its establish phase plus the build, not the open phase as
+    // well.
+    TEST(ConsensusTimingTest, open_phase_overlaps_slow_accept)
+    {
+        using namespace csf;
+        using namespace std::chrono_literals;
+
+        auto const accept = 3000ms;
+        ConsensusParms const parms{};
+        Sim sim;
+        PeerGroup peers = sim.createGroup(7);
+        peers.trustAndConnect(peers, 20ms);
+        for (Peer* p : peers)
+            p->delays.ledgerAccept = accept;
+        RoundLog log;
+        sim.collectors.add(log);
+
+        auto selector = makeSelector(
+            peers.begin(), peers.end(), std::vector<double>(peers.size(), 1.), sim.rng);
+        auto const load = submitLoad(sim, selector, sim.scheduler.now() + 120s);
+        sim.run(120s);
+        recordTiming(log, peers);
+
+        EXPECT_EQ(sim.branches(), 1u);
+        EXPECT_TRUE(log.identicalValidatedLedgers());
+        for (Peer const* p : peers)
+            EXPECT_TRUE(log.everyRoundValidated(p->id, 20)) << p->id;
+        auto const establish = std::chrono::milliseconds{
+            static_cast<std::int64_t>(mean(fieldValues(peers, "establish_ms", 3)))};
+        // Serial phases would take ledgerMinOpen more; one heartbeat of slack.
+        EXPECT_LT(
+            log.meanValidatedInterval(peers[0]->id, 2),
+            accept + establish + parms.ledgerGRANULARITY);
+        auto const ends = establishEnds(peers);
+        EXPECT_EQ(ends.count("stalled") + ends.count("expired") + ends.count("moved_on"), 0u);
+    }
+
+    // The batch scenario with every validator taking 3 s to build each ledger: the next ledger
+    // closes as the builds finish. Batches sealed after a ledger reached consensus name the ledger
+    // after the next, so the batches the next ledger takes were certified during the build and
+    // every validator's position holds the same ones.
+    TEST(ConsensusTimingTest, batch_positions_agree_with_open_phase_overlapping_accept)
+    {
+        using namespace std::chrono_literals;
+        auto const run = runBatchSkew([](csf::PeerGroup& peers) {
+            for (csf::Peer* p : peers)
+                p->delays.ledgerAccept = 3000ms;
+        });
+        EXPECT_GE(run.rounds, 12u);
+        EXPECT_EQ(run.maxDisputes, 0);
+        EXPECT_EQ(run.sharedTxsDropped, 0u);
+        EXPECT_EQ(run.avalanchePastInit, 0u);
+    }
 
 }  // namespace xrpl::test

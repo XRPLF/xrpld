@@ -671,6 +671,35 @@ class TxBatch_test : public beast::unit_test::Suite
     }
 
     void
+    testSealAfterConsensus()
+    {
+        testcase("Batches sealed after a ledger reached consensus name the ledger after it");
+        Env env{*this, batchConfig(true, {}, 3, 1)};
+        auto const txs = payments(env, 2);
+        auto& batches = env.app().getOverlay().txBatches();
+        auto const peer = makeBatchPeer(env);
+        auto const building = env.current()->seq();
+
+        batches.admit(txs[0]);
+        batches.tick();
+        env.app().getJobQueue().rendezvous();
+        batches.consensusReached(building);
+        batches.admit(txs[1]);
+        batches.tick();
+        env.app().getJobQueue().rendezvous();
+
+        auto const sent = sentOf<protocol::TMTxBatch>(*peer, protocol::mtTX_BATCH);
+        if (BEAST_EXPECT(sent.size() == 2))
+        {
+            BEAST_EXPECT(sent[0].ledgerseq() == building);
+            BEAST_EXPECT(sent[1].ledgerseq() == building + 1);
+            auto const& store = batches.store();
+            BEAST_EXPECT(store.positionTx(txs[0]->getTransactionID(), building + 1));
+            BEAST_EXPECT(!store.positionTx(txs[1]->getTransactionID(), building + 1));
+        }
+    }
+
+    void
     testAckOnReceive()
     {
         testcase("A validator holds a checked batch and acknowledges it to batch peers");
@@ -1490,6 +1519,7 @@ public:
         testNoFetchWhileChecking();
         testConfig();
         testSealing();
+        testSealAfterConsensus();
         testAckOnReceive();
         testRejected();
         testFetchOnMiss();

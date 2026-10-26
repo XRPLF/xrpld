@@ -185,6 +185,14 @@ public:
     tick();
 
     /**
+     * Consensus agreed on ledger `seq`. Batches sealed from now on name at least `seq + 1`, so
+     * the ledger after `seq` takes only batches sealed before this agreement, certified while
+     * `seq` is built.
+     */
+    void
+    consensusReached(LedgerIndex seq);
+
+    /**
      * The peers among `featurePeers` that get a per-transaction relay of `tx`: none for a batch
      * author or a transaction already in a batch; otherwise the one author peer chosen by the
      * transaction's account, or every feature peer while no author is known.
@@ -298,6 +306,8 @@ private:
     // IDs of the transactions in pending_ and in a batch being sealed.
     HashSet<uint256> queued_;
     std::atomic<std::uint64_t> nextSeq_;
+    // The lowest ledger a batch sealed now names
+    std::atomic<LedgerIndex> sealFloor_{0};
     std::atomic<std::size_t> featurePeers_{0};
     std::atomic<std::size_t> activePeers_{0};
 
