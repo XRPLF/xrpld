@@ -97,6 +97,9 @@ buildLedgerImpl(
     ApplyTxs&& applyTxs)
 {
     auto built = std::make_shared<Ledger>(*parent, closeTime);
+    // A consensus build writes and hashes the root's subtrees on the parallel-apply workers; a
+    // replay writes them serially.
+    auto const workers = deferNodeWrites && parallelApplyEnabled() ? parallelApplyWorkers() : 1u;
 
     if (built->isFlagLedger())
     {
@@ -114,7 +117,7 @@ buildLedgerImpl(
         XRPL_ASSERT(!accum.open(), "xrpl::buildLedgerImpl : valid ledger state");
         applyTxs(accum, base);
         stepStart = std::chrono::steady_clock::now();
-        accum.apply(*built);
+        accum.apply(*built, workers);
         if (times)
             times->accumApplyUs = perf::elapsedUs(stepStart);
         stepStart = std::chrono::steady_clock::now();
@@ -137,8 +140,6 @@ buildLedgerImpl(
             // Hashes as below; the nodes are fetchable at once and reach the
             // backend when the caller runs NodeStore::Database::writeDeferred().
             node_store::Batch nodes;
-            // The root's subtrees hash on the parallel-apply workers.
-            auto const workers = parallelApplyEnabled() ? parallelApplyWorkers() : 1u;
             asf = built->stateMap().flushDirty(NodeObjectType::AccountNode, nodes, workers);
             tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode, nodes, workers);
             app.getNodeStore().storeDeferred(std::move(nodes), built->header().seq);

@@ -10,6 +10,7 @@
 #include <xrpl/beast/utility/Zero.h>
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/ledger/LedgerTiming.h>
+#include <xrpl/ledger/RawView.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/entries/FeeSettingsEntry.h>
 #include <xrpl/ledger/entries/NegativeUNLEntry.h>
@@ -39,11 +40,13 @@
 #include <xrpl/shamap/SHAMapTreeNode.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -564,42 +567,70 @@ Ledger::digest(key_type const& key) const -> std::optional<DigestType>
 
 //------------------------------------------------------------------------------
 
+namespace {
+
+void
+eraseEntry(SHAMap& map, uint256 const& key)
+{
+    if (!map.delItem(key))
+        logicError("Ledger::rawErase: key not found");
+}
+
+void
+insertEntry(SHAMap& map, SLE const& sle)
+{
+    Serializer ss;
+    sle.add(ss);
+    if (!map.addGiveItem(SHAMapNodeType::TnAccountState, makeShamapitem(sle.key(), ss.slice())))
+        logicError("Ledger::rawInsert: key already exists");
+}
+
+void
+replaceEntry(SHAMap& map, SLE const& sle)
+{
+    Serializer ss;
+    sle.add(ss);
+    if (!map.updateGiveItem(SHAMapNodeType::TnAccountState, makeShamapitem(sle.key(), ss.slice())))
+        logicError("Ledger::rawReplace: key not found");
+}
+
+void
+insertTx(SHAMap& map, uint256 const& key, Serializer const& txn, Serializer const* metaData)
+{
+    XRPL_ASSERT(metaData, "xrpl::Ledger::rawTxInsert : non-null metadata input");
+
+    // low-level - just add to table
+    Serializer s(txn.getDataLength() + metaData->getDataLength() + 16);
+    s.addVL(txn.peekData());
+    s.addVL(metaData->peekData());
+    if (!map.addGiveItem(SHAMapNodeType::TnTransactionMd, makeShamapitem(key, s.slice())))
+        logicError("duplicate_tx: " + to_string(key));
+}
+
+}  // namespace
+
 void
 Ledger::rawErase(SLE::Ref sle)
 {
-    if (!stateMap_.delItem(sle->key()))
-        logicError("Ledger::rawErase: key not found");
+    eraseEntry(stateMap_, sle->key());
 }
 
 void
 Ledger::rawErase(UInt256 const& key)
 {
-    if (!stateMap_.delItem(key))
-        logicError("Ledger::rawErase: key not found");
+    eraseEntry(stateMap_, key);
 }
 
 void
 Ledger::rawInsert(SLE::Ref sle)
 {
-    Serializer ss;
-    sle->add(ss);
-    if (!stateMap_.addGiveItem(
-            SHAMapNodeType::TnAccountState, makeShamapitem(sle->key(), ss.slice())))
-    {
-        logicError("Ledger::rawInsert: key already exists");
-    }
+    insertEntry(stateMap_, *sle);
 }
 
 void
 Ledger::rawReplace(SLE::Ref sle)
 {
-    Serializer ss;
-    sle->add(ss);
-    if (!stateMap_.updateGiveItem(
-            SHAMapNodeType::TnAccountState, makeShamapitem(sle->key(), ss.slice())))
-    {
-        logicError("Ledger::rawReplace: key not found");
-    }
+    replaceEntry(stateMap_, *sle);
 }
 
 void
@@ -608,14 +639,48 @@ Ledger::rawTxInsert(
     std::shared_ptr<Serializer const> const& txn,
     std::shared_ptr<Serializer const> const& metaData)
 {
-    XRPL_ASSERT(metaData, "xrpl::Ledger::rawTxInsert : non-null metadata input");
+    insertTx(txMap_, key, *txn, metaData.get());
+}
 
-    // low-level - just add to table
-    Serializer s(txn->getDataLength() + metaData->getDataLength() + 16);
-    s.addVL(txn->peekData());
-    s.addVL(metaData->peekData());
-    if (!txMap_.addGiveItem(SHAMapNodeType::TnTransactionMd, makeShamapitem(key, s.slice())))
-        logicError("duplicate_tx: " + to_string(key));
+void
+Ledger::rawApply(
+    std::span<RawEntryWrite const> entries,
+    std::span<RawTxWrite const> txs,
+    unsigned workers)
+{
+    std::vector<uint256> keys;
+    keys.reserve(std::max(entries.size(), txs.size()));
+    for (auto const& w : entries)
+        keys.push_back(w.sle->key());
+    stateMap_.writeByBranch(
+        keys,
+        [&entries](SHAMap& map, std::size_t i) {
+            auto const& w = entries[i];
+            switch (w.action)
+            {
+                case RawEntryWrite::Action::Erase:
+                    eraseEntry(map, w.sle->key());
+                    break;
+                case RawEntryWrite::Action::Insert:
+                    insertEntry(map, *w.sle);
+                    break;
+                case RawEntryWrite::Action::Replace:
+                    replaceEntry(map, *w.sle);
+                    break;
+            }
+        },
+        workers);
+
+    keys.clear();
+    for (auto const& t : txs)
+        keys.push_back(*t.key);
+    txMap_.writeByBranch(
+        keys,
+        [&txs](SHAMap& map, std::size_t i) {
+            auto const& t = txs[i];
+            insertTx(map, *t.key, *t.txn, t.meta);
+        },
+        workers);
 }
 
 bool

@@ -1,13 +1,35 @@
 #pragma once
 
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/XRPAmount.h>
 
+#include <cstdint>
 #include <memory>
 
 namespace xrpl {
+
+/**
+ * A ledger entry write a view hands on: `sle` erased, inserted or replaced.
+ */
+struct RawEntryWrite
+{
+    enum class Action : std::uint8_t { Erase, Insert, Replace };
+    Action action;
+    SLE const* sle;
+};
+
+/**
+ * A transaction a view hands on, with its metadata.
+ */
+struct RawTxWrite
+{
+    uint256 const* key;
+    Serializer const* txn;
+    Serializer const* meta;
+};
 
 /**
  * Interface for ledger entry changes.

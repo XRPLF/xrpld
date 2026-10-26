@@ -3,6 +3,7 @@
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/contract.h>
 #include <xrpl/beast/utility/instrumentation.h>
+#include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/RawView.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/Fees.h>
@@ -22,6 +23,7 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace xrpl {
 
@@ -129,6 +131,19 @@ OpenView::apply(TxsRawView& to) const
     items_.apply(to);
     for (auto const& item : txs_)
         to.rawTxInsert(item.first, item.second.txn, item.second.meta);
+}
+
+void
+OpenView::apply(Ledger& to, unsigned workers) const
+{
+    to.rawDestroyXRP(items_.dropsDestroyed());
+    std::vector<RawEntryWrite> entries;
+    items_.writes(entries);
+    std::vector<RawTxWrite> txs;
+    txs.reserve(txs_.size());
+    for (auto const& [key, data] : txs_)
+        txs.push_back({.key = &key, .txn = data.txn.get(), .meta = data.meta.get()});
+    to.rawApply(entries, txs, workers);
 }
 
 void

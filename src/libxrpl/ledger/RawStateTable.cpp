@@ -13,6 +13,7 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace xrpl::detail {
 
@@ -184,6 +185,29 @@ RawStateTable::apply(RawView& to) const
                 to.rawReplace(item.sle);
                 break;
         }
+    }
+}
+
+void
+RawStateTable::writes(std::vector<RawEntryWrite>& out) const
+{
+    out.reserve(out.size() + items_.size());
+    for (auto const& elem : items_)
+    {
+        auto const& item = elem.second;
+        auto const action = [&] {
+            switch (item.action)
+            {
+                case Action::Erase:
+                    return RawEntryWrite::Action::Erase;
+                case Action::Insert:
+                    return RawEntryWrite::Action::Insert;
+                case Action::Replace:
+                    break;
+            }
+            return RawEntryWrite::Action::Replace;
+        }();
+        out.push_back({.action = action, .sle = item.sle.get()});
     }
 }
 

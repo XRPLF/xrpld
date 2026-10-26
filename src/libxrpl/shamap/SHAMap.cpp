@@ -28,6 +28,7 @@
 #include <boost/smart_ptr/intrusive_ptr.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +37,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <stack>
 #include <stdexcept>
 #include <string>
@@ -46,6 +48,45 @@
 #include <vector>
 
 namespace xrpl {
+
+namespace {
+
+// Runs fn(0) .. fn(count - 1) on up to `workers` threads, the calling thread among them, and
+// rethrows the first exception any call threw.
+void
+runOnThreads(std::size_t count, unsigned workers, std::function<void(std::size_t)> const& fn)
+{
+    std::atomic<std::size_t> next{0};
+    std::mutex errorMutex;
+    std::exception_ptr error;
+    auto work = [&] {
+        for (auto i = next++; i < count; i = next++)
+        {
+            try
+            {
+                fn(i);
+            }
+            catch (...)
+            {
+                std::scoped_lock const lock(errorMutex);
+                if (!error)
+                    error = std::current_exception();
+            }
+        }
+    };
+    auto const threads = std::min<std::size_t>(std::max(workers, 1u), count);
+    std::vector<std::thread> pool;
+    pool.reserve(threads > 0 ? threads - 1 : 0);
+    for (std::size_t i = 1; i < threads; ++i)
+        pool.emplace_back(work);
+    work();
+    for (auto& th : pool)
+        th.join();
+    if (error)
+        std::rethrow_exception(error);
+}
+
+}  // namespace
 
 [[nodiscard]] intr_ptr::SharedPtr<SHAMapLeafNode>
 makeTypedLeaf(SHAMapNodeType type, boost::intrusive_ptr<SHAMapItem const> item, std::uint32_t owner)
@@ -814,6 +855,81 @@ SHAMap::addItem(SHAMapNodeType type, boost::intrusive_ptr<SHAMapItem const> item
     return addGiveItem(type, std::move(item));
 }
 
+SHAMap::SHAMap(SHAMap const& parent, unsigned branch, SHAMapTreeNodePtr child)
+    : f_(parent.f_)
+    , journal_(parent.journal_)
+    , cowid_(parent.cowid_)
+    , ledgerSeq_(parent.ledgerSeq())
+    , root_(intr_ptr::makeShared<SHAMapInnerNode>(parent.cowid_))
+    , state_(SHAMapState::Modifying)
+    , type_(parent.type_)
+    , backed_(parent.backed_)
+    , full_(parent.full_.load(std::memory_order_relaxed))
+{
+    if (child)
+        safeDowncast<SHAMapInnerNode&>(*root_).setChild(branch, std::move(child));
+}
+
+void
+SHAMap::writeByBranch(
+    std::span<UInt256 const> keys,
+    std::function<void(SHAMap&, std::size_t)> const& write,
+    unsigned workers)
+{
+    XRPL_ASSERT(state() == SHAMapState::Modifying, "xrpl::SHAMap::writeByBranch : modifying");
+
+    std::array<std::vector<std::size_t>, kBranchFactor> byBranch;
+    for (std::size_t i = 0; i < keys.size(); ++i)
+        byBranch[selectBranch(SHAMapNodeID{}, keys[i])].push_back(i);
+    auto const busy = std::ranges::count_if(byBranch, [](auto const& v) { return !v.empty(); });
+
+    if (workers <= 1 || busy < 2 || !root_->isInner())
+    {
+        for (std::size_t i = 0; i < keys.size(); ++i)
+            write(*this, i);
+        return;
+    }
+
+    auto root = unshareNode(intr_ptr::staticPointerCast<SHAMapInnerNode>(root_), SHAMapNodeID{});
+
+    struct Branch
+    {
+        unsigned branch;
+        SHAMapTreeNodePtr before;
+        std::unique_ptr<SHAMap> map;
+    };
+    std::vector<Branch> branches;
+    branches.reserve(busy);
+    for (unsigned b = 0; b < kBranchFactor; ++b)
+    {
+        if (byBranch[b].empty())
+            continue;
+        SHAMapTreeNodePtr child;
+        if (!root->isEmptyBranch(b))
+            child = descendThrow(*root, b);
+        auto map = std::unique_ptr<SHAMap>(new SHAMap(*this, b, child));
+        branches.push_back({.branch = b, .before = std::move(child), .map = std::move(map)});
+    }
+
+    runOnThreads(branches.size(), workers, [&](std::size_t k) {
+        auto& br = branches[k];
+        for (auto const i : byBranch[br.branch])
+            write(*br.map, i);
+    });
+
+    // Each branch map's root holds the branch's new subtree; a branch whose writes changed
+    // nothing keeps its node, as making them one by one would.
+    for (auto& br : branches)
+    {
+        auto& branchRoot = safeDowncast<SHAMapInnerNode&>(*br.map->root_);
+        SHAMapTreeNodePtr after;
+        if (!branchRoot.isEmptyBranch(br.branch))
+            after = branchRoot.getChild(br.branch);
+        if (after.get() != br.before.get())
+            root->setChild(br.branch, std::move(after));
+    }
+}
+
 SHAMapHash
 SHAMap::getHash() const
 {
@@ -1241,34 +1357,7 @@ SHAMap::flushRootParallel(
         sub.child = std::move(child);
     };
 
-    std::atomic<std::size_t> next{0};
-    std::mutex errorMutex;
-    std::exception_ptr error;
-    auto work = [&] {
-        for (auto i = next++; i < subtrees.size(); i = next++)
-        {
-            try
-            {
-                flushOne(subtrees[i]);
-            }
-            catch (...)
-            {
-                std::scoped_lock const lock(errorMutex);
-                if (!error)
-                    error = std::current_exception();
-            }
-        }
-    };
-    auto const threads = std::min<std::size_t>(workers, subtrees.size());
-    std::vector<std::thread> pool;
-    pool.reserve(threads - 1);
-    for (std::size_t i = 1; i < threads; ++i)
-        pool.emplace_back(work);
-    work();
-    for (auto& th : pool)
-        th.join();
-    if (error)
-        std::rethrow_exception(error);
+    runOnThreads(subtrees.size(), workers, [&](std::size_t i) { flushOne(subtrees[i]); });
 
     for (auto& sub : subtrees)
     {

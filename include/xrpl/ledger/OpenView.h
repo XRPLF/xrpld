@@ -21,9 +21,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <utility>
 
 namespace xrpl {
+
+class Ledger;
 
 /**
  * Wall-clock time the network first saw a transaction.
@@ -235,6 +236,13 @@ public:
      */
     void
     apply(TxsRawView& to) const;
+
+    /**
+     * Apply changes to a ledger, as apply(TxsRawView&) does, writing each of
+     * its maps on up to `workers` threads (see Ledger::rawApply).
+     */
+    void
+    apply(Ledger& to, unsigned workers) const;
 
     /**
      * Called with a transaction's key, serialized form and first-seen time.
