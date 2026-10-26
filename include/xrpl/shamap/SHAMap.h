@@ -31,6 +31,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stack>
 #include <tuple>
 #include <utility>
@@ -284,6 +285,28 @@ public:
     bool
     addGiveItem(SHAMapNodeType type, boost::intrusive_ptr<SHAMapItem const> item);
 
+    /**
+     * Make writes to this map on up to `workers` threads, those under one
+     * branch of the root on one thread.
+     *
+     * `write(map, i)` makes the write to `keys[i]` on `map` with addGiveItem,
+     * updateGiveItem or delItem. `map` holds only the root branch `keys[i]`
+     * falls under, so a write must not read or write any other key. Writes
+     * under one branch run in their order in `keys`. The map ends as making
+     * every write on it in turn leaves it, since the shape of a map follows
+     * from the keys it holds. The first exception a write throws is rethrown
+     * once every thread has stopped.
+     *
+     * @param keys The key each write changes.
+     * @param write Makes the i-th write.
+     * @param workers Most threads to run, the calling thread among them.
+     */
+    void
+    writeByBranch(
+        std::span<UInt256 const> keys,
+        std::function<void(SHAMap&, std::size_t)> const& write,
+        unsigned workers);
+
     // Save a copy if you need to extend the life
     // of the SHAMapItem beyond this SHAMap
     boost::intrusive_ptr<SHAMapItem const> const&
@@ -534,6 +557,13 @@ public:
     invariants() const;
 
 private:
+    /**
+     * A map of `parent`'s root branch `branch` alone, for writeByBranch. It
+     * shares `parent`'s copy-on-write ID, so the nodes it makes belong to
+     * `parent`, and its root holds `child` at `branch` and nothing else.
+     */
+    SHAMap(SHAMap const& parent, unsigned branch, SHAMapTreeNodePtr child);
+
     /**
      * A path from the root of the map down to some node, pairing each node with the ID naming its
      * position.

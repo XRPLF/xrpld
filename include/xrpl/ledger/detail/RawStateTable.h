@@ -6,10 +6,12 @@
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/Keylet.h>
 #include <xrpl/protocol/STLedgerEntry.h>
+#include <xrpl/protocol/XRPAmount.h>
 
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace xrpl::detail {
 
@@ -32,6 +34,21 @@ public:
 
     void
     apply(RawView& to) const;
+
+    /**
+     * Appends this table's writes to `out`, in key order, as apply() makes them.
+     */
+    void
+    writes(std::vector<RawEntryWrite>& out) const;
+
+    /**
+     * The XRP this table destroyed, as apply() hands it on.
+     */
+    [[nodiscard]] XRPAmount
+    dropsDestroyed() const
+    {
+        return dropsDestroyed_;
+    }
 
     [[nodiscard]] bool
     exists(ReadView const& base, Keylet const& k) const;

@@ -62,10 +62,24 @@ struct AccessSet
     keys() const
     {
         std::set<uint256> out;
+        forEachKey([&out](uint256 const& key) { out.insert(key); });
+        return out;
+    }
+
+    /**
+     * Calls `f` with every declared entry key, category by category; a key
+     * declared in two categories is passed twice.
+     */
+    template <class F>
+    void
+    forEachKey(F&& f) const
+    {
         for (auto const* s :
              {&accounts, &trustlines, &offerBooks, &ammPools, &nftPages, &miscObjects})
-            out.insert(s->begin(), s->end());
-        return out;
+        {
+            for (auto const& key : *s)
+                f(key);
+        }
     }
 
     /**

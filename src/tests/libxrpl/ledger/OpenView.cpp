@@ -7,9 +7,12 @@
 #include <xrpl/basics/Blob.h>
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/beast/xor_shift_engine.h>
+#include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/RawView.h>
 #include <xrpl/ledger/ReadView.h>
+#include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/protocol/Keylet.h>
 #include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/SField.h>
@@ -28,13 +31,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <print>
-#include <random>
+#include <ratio>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -101,9 +104,13 @@ struct Model
         state[key] = std::move(blob);
         auto const it = actions.find(key);
         if (it == actions.end())
+        {
             actions.emplace(key, Act::Insert);
+        }
         else
+        {
             it->second = Act::Replace;  // only Erase can precede an insert
+        }
     }
 
     void
@@ -119,11 +126,17 @@ struct Model
         state.erase(key);
         auto const it = actions.find(key);
         if (it == actions.end())
+        {
             actions.emplace(key, Act::Erase);
+        }
         else if (it->second == Act::Insert)
+        {
             actions.erase(it);
+        }
         else
+        {
             it->second = Act::Erase;
+        }
     }
 };
 
@@ -136,7 +149,7 @@ bytes(SLE const& sle)
 }
 
 uint256
-randomKey(std::mt19937_64& rng)
+randomKey(beast::XorShiftEngine& rng)
 {
     uint256 key;
     for (auto& byte : key)
@@ -176,6 +189,7 @@ expectMatches(OpenView const& view, Model const& model)
         EXPECT_EQ(bytes(*sle), it->second);
     }
     std::vector<uint256> expected;
+    expected.reserve(model.state.size());
     for (auto const& [key, blob] : model.state)
         expected.push_back(key);
     EXPECT_EQ(seen, expected);
@@ -184,10 +198,12 @@ expectMatches(OpenView const& view, Model const& model)
     view.apply(recorder);
     EXPECT_EQ(recorder.destroyed, model.destroyed);
     std::vector<std::pair<Act, uint256>> expectedItems;
+    expectedItems.reserve(model.actions.size());
     for (auto const& [key, act] : model.actions)
         expectedItems.emplace_back(act, key);
     EXPECT_EQ(recorder.items, expectedItems);
     std::vector<uint256> expectedTxs;
+    expectedTxs.reserve(model.txs.size());
     for (auto const& [key, n] : model.txs)
         expectedTxs.push_back(key);
     EXPECT_EQ(recorder.txs, expectedTxs);
@@ -217,12 +233,12 @@ payment(Account const& from, Account const& to, std::uint32_t seq)
 
 TEST(OpenView, random_raw_writes_match_a_model)
 {
-    TxTest env;
+    TxTest const env;
     auto const& closed = *env.getClosedLedgerPtr();
     auto const closeTime = env.getCloseTime() + closed.header().closeTimeResolution;
     auto base = std::make_shared<Ledger>(closed, closeTime);
 
-    std::mt19937_64 rng(25);
+    beast::XorShiftEngine rng{25};
     Model model;
     std::vector<uint256> ours;  // keys this test created, present or not
     for (int i = 0; i < 1500; ++i)
@@ -343,6 +359,88 @@ TEST(OpenView, random_raw_writes_match_a_model)
     EXPECT_EQ(applied, model.state);
 }
 
+// A view applied to a ledger by root branch on several threads leaves the ledger's maps as
+// applying it through the RawView calls one by one does.
+TEST(OpenView, apply_by_branch_matches_apply)
+{
+    TxTest const env;
+    auto const& closed = *env.getClosedLedgerPtr();
+    auto const closeTime = env.getCloseTime() + closed.header().closeTimeResolution;
+    auto base = std::make_shared<Ledger>(closed, closeTime);
+    beast::XorShiftEngine rng{26};
+    std::vector<uint256> ours;
+    for (int i = 0; i < 3000; ++i)
+    {
+        auto const key = randomKey(rng);
+        if (base->exists(Keylet(ltACCOUNT_ROOT, key)))
+            continue;
+        base->rawInsert(makeEntry(key, i));
+        ours.push_back(key);
+    }
+    base->stateMap().flushDirty(NodeObjectType::AccountNode);
+    base->txMap().flushDirty(NodeObjectType::TransactionNode);
+    base->unshare();
+    ASSERT_TRUE(base->setAccepted(closeTime, closed.header().closeTimeResolution, true));
+
+    auto txn = std::make_shared<Serializer>();
+    payment(Account("alice"), Account("bob"), 1)->add(*txn);
+
+    for (unsigned const workers : {1u, 2u, 8u})
+    {
+        OpenView view(&*base);
+        std::set<uint256> touched;
+        for (int step = 0; step < 4000; ++step)
+        {
+            auto const pick = ours[rng() % ours.size()];
+            switch (rng() % 4)
+            {
+                case 0: {
+                    auto const key = randomKey(rng);
+                    if (view.exists(Keylet(ltACCOUNT_ROOT, key)))
+                        break;
+                    view.rawInsert(makeEntry(key, step));
+                    break;
+                }
+                case 1:
+                    if (!touched.insert(pick).second)
+                        break;
+                    if (auto const sle = view.read(Keylet(ltACCOUNT_ROOT, pick)))
+                    {
+                        auto const copy = std::make_shared<SLE>(*sle);
+                        copy->setFieldU32(sfFlags, step);
+                        view.rawReplace(copy);
+                    }
+                    break;
+                case 2:
+                    if (!touched.insert(pick).second)
+                        break;
+                    if (auto const sle = view.read(Keylet(ltACCOUNT_ROOT, pick)))
+                        view.rawErase(std::make_shared<SLE>(*sle));
+                    break;
+                default: {
+                    auto const key = randomKey(rng);
+                    if (view.txExists(key))
+                        break;
+                    auto meta = std::make_shared<Serializer>();
+                    meta->add32(static_cast<std::uint32_t>(step));
+                    view.rawTxInsert(key, txn, meta);
+                    break;
+                }
+            }
+        }
+        view.rawDestroyXRP(XRPAmount{123});
+
+        Ledger inTurn(*base, closeTime + closed.header().closeTimeResolution);
+        Ledger byBranch(*base, closeTime + closed.header().closeTimeResolution);
+        TxsRawView& raw = inTurn;
+        view.apply(raw);
+        view.apply(byBranch, workers);
+        EXPECT_EQ(byBranch.stateMap().getHash(), inTurn.stateMap().getHash());
+        EXPECT_EQ(byBranch.txMap().getHash(), inTurn.txMap().getHash());
+        EXPECT_EQ(byBranch.header().drops, inTurn.header().drops);
+    }
+}
+
 // Copies an open view holding ~20,000 txs and ~40,000 state entries and applies
 // a 50-payment batch to the copy, as OpenLedger::modify does, then frees the
 // old view. Run explicitly:
@@ -445,7 +543,7 @@ TEST(OpenView, copy_and_batch_benchmark)
         seqs.push_back(env.getAccountRoot(accounts[i].id()).getSequence());
 
     auto current = std::make_shared<OpenView>(kOpenLedger, closed->rules(), closed);
-    std::mt19937_64 rng(4096);
+    beast::XorShiftEngine rng{4096};
     auto txn = std::make_shared<Serializer>();
     payment(accounts[0], accounts[1], 1)->add(*txn);
     auto uniformKey = [&rng]() {

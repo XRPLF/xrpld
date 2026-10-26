@@ -5,6 +5,7 @@
 #include <xrpl/beast/hash/uhash.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/instrumentation.h>
+#include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/RawView.h>
@@ -21,9 +22,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <numeric>
 #include <string_view>
@@ -100,33 +101,35 @@ scheduleApply(std::vector<std::shared_ptr<STTx const>> const& txns, ReadView con
     // index (key -> first transaction seen touching it) makes this near-linear
     // in the total number of declared keys, rather than O(n^2) pairwise.
     UnionFind uf(txns.size());
+    std::size_t declared = 0;
+    for (auto const& a : access)
+        a.forEachKey([&declared](uint256 const&) { ++declared; });
     std::unordered_map<uint256, std::size_t, beast::Uhash<>> ownerOfKey;
+    ownerOfKey.reserve(declared);
     for (std::size_t i = 0; i < access.size(); ++i)
     {
-        for (auto const& key : access[i].keys())
-        {
+        access[i].forEachKey([&](uint256 const& key) {
             auto const [it, inserted] = ownerOfKey.try_emplace(key, i);
             if (!inserted)
                 uf.unite(i, it->second);
-        }
+        });
     }
 
     // Collect components. Iterating i ascending preserves canonical order within
     // each group; groups are then ordered deterministically by the transaction
     // id of their first (lowest canonical index) member.
-    std::map<std::size_t, std::vector<std::size_t>> components;
+    static constexpr auto kNoGroup = static_cast<std::size_t>(-1);
+    std::vector<std::size_t> groupOfRoot(txns.size(), kNoGroup);
     for (std::size_t i = 0; i < txns.size(); ++i)
-        components[uf.find(i)].push_back(i);
-
-    sched.groups.reserve(components.size());
-    for (auto const& [root, members] : components)
     {
-        ConflictGroup group;
-        group.txns.reserve(members.size());
-        group.positions = members;
-        for (auto const idx : members)
-            group.txns.push_back(txns[idx]);
-        sched.groups.push_back(std::move(group));
+        auto& g = groupOfRoot[uf.find(i)];
+        if (g == kNoGroup)
+        {
+            g = sched.groups.size();
+            sched.groups.emplace_back();
+        }
+        sched.groups[g].positions.push_back(i);
+        sched.groups[g].txns.push_back(txns[i]);
     }
 
     // Deterministic group order: by the transaction ID of each group's first
@@ -376,6 +379,7 @@ applySchedule(
             applyGroupIsolated(registry, closed, sched.groups[i].txns, retryAssured, j));
     };
 
+    auto stepStart = std::chrono::steady_clock::now();
     unsigned const nThreads =
         std::min<unsigned>(std::max<unsigned>(workers, 1u), static_cast<unsigned>(slots.size()));
 
@@ -398,12 +402,17 @@ applySchedule(
         for (auto& th : pool)
             th.join();
     }
+    res.groupsUs = perf::elapsedUs(stepStart);
 
+    stepStart = std::chrono::steady_clock::now();
     if (writeSetsOverlap(slots))
     {
         JLOG(j.warn()) << "applySchedule: groups wrote the same ledger entry; applying serially";
         return applySerially();
     }
+    res.overlapUs = perf::elapsedUs(stepStart);
+
+    stepStart = std::chrono::steady_clock::now();
 
     for (std::size_t g = 0; g < sched.groups.size(); ++g)
     {
@@ -431,6 +440,9 @@ applySchedule(
     IndexingTxsView target(to, indices);
     for (auto const& slot : slots)
         slot->view.apply(target);
+    res.mergeUs = perf::elapsedUs(stepStart);
+
+    res.views = std::make_shared<std::vector<std::unique_ptr<GroupResult>>>(std::move(slots));
     return res;
 }
 

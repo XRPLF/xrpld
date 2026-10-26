@@ -2,7 +2,9 @@
 
 #include <xrpl/beast/type_name.h>
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,12 +30,18 @@ public:
     /**
      * Implementation for @ref CountedObject.
      *
+     * The count is kept in kShards cache-line-sized shards, one picked per
+     * thread, so threads making and destroying objects at once do not contend
+     * on one cache line; a shard alone can go negative, their sum cannot.
+     *
      * @internal
      */
     class Counter
     {
     public:
-        Counter(std::string name) noexcept : name_(std::move(name)), count_(0)
+        static constexpr std::size_t kShards = 16;
+
+        Counter(std::string name) noexcept : name_(std::move(name))
         {
             // Insert ourselves at the front of the lock-free linked list
             CountedObjects& instance = CountedObjects::getInstance();
@@ -50,22 +58,25 @@ public:
 
         ~Counter() noexcept = default;
 
-        int
+        void
         increment() noexcept
         {
-            return ++count_;
+            shards_[shardIndex()].count.fetch_add(1, std::memory_order_relaxed);
         }
 
-        int
+        void
         decrement() noexcept
         {
-            return --count_;
+            shards_[shardIndex()].count.fetch_sub(1, std::memory_order_relaxed);
         }
 
         [[nodiscard]] int
         getCount() const noexcept
         {
-            return count_.load();
+            int count = 0;
+            for (auto const& shard : shards_)
+                count += shard.count.load(std::memory_order_relaxed);
+            return count;
         }
 
         [[nodiscard]] Counter*
@@ -81,8 +92,24 @@ public:
         }
 
     private:
+        // 128 bytes: the largest cache line among the targets.
+        struct alignas(128) Shard
+        {
+            std::atomic<int> count{0};
+        };
+
+        // The calling thread's shard, fixed for the thread's life.
+        static std::size_t
+        shardIndex() noexcept
+        {
+            static std::atomic<std::size_t> nextThread{0};
+            thread_local std::size_t const kIndex =
+                nextThread.fetch_add(1, std::memory_order_relaxed) % kShards;
+            return kIndex;
+        }
+
         std::string const name_;
-        std::atomic<int> count_;
+        std::array<Shard, kShards> shards_{};
         Counter* next_;
     };
 

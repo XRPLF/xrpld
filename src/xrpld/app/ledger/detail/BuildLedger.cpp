@@ -9,6 +9,8 @@
 #include <xrpl/basics/contract.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/instrumentation.h>
+#include <xrpl/core/Job.h>
+#include <xrpl/core/JobQueue.h>
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
@@ -75,6 +77,17 @@ parallelApplyWorkers()
     return kWorkers;
 }
 
+// Destroys `held` on a JtReleaseViews job rather than on the calling thread; at once when the
+// job queue takes no more jobs.
+void
+releaseOnJob(Application& app, std::shared_ptr<void const> held)
+{
+    if (!held)
+        return;
+    app.getJobQueue().addJob(
+        JtReleaseViews, "releaseViews", [held = std::move(held)]() mutable { held.reset(); });
+}
+
 }  // namespace
 
 /* Generic buildLedgerImpl that dispatches to ApplyTxs invocable with signature
@@ -97,6 +110,9 @@ buildLedgerImpl(
     ApplyTxs&& applyTxs)
 {
     auto built = std::make_shared<Ledger>(*parent, closeTime);
+    // A consensus build writes and hashes the root's subtrees on the parallel-apply workers; a
+    // replay writes them serially.
+    auto const workers = deferNodeWrites && parallelApplyEnabled() ? parallelApplyWorkers() : 1u;
 
     if (built->isFlagLedger())
     {
@@ -106,19 +122,29 @@ buildLedgerImpl(
     // Set up to write SHAMap changes to our database,
     //   perform updates, extract changes
 
+    std::chrono::steady_clock::time_point stepStart;
     {
         // Reads go through CachedSLEs by digest; built is unchanged until accum.apply.
         CachedLedger const base(built, app.getCachedSLEs());
-        OpenView accum(&base);
-        XRPL_ASSERT(!accum.open(), "xrpl::buildLedgerImpl : valid ledger state");
-        applyTxs(accum, base);
-        auto const applyStart = std::chrono::steady_clock::now();
-        accum.apply(*built);
+        // Freed on a job once applied; destroying a view does not read its base, so it may
+        // outlive `base`.
+        auto accum = std::make_shared<OpenView>(&base);
+        XRPL_ASSERT(!accum->open(), "xrpl::buildLedgerImpl : valid ledger state");
+        applyTxs(*accum, base);
+        stepStart = std::chrono::steady_clock::now();
+        accum->apply(*built, workers);
         if (times)
-            times->accumApplyUs = perf::elapsedUs(applyStart);
+            times->accumApplyUs = perf::elapsedUs(stepStart);
+        stepStart = std::chrono::steady_clock::now();
+        releaseOnJob(app, std::move(accum));
     }
+    if (times)
+        times->accumFreeUs = perf::elapsedUs(stepStart);
 
+    stepStart = std::chrono::steady_clock::now();
     built->updateSkipList();
+    if (times)
+        times->skipListUs = perf::elapsedUs(stepStart);
     {
         // Write the final version of all modified SHAMap
         // nodes to the node store to preserve the new LCL
@@ -130,8 +156,6 @@ buildLedgerImpl(
             // Hashes as below; the nodes are fetchable at once and reach the
             // backend when the caller runs NodeStore::Database::writeDeferred().
             node_store::Batch nodes;
-            // The root's subtrees hash on the parallel-apply workers.
-            auto const workers = parallelApplyEnabled() ? parallelApplyWorkers() : 1u;
             asf = built->stateMap().flushDirty(NodeObjectType::AccountNode, nodes, workers);
             tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode, nodes, workers);
             app.getNodeStore().storeDeferred(std::move(nodes), built->header().seq);
@@ -145,7 +169,10 @@ buildLedgerImpl(
             times->flushUs = perf::elapsedUs(flushStart);
         JLOG(j.debug()) << "Flushed " << asf << " accounts and " << tmf << " transaction nodes";
     }
+    stepStart = std::chrono::steady_clock::now();
     built->unshare();
+    if (times)
+        times->unshareUs = perf::elapsedUs(stepStart);
 
     // Accept ledger
     XRPL_ASSERT(
@@ -157,12 +184,15 @@ buildLedgerImpl(
     // logicError() rather than UNREACHABLE(): the consensus caller acts on this ledger straight
     // away, so the stop has to name this site in every build rather than only where assertions
     // are on. See RCLConsensus::Adaptor::buildLCL().
+    stepStart = std::chrono::steady_clock::now();
     if (!built->setAccepted(closeTime, closeResolution, closeTimeCorrect))
     {
         // LCOV_EXCL_START
         logicError("buildLedgerImpl: accepted ledger map is invalid");
         // LCOV_EXCL_STOP
     }
+    if (times)
+        times->acceptedUs = perf::elapsedUs(stepStart);
 
     return built;
 }
@@ -203,7 +233,8 @@ applyFirstPassScheduled(
     CanonicalTXSet& txns,
     std::set<TxID>& failed,
     OpenView& view,
-    beast::Journal j)
+    beast::Journal j,
+    BuildLedgerTimes* times)
 {
     // The scheduled pass reads `built` directly, so `view` must hold nothing yet.
     if (view.txCount() != 0)
@@ -222,14 +253,26 @@ applyFirstPassScheduled(
         ++it;
     }
 
+    auto const scheduleStart = std::chrono::steady_clock::now();
     auto const sched = scheduleApply(ordered, built);
+    if (times != nullptr)
+        times->scheduleUs = perf::elapsedUs(scheduleStart);
     if (sched.fullySerial)
     {
         JLOG(j.debug()) << "Parallel apply: serial pass, a transaction touches global state";
         return std::nullopt;
     }
 
-    auto const res = applySchedule(app, built, view, sched, true, j, parallelApplyWorkers());
+    auto res = applySchedule(app, built, view, sched, true, j, parallelApplyWorkers());
+    auto const releaseStart = std::chrono::steady_clock::now();
+    releaseOnJob(app, std::move(res.views));
+    if (times != nullptr)
+    {
+        times->groupsUs = res.groupsUs;
+        times->overlapUs = res.overlapUs;
+        times->mergeUs = res.mergeUs;
+        times->groupsFreeUs = perf::elapsedUs(releaseStart);
+    }
 
     std::size_t pos = 0;
     for (auto it = txns.begin(); it != txns.end(); ++pos)
@@ -307,7 +350,7 @@ applyTransactions(
         int changes = 0;
 
         if (pass == 0 && parallelApplyEnabled())
-            scheduled = applyFirstPassScheduled(app, built, txns, failed, view, j);
+            scheduled = applyFirstPassScheduled(app, built, txns, failed, view, j, times);
         bool const scheduledPass = pass == 0 && scheduled;
         if (scheduledPass)
             changes = scheduled->applied;
@@ -382,8 +425,13 @@ applyTransactions(
                        << " groups=" << (scheduled ? scheduled->groups : 0)
                        << " largest=" << (scheduled ? scheduled->largest : 0)
                        << " workers=" << (parallelApplyEnabled() ? parallelApplyWorkers() : 0)
-                       << " pass0_us=" << pass0Us << " passes=" << passes
-                       << " total_us=" << perf::elapsedUs(start);
+                       << " pass0_us=" << pass0Us
+                       << " schedule_us=" << (times != nullptr ? times->scheduleUs : 0)
+                       << " groups_us=" << (times != nullptr ? times->groupsUs : 0)
+                       << " overlap_us=" << (times != nullptr ? times->overlapUs : 0)
+                       << " merge_us=" << (times != nullptr ? times->mergeUs : 0)
+                       << " groupsfree_us=" << (times != nullptr ? times->groupsFreeUs : 0)
+                       << " passes=" << passes << " total_us=" << perf::elapsedUs(start);
     return count;
 }
 

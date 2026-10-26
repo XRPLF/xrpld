@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -257,6 +258,18 @@ public:
         UInt256 const& key,
         std::shared_ptr<Serializer const> const& txn,
         std::shared_ptr<Serializer const> const& metaData) override;
+
+    /**
+     * Make `entries` and insert `txs` as rawErase, rawInsert, rawReplace and
+     * rawTxInsert would one by one, on up to `workers` threads: each map's
+     * writes under one branch of its root on one thread (see
+     * SHAMap::writeByBranch).
+     */
+    void
+    rawApply(
+        std::span<RawEntryWrite const> entries,
+        std::span<RawTxWrite const> txs,
+        unsigned workers);
 
     //--------------------------------------------------------------------------
 

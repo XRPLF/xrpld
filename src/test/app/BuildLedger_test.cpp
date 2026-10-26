@@ -11,15 +11,17 @@
 
 #include <xrpl/basics/CountedObject.h>
 #include <xrpl/beast/unit_test/suite.h>
+#include <xrpl/core/Job.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/ledger/ApplyView.h>
-#include <xrpl/ledger/CachedSLEs.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/STTx.h>
 
 #include <cstddef>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <set>
@@ -78,6 +80,7 @@ class BuildLedger_test : public beast::unit_test::Suite
         using namespace jtx;
         Env env{*this};
         std::vector<Account> accounts;
+        accounts.reserve(kAccounts);
         for (int i = 0; i < kAccounts; ++i)
             accounts.emplace_back("acct" + std::to_string(i));
         for (auto const& a : accounts)
@@ -114,11 +117,47 @@ class BuildLedger_test : public beast::unit_test::Suite
         BEAST_EXPECT(replayed->header().hash == warm->header().hash);
     }
 
+    void
+    testReleasesViewsOnJob()
+    {
+        testcase("a build frees its views on a releaseViews job");
+        using namespace jtx;
+        Env env{*this};
+        std::vector<Account> accounts;
+        accounts.reserve(kAccounts);
+        for (int i = 0; i < kAccounts; ++i)
+            accounts.emplace_back("acct" + std::to_string(i));
+        for (auto const& a : accounts)
+            env.fund(XRP(10'000), a);
+        env.close();
+        for (int i = 0; i + 1 < kAccounts; ++i)
+            env(pay(accounts[i], accounts[i + 1], XRP(1 + i)));
+        std::shared_ptr<Ledger const> const parent = env.app().getLedgerMaster().getClosedLedger();
+        std::vector<std::shared_ptr<STTx const>> txs;
+        for (auto const& [tx, meta] : env.app().getOpenLedger().current()->txs)
+            txs.push_back(tx);
+        auto& jobs = env.app().getJobQueue();
+        jobs.rendezvous();
+
+        // A job holding the one releaseViews slot keeps the build's release waiting.
+        std::promise<void> open;
+        auto const gate = open.get_future().share();
+        BEAST_EXPECT(jobs.addJob(JtReleaseViews, "holdRelease", [gate] { gate.wait(); }));
+        auto const built = build(env, parent, txs);
+        BEAST_EXPECT(std::distance(built->txs.begin(), built->txs.end()) == kAccounts - 1);
+        BEAST_EXPECT(jobs.getJobCount(JtReleaseViews) >= 1);
+
+        open.set_value();
+        jobs.rendezvous();
+        BEAST_EXPECT(jobs.getJobCountTotal(JtReleaseViews) == 0);
+    }
+
 public:
     void
     run() override
     {
         testReadsOpenLedgerEntriesFromCache();
+        testReleasesViewsOnJob();
     }
 };
 
