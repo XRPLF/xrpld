@@ -8,6 +8,7 @@
 
 #include <xrpl/tx/Schedule.h>
 
+#include <xrpl/beast/xor_shift_engine.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/XRPAmount.h>
@@ -21,9 +22,14 @@
 #include <helpers/IOU.h>
 #include <helpers/TxTest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <numeric>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace xrpl::test {
@@ -194,6 +200,81 @@ TEST(Schedule, groups_are_pairwise_independent)
                 }
             }
         }
+    }
+}
+
+// The groups are the connected components of the pairwise conflict graph, each
+// in input order, ordered by the transaction ID of their first member.
+TEST(Schedule, groups_are_the_connected_conflicts)
+{
+    TxTest env;
+    std::vector<Account> accounts;
+    accounts.reserve(400);
+    for (int i = 0; i < 400; ++i)
+    {
+        accounts.emplace_back("s" + std::to_string(i));
+        env.createAccount(accounts.back(), XRP(10000));
+    }
+    env.close();
+    auto const& base = env.getClosedLedger();
+
+    beast::XorShiftEngine rng{2026};
+    std::vector<std::shared_ptr<STTx const>> txns;
+    txns.reserve(120);
+    for (std::uint32_t i = 0; i < 120; ++i)
+    {
+        auto const& from = accounts[rng() % accounts.size()];
+        auto const& to = accounts[rng() % accounts.size()];
+        if (from.id() == to.id())
+            continue;
+        txns.push_back(payment(from, to, XRP(1), 1000 + i));
+    }
+
+    // Reference: join every conflicting pair, then read off the components.
+    std::vector<AccessSet> access;
+    access.reserve(txns.size());
+    for (auto const& tx : txns)
+        access.push_back(accessSetOf(*tx, base));
+    std::vector<std::size_t> component(txns.size());
+    std::ranges::iota(component, std::size_t{0});
+    for (std::size_t i = 0; i < txns.size(); ++i)
+    {
+        for (std::size_t j = i + 1; j < txns.size(); ++j)
+        {
+            if (!access[i].conflictsWith(access[j]) || component[i] == component[j])
+                continue;
+            auto const from = component[j];
+            for (auto& c : component)
+            {
+                if (c == from)
+                    c = component[i];
+            }
+        }
+    }
+    std::map<std::size_t, std::vector<std::size_t>> members;
+    for (std::size_t i = 0; i < txns.size(); ++i)
+        members[component[i]].push_back(i);
+    std::vector<std::vector<std::size_t>> expected;
+    expected.reserve(members.size());
+    for (auto& [c, positions] : members)
+        expected.push_back(std::move(positions));
+    std::ranges::sort(expected, [&](auto const& a, auto const& b) {
+        return txns[a.front()]->getTransactionID() < txns[b.front()]->getTransactionID();
+    });
+
+    // Some components join several transactions and many stand alone.
+    ASSERT_GT(expected.size(), 50u);
+    ASSERT_LT(expected.size(), txns.size());
+
+    auto const sched = scheduleApply(txns, base);
+    ASSERT_FALSE(sched.fullySerial);
+    ASSERT_EQ(sched.groups.size(), expected.size());
+    for (std::size_t g = 0; g < expected.size(); ++g)
+    {
+        EXPECT_EQ(sched.groups[g].positions, expected[g]);
+        ASSERT_EQ(sched.groups[g].txns.size(), expected[g].size());
+        for (std::size_t k = 0; k < expected[g].size(); ++k)
+            EXPECT_EQ(sched.groups[g].txns[k], txns[expected[g][k]]);
     }
 }
 
