@@ -3,6 +3,7 @@
 #include <xrpld/app/ledger/LedgerReplay.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/main/Application.h>
+#include <xrpld/core/Config.h>
 
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/chrono.h>
@@ -28,7 +29,6 @@
 #include <xrpl/tx/apply.h>
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -37,9 +37,6 @@
 #include <memory>
 #include <optional>
 #include <set>
-#include <string_view>
-#include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -53,26 +50,6 @@ parallelApplyEnabled()
 {
     static bool const kEnabled = parallelApplyEnabledFrom(std::getenv("XRPL_PARALLEL_APPLY"));
     return kEnabled;
-}
-
-// Worker threads for parallel apply: XRPL_PARALLEL_APPLY_WORKERS, else
-// clamp(cores - 2, 2, 8).
-unsigned
-parallelApplyWorkers()
-{
-    static unsigned const kWorkers = [] {
-        if (auto const* v = std::getenv("XRPL_PARALLEL_APPLY_WORKERS"))
-        {
-            std::string_view const text{v};
-            unsigned n = 0;
-            auto const [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
-            if (ec == std::errc{} && end == text.data() + text.size() && n > 0)
-                return n;
-        }
-        unsigned const hw = std::thread::hardware_concurrency();
-        return std::clamp<unsigned>(hw > 2 ? hw - 2 : 2, 2u, 8u);
-    }();
-    return kWorkers;
 }
 
 }  // namespace
@@ -131,7 +108,7 @@ buildLedgerImpl(
             // backend when the caller runs NodeStore::Database::writeDeferred().
             node_store::Batch nodes;
             // The root's subtrees hash on the parallel-apply workers.
-            auto const workers = parallelApplyEnabled() ? parallelApplyWorkers() : 1u;
+            auto const workers = parallelApplyEnabled() ? app.config().parallelApplyWorkers : 1u;
             asf = built->stateMap().flushDirty(NodeObjectType::AccountNode, nodes, workers);
             tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode, nodes, workers);
             app.getNodeStore().storeDeferred(std::move(nodes), built->header().seq);
@@ -229,7 +206,8 @@ applyFirstPassScheduled(
         return std::nullopt;
     }
 
-    auto const res = applySchedule(app, built, view, sched, true, j, parallelApplyWorkers());
+    auto const res =
+        applySchedule(app, built, view, sched, true, j, app.config().parallelApplyWorkers);
 
     std::size_t pos = 0;
     for (auto it = txns.begin(); it != txns.end(); ++pos)
@@ -380,8 +358,8 @@ applyTransactions(
     JLOG(perfJ.info()) << "build seq=" << built.header().seq << " txs=" << inputTxs
                        << " scheduled=" << (scheduled ? 1 : 0)
                        << " groups=" << (scheduled ? scheduled->groups : 0)
-                       << " largest=" << (scheduled ? scheduled->largest : 0)
-                       << " workers=" << (parallelApplyEnabled() ? parallelApplyWorkers() : 0)
+                       << " largest=" << (scheduled ? scheduled->largest : 0) << " workers="
+                       << (parallelApplyEnabled() ? app.config().parallelApplyWorkers : 0)
                        << " pass0_us=" << pass0Us << " passes=" << passes
                        << " total_us=" << perf::elapsedUs(start);
     return count;

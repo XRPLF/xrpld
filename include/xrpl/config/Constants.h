@@ -37,6 +37,7 @@ struct Sections
     static constexpr auto kPathSearchFast = "path_search_fast";
     static constexpr auto kPathSearchMax = "path_search_max";
     static constexpr auto kPathSearchOld = "path_search_old";
+    static constexpr auto kParallelApply = "parallel_apply";
     static constexpr auto kPeerPrivate = "peer_private";
     static constexpr auto kPeersInMax = "peers_in_max";
     static constexpr auto kPeersMax = "peers_max";
@@ -189,6 +190,7 @@ struct Keys
     static constexpr auto kVpBaseSquelchEnable = "vp_base_squelch_enable";
     static constexpr auto kVpBaseSquelchMaxSelectedPeers = "vp_base_squelch_max_selected_peers";
     static constexpr auto kVpEnable = "vp_enable";
+    static constexpr auto kWorkers = "workers";
 };
 
 }  // namespace xrpl

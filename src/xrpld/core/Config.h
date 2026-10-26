@@ -99,6 +99,14 @@ struct FeeSetup
 // The most transactions one TMTxBatch may carry.
 inline constexpr std::size_t kTxBatchMaxTxs = 2000;
 
+// The most threads [parallel_apply] workers may name.
+inline constexpr unsigned kParallelApplyMaxWorkers = 1024;
+
+// Parallel apply threads when [parallel_apply] names none: two fewer than the hardware threads,
+// from 2 to 8.
+unsigned
+defaultParallelApplyWorkers();
+
 //  This entire derived class is deprecated.
 //  For new config information use the style implied
 //  in the base class. For existing config information
@@ -258,7 +266,9 @@ public:
     std::chrono::seconds amendmentMajorityTime = kDefaultAmendmentMajorityTime;
 
     // Thread pool configuration (0 = choose for me)
-    int workers = 0;          // jobqueue thread count. default: upto 6
+    int workers = 0;  // jobqueue thread count. default: upto 6
+    // Threads for the parallel first apply pass and the ledger flush ([parallel_apply] workers)
+    unsigned parallelApplyWorkers = defaultParallelApplyWorkers();
     int ioWorkers = 0;        // io svc thread count. default: 2
     int prefetchWorkers = 0;  // prefetch thread count. default: 4
 
