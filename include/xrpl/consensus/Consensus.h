@@ -1669,8 +1669,7 @@ Consensus<Adaptor>::updateOurPositions(
     {
         std::optional<typename TxSetT::MutableTxSet> mutableSet;
         // A required transaction is adopted once more than 100 - minConsensusPct * 3 / 4 percent
-        // of the participants include it, the share checkConsensus needs to declare without it;
-        // those not heard from count as excluding it.
+        // of the participants include it; those not heard from count as excluding it.
         bool const proposing = mode_.get() == ConsensusMode::Proposing;
         auto const participants =
             std::max(prevProposers_, currPeerPositions_.size()) + (proposing ? 1 : 0);
