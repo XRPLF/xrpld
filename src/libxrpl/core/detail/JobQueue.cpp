@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -29,6 +30,10 @@ JobQueue::JobQueue(
     perf::PerfLog& perfLog)
     : journal_(journal)
     , invalidJobData_(JobTypes::instance().getInvalid(), collector, logs)
+    , coroStacks_(
+          std::make_shared<CoroStackPool>(
+              kCoroStackSize,
+              static_cast<std::size_t>(std::max(threadCount, 1))))
     , workers_(*this, &perfLog, "JobQueue", threadCount)
     , perfLog_(perfLog)
     , collector_(collector)
