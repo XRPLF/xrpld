@@ -505,6 +505,18 @@ class PerfJournal_test : public beast::unit_test::Suite
             BEAST_EXPECT(fl.at("scheduled") == (parallel ? "1" : "0"));
             BEAST_EXPECT(fl.at("groups") == (parallel ? "3" : "0"));
             BEAST_EXPECT(fl.at("largest") == (parallel ? "1" : "0"));
+            // The scheduled first pass's steps run inside it, so together they fit in pass0_us.
+            std::vector<std::string> const steps{
+                "schedule_us", "fill_us", "groups_us", "overlap_us", "merge_us", "groupsfree_us"};
+            if (BEAST_EXPECT(hasCounts(fl, steps)) && BEAST_EXPECT(hasCounts(fl, {"pass0_us"})))
+            {
+                std::uint64_t sum = 0;
+                for (auto const& k : steps)
+                    sum += std::stoull(fl.at(k));
+                BEAST_EXPECT(sum <= std::stoull(fl.at("pass0_us")));
+                if (!parallel)
+                    BEAST_EXPECT(sum == 0);
+            }
         }
 
         auto const accepts = events("accept");

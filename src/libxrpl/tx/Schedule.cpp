@@ -8,9 +8,17 @@
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/ledger/OwnerCounts.h>
 #include <xrpl/ledger/RawView.h>
 #include <xrpl/ledger/ReadView.h>
+#include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/Fees.h>
+#include <xrpl/protocol/Keylet.h>
+#include <xrpl/protocol/LedgerHeader.h>
+#include <xrpl/protocol/MPTIssue.h>
+#include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STAmount.h>
 #include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/Serializer.h>
@@ -25,8 +33,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <numeric>
+#include <optional>
+#include <span>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -98,20 +109,30 @@ scheduleApply(std::vector<std::shared_ptr<STTx const>> const& txns, ReadView con
     }
 
     // Union transactions that share any declared ledger entry. An inverted
-    // index (key -> first transaction seen touching it) makes this near-linear
-    // in the total number of declared keys, rather than O(n^2) pairwise.
+    // index (key -> its slot in `keys`, whose first declaring transaction is
+    // kept) makes this near-linear in the total number of declared keys, rather
+    // than O(n^2) pairwise.
     UnionFind uf(txns.size());
     std::size_t declared = 0;
     for (auto const& a : access)
         a.forEachKey([&declared](uint256 const&) { ++declared; });
-    std::unordered_map<uint256, std::size_t, beast::Uhash<>> ownerOfKey;
-    ownerOfKey.reserve(declared);
+    sched.keyIndex.reserve(declared);
+    sched.keys.reserve(declared);
+    std::vector<std::size_t> firstDeclarer;
+    firstDeclarer.reserve(declared);
     for (std::size_t i = 0; i < access.size(); ++i)
     {
         access[i].forEachKey([&](uint256 const& key) {
-            auto const [it, inserted] = ownerOfKey.try_emplace(key, i);
-            if (!inserted)
-                uf.unite(i, it->second);
+            auto const [it, inserted] = sched.keyIndex.try_emplace(key, sched.keys.size());
+            if (inserted)
+            {
+                sched.keys.push_back(key);
+                firstDeclarer.push_back(i);
+            }
+            else
+            {
+                uf.unite(i, firstDeclarer[it->second]);
+            }
         });
     }
 
@@ -146,12 +167,199 @@ scheduleApply(std::vector<std::shared_ptr<STTx const>> const& txns, ReadView con
 
 namespace {
 
+// Declared keys each thread reads from the base per claim while filling a DeclaredReadView.
+constexpr std::size_t kFillChunk = 256;
+
+// Runs fn(i) for every i in [0, count) on up to `threads` threads, each taking the next index.
+template <class Fn>
+void
+forEachIndex(std::size_t count, unsigned threads, Fn const& fn)
+{
+    auto const n = std::min<std::size_t>(std::max(threads, 1u), count);
+    if (n <= 1)
+    {
+        for (std::size_t i = 0; i < count; ++i)
+            fn(i);
+        return;
+    }
+    std::atomic<std::size_t> next{0};
+    auto const worker = [&]() {
+        for (std::size_t i = next.fetch_add(1); i < count; i = next.fetch_add(1))
+            fn(i);
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(n);
+    for (std::size_t t = 0; t < n; ++t)
+        pool.emplace_back(worker);
+    for (auto& th : pool)
+        th.join();
+}
+
+// `base` with a schedule's declared ledger entries read once: read() and exists() of a declared
+// key answer from the filled slot without locking or reading `base`; every other call goes to
+// `base`. Valid while `base` is immutable, as the closed snapshot is during an apply pass.
+class DeclaredReadView final : public ReadView
+{
+public:
+    DeclaredReadView(ReadView const& base, Schedule const& sched)
+        : base_(base), sched_(sched), sles_(sched.keys.size())
+    {
+    }
+
+    // Reads the declared entries [first, last) from the base in one batch; disjoint ranges may
+    // fill at once.
+    void
+    fill(std::size_t first, std::size_t last)
+    {
+        base_.readBatch(
+            std::span{sched_.keys}.subspan(first, last - first),
+            std::span{sles_}.subspan(first, last - first));
+    }
+
+    [[nodiscard]] LedgerHeader const&
+    header() const override
+    {
+        return base_.header();
+    }
+
+    [[nodiscard]] bool
+    open() const override
+    {
+        return base_.open();
+    }
+
+    [[nodiscard]] Fees const&
+    fees() const override
+    {
+        return base_.fees();
+    }
+
+    [[nodiscard]] Rules const&
+    rules() const override
+    {
+        return base_.rules();
+    }
+
+    [[nodiscard]] bool
+    exists(Keylet const& k) const override
+    {
+        if (sched_.keyIndex.contains(k.key))
+            return read(k) != nullptr;
+        return base_.exists(k);
+    }
+
+    [[nodiscard]] std::optional<key_type>
+    succ(key_type const& key, std::optional<key_type> const& last) const override
+    {
+        return base_.succ(key, last);
+    }
+
+    [[nodiscard]] SLE::const_pointer
+    read(Keylet const& k) const override
+    {
+        auto const it = sched_.keyIndex.find(k.key);
+        if (it == sched_.keyIndex.end())
+            return base_.read(k);
+        auto const& sle = sles_[it->second];
+        if (!sle || !k.check(*sle))
+            return nullptr;
+        return sle;
+    }
+
+    [[nodiscard]] STAmount
+    balanceHookIOU(AccountID const& account, AccountID const& issuer, STAmount const& amount)
+        const override
+    {
+        return base_.balanceHookIOU(account, issuer, amount);
+    }
+
+    [[nodiscard]] STAmount
+    balanceHookMPT(AccountID const& account, MPTIssue const& issue, std::int64_t amount)
+        const override
+    {
+        return base_.balanceHookMPT(account, issue, amount);
+    }
+
+    [[nodiscard]] STAmount
+    balanceHookSelfIssueMPT(MPTIssue const& issue, std::int64_t amount) const override
+    {
+        return base_.balanceHookSelfIssueMPT(issue, amount);
+    }
+
+    [[nodiscard]] OwnerCounts
+    ownerCountHook(AccountID const& account, OwnerCounts const& count) const override
+    {
+        return base_.ownerCountHook(account, count);
+    }
+
+    [[nodiscard]] std::unique_ptr<SlesType::IterBase>
+    slesBegin() const override
+    {
+        return base_.slesBegin();
+    }
+
+    [[nodiscard]] std::unique_ptr<SlesType::IterBase>
+    slesEnd() const override
+    {
+        return base_.slesEnd();
+    }
+
+    [[nodiscard]] std::unique_ptr<SlesType::IterBase>
+    slesUpperBound(key_type const& key) const override
+    {
+        return base_.slesUpperBound(key);
+    }
+
+    [[nodiscard]] std::unique_ptr<TxsType::IterBase>
+    txsBegin() const override
+    {
+        return base_.txsBegin();
+    }
+
+    [[nodiscard]] std::unique_ptr<TxsType::IterBase>
+    txsEnd() const override
+    {
+        return base_.txsEnd();
+    }
+
+    [[nodiscard]] bool
+    txExists(key_type const& key) const override
+    {
+        return base_.txExists(key);
+    }
+
+    [[nodiscard]] TxType
+    txRead(key_type const& key) const override
+    {
+        return base_.txRead(key);
+    }
+
+    void
+    forEachTx(std::function<void(STTx const&)> const& f, ParsedTxs const* parsed) const override
+    {
+        base_.forEachTx(f, parsed);
+    }
+
+private:
+    ReadView const& base_;
+    Schedule const& sched_;
+    std::vector<SLE::const_pointer> sles_;
+};
+
 // One group applied in isolation: its view over the closed snapshot (holding
 // the not-yet-merged write-set) and the outcome of each of its transactions.
 struct GroupResult
 {
     OpenView view;
     std::vector<ApplyTransactionResult> outcomes;
+};
+
+// The views of one scheduled pass: the groups' views and the declared-entry view they read,
+// the groups destroyed first.
+struct PassViews
+{
+    std::unique_ptr<DeclaredReadView> declared;
+    std::vector<std::unique_ptr<GroupResult>> groups;
 };
 
 // Apply a group's transactions in order into a fresh view over `closed`. Reads
@@ -371,37 +579,23 @@ applySchedule(
 
     res.groupCount = sched.groups.size();
 
+    // Read every declared entry once, so the groups read them without the base's locks.
+    auto stepStart = std::chrono::steady_clock::now();
+    auto declared = std::make_unique<DeclaredReadView>(closed, sched);
+    auto const keyCount = sched.keys.size();
+    forEachIndex((keyCount + kFillChunk - 1) / kFillChunk, workers, [&](std::size_t chunk) {
+        declared->fill(chunk * kFillChunk, std::min(keyCount, (chunk + 1) * kFillChunk));
+    });
+    res.fillUs = perf::elapsedUs(stepStart);
+
     // Apply each group in isolation. Results go into index-keyed slots so the
     // merge below follows the deterministic group order, not completion order.
+    stepStart = std::chrono::steady_clock::now();
     std::vector<std::unique_ptr<GroupResult>> slots(sched.groups.size());
-    auto const applyGroup = [&](std::size_t i) {
+    forEachIndex(sched.groups.size(), workers, [&](std::size_t i) {
         slots[i] = std::make_unique<GroupResult>(
-            applyGroupIsolated(registry, closed, sched.groups[i].txns, retryAssured, j));
-    };
-
-    auto stepStart = std::chrono::steady_clock::now();
-    unsigned const nThreads =
-        std::min<unsigned>(std::max<unsigned>(workers, 1u), static_cast<unsigned>(slots.size()));
-
-    if (nThreads <= 1)
-    {
-        for (std::size_t i = 0; i < sched.groups.size(); ++i)
-            applyGroup(i);
-    }
-    else
-    {
-        std::atomic<std::size_t> next{0};
-        auto worker = [&]() {
-            for (std::size_t i = next.fetch_add(1); i < sched.groups.size(); i = next.fetch_add(1))
-                applyGroup(i);
-        };
-        std::vector<std::thread> pool;
-        pool.reserve(nThreads);
-        for (unsigned t = 0; t < nThreads; ++t)
-            pool.emplace_back(worker);
-        for (auto& th : pool)
-            th.join();
-    }
+            applyGroupIsolated(registry, *declared, sched.groups[i].txns, retryAssured, j));
+    });
     res.groupsUs = perf::elapsedUs(stepStart);
 
     stepStart = std::chrono::steady_clock::now();
@@ -442,7 +636,8 @@ applySchedule(
         slot->view.apply(target);
     res.mergeUs = perf::elapsedUs(stepStart);
 
-    res.views = std::make_shared<std::vector<std::unique_ptr<GroupResult>>>(std::move(slots));
+    res.views = std::make_shared<PassViews>(
+        PassViews{.declared = std::move(declared), .groups = std::move(slots)});
     return res;
 }
 

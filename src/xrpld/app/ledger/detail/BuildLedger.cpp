@@ -3,6 +3,7 @@
 #include <xrpld/app/ledger/LedgerReplay.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/main/Application.h>
+#include <xrpld/core/Config.h>
 
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/chrono.h>
@@ -30,7 +31,6 @@
 #include <xrpl/tx/apply.h>
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -39,9 +39,6 @@
 #include <memory>
 #include <optional>
 #include <set>
-#include <string_view>
-#include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -55,26 +52,6 @@ parallelApplyEnabled()
 {
     static bool const kEnabled = parallelApplyEnabledFrom(std::getenv("XRPL_PARALLEL_APPLY"));
     return kEnabled;
-}
-
-// Worker threads for parallel apply: XRPL_PARALLEL_APPLY_WORKERS, else
-// clamp(cores - 2, 2, 8).
-unsigned
-parallelApplyWorkers()
-{
-    static unsigned const kWorkers = [] {
-        if (auto const* v = std::getenv("XRPL_PARALLEL_APPLY_WORKERS"))
-        {
-            std::string_view const text{v};
-            unsigned n = 0;
-            auto const [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
-            if (ec == std::errc{} && end == text.data() + text.size() && n > 0)
-                return n;
-        }
-        unsigned const hw = std::thread::hardware_concurrency();
-        return std::clamp<unsigned>(hw > 2 ? hw - 2 : 2, 2u, 8u);
-    }();
-    return kWorkers;
 }
 
 // Destroys `held` on a JtReleaseViews job rather than on the calling thread; at once when the
@@ -112,7 +89,8 @@ buildLedgerImpl(
     auto built = std::make_shared<Ledger>(*parent, closeTime);
     // A consensus build writes and hashes the root's subtrees on the parallel-apply workers; a
     // replay writes them serially.
-    auto const workers = deferNodeWrites && parallelApplyEnabled() ? parallelApplyWorkers() : 1u;
+    auto const workers =
+        deferNodeWrites && parallelApplyEnabled() ? app.config().parallelApplyWorkers : 1u;
 
     if (built->isFlagLedger())
     {
@@ -263,11 +241,12 @@ applyFirstPassScheduled(
         return std::nullopt;
     }
 
-    auto res = applySchedule(app, built, view, sched, true, j, parallelApplyWorkers());
+    auto res = applySchedule(app, built, view, sched, true, j, app.config().parallelApplyWorkers);
     auto const releaseStart = std::chrono::steady_clock::now();
     releaseOnJob(app, std::move(res.views));
     if (times != nullptr)
     {
+        times->fillUs = res.fillUs;
         times->groupsUs = res.groupsUs;
         times->overlapUs = res.overlapUs;
         times->mergeUs = res.mergeUs;
@@ -423,10 +402,11 @@ applyTransactions(
     JLOG(perfJ.info()) << "build seq=" << built.header().seq << " txs=" << inputTxs
                        << " scheduled=" << (scheduled ? 1 : 0)
                        << " groups=" << (scheduled ? scheduled->groups : 0)
-                       << " largest=" << (scheduled ? scheduled->largest : 0)
-                       << " workers=" << (parallelApplyEnabled() ? parallelApplyWorkers() : 0)
+                       << " largest=" << (scheduled ? scheduled->largest : 0) << " workers="
+                       << (parallelApplyEnabled() ? app.config().parallelApplyWorkers : 0)
                        << " pass0_us=" << pass0Us
                        << " schedule_us=" << (times != nullptr ? times->scheduleUs : 0)
+                       << " fill_us=" << (times != nullptr ? times->fillUs : 0)
                        << " groups_us=" << (times != nullptr ? times->groupsUs : 0)
                        << " overlap_us=" << (times != nullptr ? times->overlapUs : 0)
                        << " merge_us=" << (times != nullptr ? times->mergeUs : 0)

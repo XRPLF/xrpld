@@ -32,6 +32,10 @@ struct BuildLedgerTimes
      */
     std::int64_t scheduleUs = 0;
     /**
+     * Microseconds of the first pass reading the transactions' declared entries on the workers.
+     */
+    std::int64_t fillUs = 0;
+    /**
      * Microseconds of the first pass applying the conflict groups on the workers.
      */
     std::int64_t groupsUs = 0;

@@ -4,11 +4,16 @@
 #include <xrpl/basics/TaggedCache.ipp>  // IWYU pragma: keep
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/utility/instrumentation.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Keylet.h>
 #include <xrpl/protocol/STLedgerEntry.h>
 
+#include <cstddef>
 #include <mutex>
 #include <optional>
+#include <span>
+#include <utility>
+#include <vector>
 
 namespace xrpl::detail {
 
@@ -71,6 +76,37 @@ CachedViewImpl::read(Keylet const& k) const
     if (!sle || !k.check(*sle))
         return nullptr;
     return sle;
+}
+
+void
+CachedViewImpl::readBatch(std::span<key_type const> keys, std::span<SLE::const_pointer> out) const
+{
+    XRPL_ASSERT(keys.size() == out.size(), "xrpl::CachedView::readBatch : one output per key");
+    // The keys present in the base, with their digests.
+    std::vector<std::size_t> present;
+    std::vector<UInt256> digests;
+    for (std::size_t i = 0; i < keys.size(); ++i)
+    {
+        out[i] = nullptr;
+        if (auto const digest = base_.digest(keys[i]))
+        {
+            present.push_back(i);
+            digests.push_back(*digest);
+        }
+    }
+
+    std::vector<SLE::const_pointer> sles(digests.size());
+    cache_.fetchBatch(digests, sles, [&](std::size_t n) {
+        return base_.read(keylet::unchecked(keys[present[n]]));
+    });
+
+    {
+        std::scoped_lock const lock(mutex_);
+        for (std::size_t n = 0; n < present.size(); ++n)
+            map_.emplace(keys[present[n]], digests[n]);
+    }
+    for (std::size_t n = 0; n < present.size(); ++n)
+        out[present[n]] = std::move(sles[n]);
 }
 
 }  // namespace xrpl::detail

@@ -13,6 +13,7 @@
 
 #include <boost/lexical_cast/bad_lexical_cast.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -1755,6 +1757,40 @@ r.ripple.com:51235
     }
 
     void
+    testParallelApply()
+    {
+        testcase("parallel_apply");
+
+        auto const workers = [](std::string const& text) -> std::optional<unsigned> {
+            try
+            {
+                Config c;
+                c.loadFromString(text);
+                return c.parallelApplyWorkers;
+            }
+            catch (std::exception const&)
+            {
+                return {};
+            }
+        };
+
+        // Unset: two fewer than the hardware threads, from 2 to 8.
+        auto const hw = std::thread::hardware_concurrency();
+        auto const byDefault = std::clamp<unsigned>(hw > 2 ? hw - 2 : 2, 2u, 8u);
+        BEAST_EXPECT(workers("") == byDefault);
+        BEAST_EXPECT(workers("[parallel_apply]\n") == byDefault);
+
+        BEAST_EXPECT(workers("[parallel_apply]\nworkers=1") == 1u);
+        BEAST_EXPECT(workers("[parallel_apply]\nworkers=12") == 12u);
+        BEAST_EXPECT(workers("[parallel_apply]\nworkers=1024") == 1024u);
+
+        BEAST_EXPECT(!workers("[parallel_apply]\nworkers=0"));
+        BEAST_EXPECT(!workers("[parallel_apply]\nworkers=-1"));
+        BEAST_EXPECT(!workers("[parallel_apply]\nworkers=1025"));
+        BEAST_EXPECT(!workers("[parallel_apply]\nworkers=many"));
+    }
+
+    void
     testToFees()
     {
         testcase("toFees");
@@ -1798,6 +1834,7 @@ r.ripple.com:51235
         testOverlay();
         testNetworkID();
         testToFees();
+        testParallelApply();
     }
 };
 

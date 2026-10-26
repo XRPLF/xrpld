@@ -9,14 +9,12 @@
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/main/Application.h>
 
-#include <xrpl/basics/CountedObject.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/core/Job.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
-#include <xrpl/ledger/OpenView.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/STTx.h>
 
@@ -26,7 +24,6 @@
 #include <memory>
 #include <set>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace xrpl::test {
@@ -39,17 +36,6 @@ namespace xrpl::test {
 class BuildLedger_test : public beast::unit_test::Suite
 {
     static constexpr int kAccounts = 24;
-
-    static int
-    counter(std::string_view name)
-    {
-        for (auto const& [n, count] : CountedObjects::getInstance().getCounts(0))
-        {
-            if (n == name)
-                return count;
-        }
-        return 0;
-    }
 
     static std::shared_ptr<Ledger>
     build(
@@ -99,14 +85,14 @@ class BuildLedger_test : public beast::unit_test::Suite
 
         auto& cache = env.app().getCachedSLEs();
         auto const cachedBefore = cache.size();
-        auto const hitsBefore = counter("CachedView::hit");
         auto const warm = build(env, parent, txs);
-        BEAST_EXPECT(counter("CachedView::hit") > hitsBefore);
         // Every entry the build read was already cached by the open ledger.
         BEAST_EXPECT(cache.size() == cachedBefore);
 
         cache.clear();
         auto const cold = build(env, parent, txs);
+        // The build read every sender and destination through CachedSLEs.
+        BEAST_EXPECT(cache.size() >= kAccounts);
         BEAST_EXPECT(warm->header().hash == cold->header().hash);
         BEAST_EXPECT(warm->header().accountHash == cold->header().accountHash);
         BEAST_EXPECT(warm->header().txHash == cold->header().txHash);

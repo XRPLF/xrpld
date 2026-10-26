@@ -11,9 +11,11 @@
 #include <helpers/TestSink.h>
 
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace xrpl {
 
@@ -126,6 +128,41 @@ TEST_F(TaggedCacheTest, canonicalize_replace_client_batch_acts_as_each_call)
     EXPECT_EQ(candidate.get(), cached.get());
     EXPECT_EQ(fresh.get(), added.get());
     EXPECT_EQ(cache.fetch(4).get(), added.get());
+    EXPECT_EQ(cache.getCacheSize(), 2);
+}
+
+TEST_F(TaggedCacheTest, fetch_with_handler_counts_the_entry_it_caches)
+{
+    auto const two = cache.fetch(2, [] { return std::make_shared<Value>("two"); });
+    ASSERT_TRUE(two);
+    EXPECT_EQ(cache.fetch(2).get(), two.get());
+    EXPECT_EQ(cache.getCacheSize(), 1);
+    EXPECT_EQ(cache.getTrackSize(), 1);
+}
+
+TEST_F(TaggedCacheTest, fetch_batch_acts_as_each_fetch)
+{
+    EXPECT_FALSE(cache.insert(1, "one"));
+    auto const one = cache.fetch(1);
+    std::vector<Key> const keys{1, 2, 3};
+    std::vector<std::shared_ptr<Value>> out(keys.size());
+    std::vector<std::size_t> built;
+
+    // The handler runs for each key not cached; a null entry is not cached.
+    cache.fetchBatch(keys, out, [&](std::size_t i) -> std::shared_ptr<Value> {
+        built.push_back(i);
+        if (keys[i] == 2)
+            return std::make_shared<Value>("two");
+        return nullptr;
+    });
+
+    EXPECT_EQ(built, (std::vector<std::size_t>{1, 2}));
+    EXPECT_EQ(out[0].get(), one.get());
+    ASSERT_TRUE(out[1]);
+    EXPECT_EQ(*out[1], "two");
+    EXPECT_EQ(cache.fetch(2).get(), out[1].get());
+    EXPECT_FALSE(out[2]);
+    EXPECT_FALSE(cache.fetch(3));
     EXPECT_EQ(cache.getCacheSize(), 2);
 }
 

@@ -258,6 +258,13 @@ getEnvVar(char const* name)
     return value;
 }
 
+unsigned
+defaultParallelApplyWorkers()
+{
+    unsigned const hw = std::thread::hardware_concurrency();
+    return std::clamp<unsigned>(hw > 2 ? hw - 2 : 2, 2u, 8u);
+}
+
 Config::Config()
     : j_(beast::Journal::getNullSink()), ramSize_(detail::getMemorySize() / (1024 * 1024 * 1024))
 {
@@ -872,6 +879,21 @@ Config::loadFromString(std::string const& fileContents)
         txBatchSealInterval = std::chrono::milliseconds{sealMs};
         txBatchSealTxs = static_cast<std::size_t>(sealTxs);
         txBatchCertifyAcks = static_cast<std::size_t>(certifyAcks);
+    }
+
+    if (exists(Sections::kParallelApply))
+    {
+        // Signed, so a negative value is rejected instead of wrapping.
+        auto const n = section(Sections::kParallelApply)
+                           .valueOr<std::int64_t>(Keys::kWorkers, parallelApplyWorkers);
+        if (n < 1 || std::cmp_greater(n, kParallelApplyMaxWorkers))
+        {
+            Throw<std::runtime_error>(std::format(
+                "Invalid {}, workers must be from 1 to {}",
+                Sections::kParallelApply,
+                kParallelApplyMaxWorkers));
+        }
+        parallelApplyWorkers = static_cast<unsigned>(n);
     }
 
     if (getSingleSection(secConfig, Sections::kMaxTransactions, strTemp, j_))

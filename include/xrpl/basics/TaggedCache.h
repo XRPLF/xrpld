@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -288,6 +289,23 @@ public:
     template <class Handler>
     SharedPointerType
     fetch(key_type const& digest, Handler const& h);
+
+    /**
+     * fetch(digests[i], ...) into out[i] for every i, taking the cache lock
+     * twice for the whole batch: once to find the cached entries, once to
+     * insert the ones built for the rest.
+     *
+     * @param digests the keys to fetch.
+     * @param out     receives each key's entry; the same size as `digests`.
+     * @param h       called without the lock as h(i) for each key not cached,
+     *                returning its entry, or null to cache nothing.
+     */
+    template <class Handler>
+    void
+    fetchBatch(
+        std::span<key_type const> digests,
+        std::span<SharedPointerType> out,
+        Handler const& h);
     // End CachedSLEs functions.
 
     /**

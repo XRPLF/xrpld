@@ -121,6 +121,7 @@ class BuildLedgerBench_test : public beast::unit_test::Suite
         };
         static constexpr Piece kPieces[] = {
             {.name = "schedule", .field = [](Rep const& r) { return r.times.scheduleUs; }},
+            {.name = "fill (workers)", .field = [](Rep const& r) { return r.times.fillUs; }},
             {.name = "groups (workers)", .field = [](Rep const& r) { return r.times.groupsUs; }},
             {.name = "overlap", .field = [](Rep const& r) { return r.times.overlapUs; }},
             {.name = "merge", .field = [](Rep const& r) { return r.times.mergeUs; }},
@@ -128,8 +129,9 @@ class BuildLedgerBench_test : public beast::unit_test::Suite
             {.name = "pass0 other",
              .field =
                  [](Rep const& r) {
-                     return r.times.pass0Us - r.times.scheduleUs - r.times.groupsUs -
-                         r.times.overlapUs - r.times.mergeUs - r.times.groupsFreeUs;
+                     return r.times.pass0Us - r.times.scheduleUs - r.times.fillUs -
+                         r.times.groupsUs - r.times.overlapUs - r.times.mergeUs -
+                         r.times.groupsFreeUs;
                  }},
             {.name = "accum_apply", .field = [](Rep const& r) { return r.times.accumApplyUs; }},
             {.name = "accum_free", .field = [](Rep const& r) { return r.times.accumFreeUs; }},
@@ -145,8 +147,11 @@ class BuildLedgerBench_test : public beast::unit_test::Suite
                          r.times.accumFreeUs - r.times.skipListUs - r.times.flushUs -
                          r.times.unshareUs - r.times.acceptedUs;
                  }},
-            {.name = "serial (build - groups + store_ledger)",
-             .field = [](Rep const& r) { return r.buildUs - r.times.groupsUs + r.storeUs; }},
+            {.name = "serial (build - fill - groups + store_ledger)",
+             .field =
+                 [](Rep const& r) {
+                     return r.buildUs - r.times.fillUs - r.times.groupsUs + r.storeUs;
+                 }},
         };
         log << label << " serial pieces us/tx (best of " << reps.size() << "):";
         for (auto const& piece : kPieces)
@@ -156,9 +161,10 @@ class BuildLedgerBench_test : public beast::unit_test::Suite
         {
             log << "  txs=" << r.txs << " canonical_us=" << r.canonicalUs
                 << " pass0_us=" << r.times.pass0Us << " schedule_us=" << r.times.scheduleUs
-                << " groups_us=" << r.times.groupsUs << " overlap_us=" << r.times.overlapUs
-                << " merge_us=" << r.times.mergeUs << " groupsfree_us=" << r.times.groupsFreeUs
-                << " build_us=" << r.buildUs << " accum_apply_us=" << r.times.accumApplyUs
+                << " fill_us=" << r.times.fillUs << " groups_us=" << r.times.groupsUs
+                << " overlap_us=" << r.times.overlapUs << " merge_us=" << r.times.mergeUs
+                << " groupsfree_us=" << r.times.groupsFreeUs << " build_us=" << r.buildUs
+                << " accum_apply_us=" << r.times.accumApplyUs
                 << " accumfree_us=" << r.times.accumFreeUs << " skiplist_us=" << r.times.skipListUs
                 << " flush_us=" << r.times.flushUs << " unshare_us=" << r.times.unshareUs
                 << " accepted_us=" << r.times.acceptedUs << " storeledger_us=" << r.storeUs
