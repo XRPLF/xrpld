@@ -1,5 +1,6 @@
 #pragma once
 
+#include <xrpl/basics/UnorderedContainers.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
 #include <xrpl/beast/hash/uhash.h>
@@ -28,6 +29,11 @@
 #include <utility>
 
 namespace xrpl {
+
+/**
+ * Transactions already parsed, by transaction ID.
+ */
+using ParsedTxs = HashMap<uint256, std::shared_ptr<STTx const>>;
 
 //------------------------------------------------------------------------------
 
@@ -260,10 +266,12 @@ public:
      * its metadata.
      *
      * The default reads each transaction through `txs`; a view that stores
-     * metadata beside the transaction overrides it to skip the metadata.
+     * metadata beside the transaction overrides it to skip the metadata, and
+     * to hand out the transaction `parsed` holds under its ID, when it holds
+     * one, instead of parsing it again.
      */
     virtual void
-    forEachTx(std::function<void(STTx const&)> const& f) const;
+    forEachTx(std::function<void(STTx const&)> const& f, ParsedTxs const* parsed) const;
 
     //
     // Memberspaces

@@ -11,7 +11,6 @@
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/ApplyView.h>
-#include <xrpl/ledger/CachedView.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
@@ -276,6 +275,7 @@ applyFirstPassScheduled(
  * @param failed set of transactions that failed to apply
  * @param view ledger to apply to
  * @param j Journal for logging
+ * @param times When set, receives the time of the first pass
  * @return number of transactions applied; transactions to retry left in txns
  */
 std::size_t
@@ -285,7 +285,8 @@ applyTransactions(
     CanonicalTXSet& txns,
     std::set<TxID>& failed,
     OpenView& view,
-    beast::Journal j)
+    beast::Journal j,
+    BuildLedgerTimes* times)
 {
     auto const start = std::chrono::steady_clock::now();
     auto const inputTxs = txns.size();
@@ -353,7 +354,11 @@ applyTransactions(
         JLOG(j.debug()) << (certainRetry ? "Pass: " : "Final pass: ") << pass << " completed ("
                         << changes << " changes)";
         if (pass == 0)
+        {
             pass0Us = perf::elapsedUs(passStart);
+            if (times != nullptr)
+                times->pass0Us = pass0Us;
+        }
 
         // Accumulate changes.
         count += changes;
@@ -411,7 +416,7 @@ buildLedger(
         [&](OpenView& accum, ReadView const& built) {
             JLOG(j.debug()) << "Attempting to apply " << txns.size() << " transactions";
 
-            auto const applied = applyTransactions(app, built, txns, failedTxns, accum, j);
+            auto const applied = applyTransactions(app, built, txns, failedTxns, accum, j, times);
 
             if (!txns.empty() || !failedTxns.empty())
             {

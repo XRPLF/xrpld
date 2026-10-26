@@ -166,4 +166,44 @@ TEST(SHAMapFlush, parallel_matches_serial)
     }
 }
 
+// A deferred flush, serial or on several threads, hands back the cache's node for each node the
+// cache already holds, as the synchronous flush does: maps of the same content share every node.
+TEST(SHAMapFlush, deferred_flush_shares_cached_nodes)
+{
+    beast::Journal const j{TestSink::instance()};
+    beast::XorShiftEngine rng{77};
+    auto const nodes = [](SHAMap const& map) {
+        std::vector<SHAMapTreeNode const*> out;
+        map.visitNodes([&](SHAMapTreeNode& node) {
+            out.push_back(&node);
+            return true;
+        });
+        return out;
+    };
+    for (unsigned const workers : {1u, 8u})
+    {
+        TestNodeFamily f(j);
+        SHAMap first{SHAMapType::STATE, f};
+        SHAMap second{SHAMapType::STATE, f};
+        std::vector<UInt256> keys;
+        std::vector<std::shared_ptr<SHAMap>> snapshots;
+        for (int round = 0; round < 6; ++round)
+        {
+            mutate({&first, &second}, keys, rng);
+            node_store::Batch firstBatch;
+            node_store::Batch secondBatch;
+            first.flushDirty(NodeObjectType::AccountNode, firstBatch, workers);
+            second.flushDirty(NodeObjectType::AccountNode, secondBatch, workers);
+
+            EXPECT_EQ(second.getHash(), first.getHash());
+            auto const firstNodes = nodes(first);
+            EXPECT_GT(firstNodes.size(), 1u);
+            EXPECT_EQ(nodes(second), firstNodes);
+
+            snapshots.push_back(first.snapShot(false));
+            snapshots.push_back(second.snapShot(false));
+        }
+    }
+}
+
 }  // namespace xrpl::tests

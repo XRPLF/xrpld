@@ -922,18 +922,47 @@ SHAMap::writeNode(NodeObjectType t, SHAMapTreeNodePtr node, node_store::Batch* d
 
     canonicalize(node->getHash(), node);
 
-    Serializer s;
-    node->serializeWithPrefix(s);
     if (deferred != nullptr)
     {
-        deferred->push_back(
-            NodeObject::createObject(t, std::move(s.modData()), node->getHash().asUInt256()));
+        deferNode(t, *node, *deferred);
     }
     else
     {
+        Serializer s;
+        node->serializeWithPrefix(s);
         f_.db().store(t, std::move(s.modData()), node->getHash().asUInt256(), ledgerSeq());
     }
     return node;
+}
+
+void
+SHAMap::deferNode(NodeObjectType t, SHAMapTreeNode const& node, node_store::Batch& deferred)
+{
+    Serializer s;
+    node.serializeWithPrefix(s);
+    deferred.push_back(
+        NodeObject::createObject(t, std::move(s.modData()), node.getHash().asUInt256()));
+}
+
+SHAMapTreeNodePtr
+SHAMap::canonicalizeBatch(std::vector<UncanonicalNode>& nodes) const
+{
+    XRPL_ASSERT(backed_, "xrpl::SHAMap::canonicalizeBatch : is backed");
+    SHAMapTreeNodePtr last;
+    f_.getTreeNodeCache()->canonicalizeReplaceClientBatch([&](auto const& canonicalize) {
+        for (auto& n : nodes)
+        {
+            n.node->unshare();
+            auto const* const flushedNode = n.node.get();
+            canonicalize(n.node->getHash().asUInt256(), n.node);
+            if (n.parent != nullptr && n.node.get() != flushedNode)
+                n.parent->shareChild(n.branch, n.node);
+        }
+    });
+    if (!nodes.empty())
+        last = std::move(nodes.back().node);
+    nodes.clear();
+    return last;
 }
 
 // We can't modify an inner node someone else might have a
@@ -989,6 +1018,11 @@ SHAMap::flushInner(
     using StackEntry = std::pair<intr_ptr::SharedPtr<SHAMapInnerNode>, unsigned int>;
     std::stack<StackEntry, std::vector<StackEntry>> stack;
 
+    // A deferred flush canonicalizes kCanonicalBatch nodes per TreeNodeCache lock acquisition.
+    static constexpr std::size_t kCanonicalBatch = 256;
+    bool const batched = doWrite && deferred != nullptr;
+    std::vector<UncanonicalNode> uncanonical;
+
     node = preFlushNode(std::move(node));
 
     auto pos = 0u;
@@ -1033,6 +1067,16 @@ SHAMap::flushInner(
                             "xrpl::SHAMap::flushInner : node cowid do "
                             "match");
                         child->updateHash();
+                        if (batched)
+                        {
+                            deferNode(t, *child, *deferred);
+                            node->shareChild(branch, child);
+                            uncanonical.push_back(
+                                {.node = std::move(child), .parent = node.get(), .branch = branch});
+                            if (uncanonical.size() >= kCanonicalBatch)
+                                canonicalizeBatch(uncanonical);
+                            continue;
+                        }
                         child->unshare();
 
                         if (doWrite)
@@ -1047,13 +1091,32 @@ SHAMap::flushInner(
         // update the hash of this inner node
         node->updateHashDeep();
 
-        // This inner node can now be shared
-        node->unshare();
-
-        if (doWrite)
+        if (batched)
         {
-            node = intr_ptr::staticPointerCast<SHAMapInnerNode>(
-                writeNode(t, std::move(node), deferred));
+            deferNode(t, *node, *deferred);
+            if (stack.empty())
+            {
+                uncanonical.push_back({.node = node});
+                node = intr_ptr::staticPointerCast<SHAMapInnerNode>(canonicalizeBatch(uncanonical));
+            }
+            else
+            {
+                uncanonical.push_back(
+                    {.node = node,
+                     .parent = stack.top().first.get(),
+                     .branch = stack.top().second});
+            }
+        }
+        else
+        {
+            // This inner node can now be shared
+            node->unshare();
+
+            if (doWrite)
+            {
+                node = intr_ptr::staticPointerCast<SHAMapInnerNode>(
+                    writeNode(t, std::move(node), deferred));
+            }
         }
 
         ++flushed;
@@ -1068,6 +1131,8 @@ SHAMap::flushInner(
         // Hook this inner node to its parent
         XRPL_ASSERT(parent->cowid() == cowid_, "xrpl::SHAMap::flushInner : parent cowid do match");
         parent->shareChild(pos, node);
+        if (uncanonical.size() >= kCanonicalBatch)
+            canonicalizeBatch(uncanonical);
 
         // Continue with parent's next child, if any
         node = std::move(parent);

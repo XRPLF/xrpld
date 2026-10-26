@@ -820,24 +820,26 @@ TxQApplyImpl::addTxToQueue()
 //////////////////////////////////////////////////////////////////////////
 
 TxQ::FeeMetrics::LedgerFeeLevels
-TxQ::FeeMetrics::collect(ReadView const& view, beast::Journal j)
+TxQ::FeeMetrics::collect(ReadView const& view, beast::Journal j, ParsedTxs const* parsed)
 {
     LedgerFeeLevels levels;
-    view.forEachTx([&](STTx const& tx) {
-        ++levels.txCount;
-        auto const maybeFeeLevel = getFeeLevelPaid(view, tx);
-        if (maybeFeeLevel.has_value())
-        {
-            levels.sorted.push_back(*maybeFeeLevel);
-        }
-        else
-        {
-            // Excluded from the median sample in update().
-            JLOG(j.warn()) << "Unable to compute the fee level for a validated transaction "
-                           << tx.getTransactionID() << " in ledger " << view.header().seq << ": "
-                           << transToken(maybeFeeLevel.error());
-        }
-    });
+    view.forEachTx(
+        [&](STTx const& tx) {
+            ++levels.txCount;
+            auto const maybeFeeLevel = getFeeLevelPaid(view, tx);
+            if (maybeFeeLevel.has_value())
+            {
+                levels.sorted.push_back(*maybeFeeLevel);
+            }
+            else
+            {
+                // Excluded from the median sample in update().
+                JLOG(j.warn()) << "Unable to compute the fee level for a validated transaction "
+                               << tx.getTransactionID() << " in ledger " << view.header().seq
+                               << ": " << transToken(maybeFeeLevel.error());
+            }
+        },
+        parsed);
     std::ranges::sort(levels.sorted);
     return levels;
 }
@@ -1666,10 +1668,14 @@ TxQApplyImpl::applyImpl()
 
 */
 void
-TxQ::processClosedLedger(Application& app, ReadView const& view, bool timeLeap)
+TxQ::processClosedLedger(
+    Application& app,
+    ReadView const& view,
+    bool timeLeap,
+    ParsedTxs const* parsed)
 {
     // Reading the ledger needs no TxQ state, so it runs before taking the lock.
-    auto const levels = FeeMetrics::collect(view, j_);
+    auto const levels = FeeMetrics::collect(view, j_, parsed);
 
     std::scoped_lock const lock(mutex_);
 

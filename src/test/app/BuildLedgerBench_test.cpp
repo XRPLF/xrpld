@@ -2,10 +2,12 @@
 #include <test/jtx/Env.h>
 #include <test/jtx/envconfig.h>
 
+#include <xrpld/app/consensus/RCLConsensus.h>
 #include <xrpld/app/ledger/BuildLedger.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/misc/TxQ.h>
 #include <xrpld/core/Config.h>
+#include <xrpld/overlay/TxBatchStore.h>
 
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
@@ -15,6 +17,7 @@
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
+#include <xrpl/ledger/ReadView.h>
 #include <xrpl/nodestore/Database.h>
 #include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/nodestore/Types.h>
@@ -26,12 +29,15 @@
 #include <xrpl/protocol/STAmount.h>
 #include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/STTx.h>
+#include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/protocol_autogen/transactions/Payment.h>
 #include <xrpl/shamap/SHAMap.h>
 #include <xrpl/shamap/SHAMapItem.h>
+#include <xrpl/shamap/SHAMapMissingNode.h>
 #include <xrpl/shamap/SHAMapTreeNode.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -49,10 +55,12 @@
 namespace xrpl::test {
 
 /**
- * Times buildLedger and the steps buildLCL runs after the transactions apply,
- * over a ledger of kPayments XRP Payments to random recipients among kAccounts
- * accounts, on a NuDB NodeStore, after reading each sender and recipient through
- * CachedSLEs as the open ledger does. Manual suite; run it by name:
+ * Times the steps of a validator's accept over a ledger of kPayments XRP
+ * Payments to random recipients among kAccounts accounts, on a NuDB NodeStore,
+ * after reading each sender and recipient through CachedSLEs as the open ledger
+ * does: the canonical set from the consensus tx set and the batches holding
+ * its transactions, buildLedger and TxQ::processClosedLedger. Manual suite;
+ * run it by name:
  *   xrpld --unittest=BuildLedgerBench
  * Debug numbers are directional only; compare builds of the same type.
  */
@@ -64,6 +72,7 @@ class BuildLedgerBench_test : public beast::unit_test::Suite
 
     struct Rep
     {
+        std::int64_t canonicalUs = 0;
         std::int64_t buildUs = 0;
         BuildLedgerTimes times;
         std::int64_t txqUs = 0;
@@ -93,9 +102,17 @@ class BuildLedgerBench_test : public beast::unit_test::Suite
             << ", flush " << best([](Rep const& r) { return r.times.flushUs; }) << ", txq "
             << best([](Rep const& r) { return r.txqUs; }) << ", deferred write (off path) "
             << best([](Rep const& r) { return r.writeUs; }) << std::endl;
+        auto const perTx = [&](auto field) { return best(field) * 1000.0 / kPayments; };
+        log << label << " us/tx (best of " << reps.size() << "): pass0 "
+            << perTx([](Rep const& r) { return r.times.pass0Us; }) << ", flush "
+            << perTx([](Rep const& r) { return r.times.flushUs; }) << ", canonical "
+            << perTx([](Rep const& r) { return r.canonicalUs; }) << ", txq "
+            << perTx([](Rep const& r) { return r.txqUs; }) << ", accept "
+            << perTx([](Rep const& r) { return r.canonicalUs + r.buildUs + r.txqUs; }) << std::endl;
         for (auto const& r : reps)
         {
-            log << "  txs=" << r.txs << " build_us=" << r.buildUs
+            log << "  txs=" << r.txs << " canonical_us=" << r.canonicalUs
+                << " pass0_us=" << r.times.pass0Us << " build_us=" << r.buildUs
                 << " accum_apply_us=" << r.times.accumApplyUs << " flush_us=" << r.times.flushUs
                 << " txq_us=" << r.txqUs << " write_us=" << r.writeUs << " written=" << r.written
                 << std::endl;
@@ -237,9 +254,33 @@ public:
                             .build(senders[i].pk(), senders[i].sk())
                             .getSTTx());
                 }
-                CanonicalTXSet set{uint256{static_cast<std::uint64_t>(r + 1)}};
+                // The consensus tx set, as peers hash it.
+                SHAMap txSet{SHAMapType::TRANSACTION, app.getNodeFamily()};
+                txSet.setUnbacked();
                 for (auto const& tx : txs)
-                    set.insert(tx);
+                {
+                    Serializer s;
+                    tx->add(s);
+                    txSet.addItem(
+                        SHAMapNodeType::TnTransactionNm,
+                        makeShamapitem(tx->getTransactionID(), s.slice()));
+                }
+
+                // Batches this node holds carry the Payments, as on a validator.
+                TxBatchStore store{1};
+                for (std::size_t first = 0; first < txs.size(); first += kTxBatchMaxTxs)
+                {
+                    auto batch = std::make_shared<TxBatch>(senders[0].pk());
+                    batch->seq = first + 1;
+                    batch->ledgerSeq = base->seq() + 1;
+                    auto const last = std::min(txs.size(), first + kTxBatchMaxTxs);
+                    batch->txs.assign(txs.begin() + first, txs.begin() + last);
+                    std::vector<uint256> ids;
+                    for (auto const& tx : batch->txs)
+                        ids.push_back(tx->getTransactionID());
+                    batch->digest = txBatchDigest(batch->author, batch->seq, batch->ledgerSeq, ids);
+                    store.add(batch, TxBatchStore::Clock::now());
+                }
 
                 // The open ledger's reads of these Payments, untimed.
                 {
@@ -253,6 +294,19 @@ public:
 
                 Rep rep;
                 std::set<TxID> failed;
+                auto const canonicalStart = std::chrono::steady_clock::now();
+                CanonicalTXSet set{txSet.getHash().asUInt256()};
+                ParsedTxs parsed;
+                {
+                    std::vector<uint256> ids;
+                    txSet.visitLeaves([&ids](boost::intrusive_ptr<SHAMapItem const> const& item) {
+                        ids.push_back(item->key());
+                    });
+                    store.findTxs(ids, parsed);
+                }
+                addConsensusTxs(txSet, parsed, set, failed, j);
+                rep.canonicalUs = perf::elapsedUs(canonicalStart);
+
                 auto const start = std::chrono::steady_clock::now();
                 auto const built = buildLedger(
                     base,
@@ -267,7 +321,7 @@ public:
                 rep.buildUs = perf::elapsedUs(start);
 
                 auto const txqStart = std::chrono::steady_clock::now();
-                app.getTxQ().processClosedLedger(app, *built, false);
+                app.getTxQ().processClosedLedger(app, *built, false, &parsed);
                 rep.txqUs = perf::elapsedUs(txqStart);
 
                 auto const writeStart = std::chrono::steady_clock::now();

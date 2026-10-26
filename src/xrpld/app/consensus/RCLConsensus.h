@@ -19,6 +19,7 @@
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/RippleLedgerHash.h>
@@ -82,6 +83,21 @@ isBatchPositionTx(
     TxBatchStore const& store,
     uint256 const& txId,
     LedgerIndex closingSeq);
+
+/**
+ * Insert into `txs` each transaction of the consensus set `set`: the one `parsed` holds under its
+ * ID, or else one parsed from `set` and added to `parsed`. An item that does not parse goes to
+ * `failed`.
+ *
+ * @return the number of items in `set`
+ */
+std::size_t
+addConsensusTxs(
+    SHAMap const& set,
+    ParsedTxs& parsed,
+    CanonicalTXSet& txs,
+    std::set<TxID>& failed,
+    beast::Journal j);
 
 /**
  * Manages the generic consensus algorithm for use by the RCL.
@@ -447,6 +463,7 @@ class RCLConsensus
          * @param retriableTxs On entry, the set of transactions to apply to
          *                     the ledger; on return, the set of transactions
          *                     to retry in the next round.
+         * @param parsed The consensus transactions, parsed, by ID.
          * @param closeTime The time the ledger closed
          * @param closeTimeCorrect Whether consensus agreed on close time
          * @param closeResolution Resolution used to determine consensus close
@@ -462,6 +479,7 @@ class RCLConsensus
         buildLCL(
             RCLCxLedger const& previousLedger,
             CanonicalTXSet& retriableTxs,
+            ParsedTxs const& parsed,
             NetClock::time_point closeTime,
             bool closeTimeCorrect,
             NetClock::duration closeResolution,

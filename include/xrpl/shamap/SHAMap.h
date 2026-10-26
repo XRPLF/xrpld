@@ -741,6 +741,33 @@ private:
     SHAMapTreeNodePtr
     writeNode(NodeObjectType t, SHAMapTreeNodePtr node, node_store::Batch* deferred) const;
 
+    /**
+     * Add `node`, serialized, to `deferred` as an object of type `t`.
+     */
+    static void
+    deferNode(NodeObjectType t, SHAMapTreeNode const& node, node_store::Batch& deferred);
+
+    /**
+     * A node a deferred flush hashed and stored but has not yet unshared and canonicalized, and
+     * the inner node holding it at `branch`; no parent for the top of the flushed subtree.
+     */
+    struct UncanonicalNode
+    {
+        SHAMapTreeNodePtr node;
+        SHAMapInnerNode* parent = nullptr;
+        unsigned branch = 0;
+    };
+
+    /**
+     * Unshare and canonicalize each node of `nodes` in order, under one acquisition of the
+     * TreeNodeCache lock, hooking the node the cache already held into the parent in its place;
+     * empties `nodes`. A parent must come after its children.
+     *
+     * @return The canonical node of the last entry, or null when `nodes` was empty.
+     */
+    SHAMapTreeNodePtr
+    canonicalizeBatch(std::vector<UncanonicalNode>& nodes) const;
+
     // direction in which a scan walks an inner node's branches
     enum class BelowDirection { First, Last };
 

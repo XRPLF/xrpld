@@ -18,10 +18,14 @@ class LedgerReplay;
 class SHAMap;
 
 /**
- * Wall time of the steps buildLedger runs after the transactions apply.
+ * Wall time of the steps of buildLedger.
  */
 struct BuildLedgerTimes
 {
+    /**
+     * Microseconds in the first apply pass over the consensus transactions.
+     */
+    std::int64_t pass0Us = 0;
     /**
      * Microseconds in OpenView::apply, writing the applied view into the ledger.
      */
@@ -52,7 +56,7 @@ struct BuildLedgerTimes
  *            be retried in next round.
  * @param failedTxs Populated with transactions that failed in this round
  * @param j Journal to use for logging
- * @param times When set, receives the time of the steps after the apply
+ * @param times When set, receives the time of its steps
  * @return The newly built ledger
  */
 std::shared_ptr<Ledger>

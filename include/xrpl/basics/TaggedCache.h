@@ -231,6 +231,18 @@ public:
     bool
     canonicalizeReplaceClient(key_type const& key, SharedPointerType& data);
 
+    /**
+     * Call `f` once, holding the cache lock, with a callable that acts as
+     * canonicalizeReplaceClient(key, data) without taking the lock again: one
+     * lock acquisition for many entries.
+     *
+     * @param f A callable taking the canonicalize callable,
+     *          (key_type const&, SharedPointerType&) -> bool.
+     */
+    template <class Callback>
+    void
+    canonicalizeReplaceClientBatch(Callback&& f);
+
     SharedPointerType
     fetch(key_type const& key);
 

@@ -12,14 +12,18 @@
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/consensus/ConsensusParms.h>
+#include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/ledger/ReadView.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/SecretKey.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/shamap/SHAMap.h>
+#include <xrpl/shamap/SHAMapItem.h>
 #include <xrpl/shamap/SHAMapMissingNode.h>
+#include <xrpl/shamap/SHAMapTreeNode.h>
 
 #include <algorithm>
 #include <chrono>
@@ -27,6 +31,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -201,12 +206,86 @@ class RCLConsensus_test : public beast::unit_test::Suite
         BEAST_EXPECT(!isBatchPositionTx(nullptr, store, open[0]->getTransactionID(), closing + 1));
     }
 
+    void
+    testConsensusTxsFromBatches()
+    {
+        testcase("the accepted set takes the transactions batches hold instead of parsing them");
+        jtx::Env env(*this);
+        jtx::Account const alice{"alice"};
+        jtx::Account const bob{"bob"};
+        env.fund(jtx::XRP(10'000), alice, bob);
+        env.close();
+
+        auto const seq = env.seq(alice);
+        std::vector<std::shared_ptr<STTx const>> txs;
+        txs.reserve(4);
+        for (std::uint32_t i = 0; i < 4; ++i)
+            txs.push_back(env.jt(jtx::pay(alice, bob, jtx::XRP(1)), jtx::Seq(seq + i)).stx);
+
+        // A batch this node holds carries the first two; it need not be certified.
+        auto const [authorPk, authorSk] = randomKeyPair(KeyType::Secp256k1);
+        TxBatchStore store{2};
+        auto batch = std::make_shared<TxBatch>(authorPk);
+        batch->seq = 1;
+        batch->ledgerSeq = env.current()->seq();
+        batch->txs = {txs[0], txs[1]};
+        batch->digest = txBatchDigest(
+            authorPk,
+            batch->seq,
+            batch->ledgerSeq,
+            std::vector<uint256>{txs[0]->getTransactionID(), txs[1]->getTransactionID()});
+        BEAST_EXPECT(store.add(batch, TxBatchStore::Clock::now()) == TxBatchStore::Added::New);
+
+        // The consensus set: all four, and an item that does not parse.
+        auto set = std::make_shared<SHAMap>(SHAMapType::TRANSACTION, env.app().getNodeFamily());
+        set->setUnbacked();
+        std::vector<uint256> ids;
+        for (auto const& tx : txs)
+        {
+            Serializer s;
+            tx->add(s);
+            set->addItem(
+                SHAMapNodeType::TnTransactionNm, makeShamapitem(tx->getTransactionID(), s.slice()));
+            ids.push_back(tx->getTransactionID());
+        }
+        uint256 const junk{7};
+        Serializer bad;
+        for (int i = 0; i < 8; ++i)
+            bad.add32(0xFFFF'FFFF);
+        set->addItem(SHAMapNodeType::TnTransactionNm, makeShamapitem(junk, bad.slice()));
+        ids.push_back(junk);
+
+        ParsedTxs parsed;
+        store.findTxs(ids, parsed);
+        BEAST_EXPECT(parsed.size() == 2);
+        BEAST_EXPECT(parsed.at(txs[0]->getTransactionID()) == txs[0]);
+        BEAST_EXPECT(parsed.at(txs[1]->getTransactionID()) == txs[1]);
+
+        CanonicalTXSet canonical{set->getHash().asUInt256()};
+        std::set<TxID> failed;
+        BEAST_EXPECT(addConsensusTxs(*set, parsed, canonical, failed, env.journal) == 5);
+        BEAST_EXPECT(failed == std::set<TxID>{junk});
+        BEAST_EXPECT(canonical.size() == 4);
+        BEAST_EXPECT(parsed.size() == 4);
+        for (auto const& [key, tx] : canonical)
+        {
+            auto const& id = tx->getTransactionID();
+            BEAST_EXPECT(parsed.at(id) == tx);
+            // The batch's own objects, not copies parsed from the set.
+            bool const batched =
+                id == txs[0]->getTransactionID() || id == txs[1]->getTransactionID();
+            BEAST_EXPECT((std::ranges::find(txs, tx) != txs.end()) == batched);
+            BEAST_EXPECT(std::ranges::find(ids, id) != ids.end());
+        }
+    }
+
 public:
     void
     run() override
     {
         testInitialPositionByAge();
         testInitialPositionFromBatches();
+        testConsensusTxsFromBatches();
     }
 };
 

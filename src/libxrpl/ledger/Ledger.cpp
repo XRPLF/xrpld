@@ -436,10 +436,18 @@ Ledger::deserializeTxPlusMeta(SHAMapItem const& item)
 }
 
 void
-Ledger::forEachTx(std::function<void(STTx const&)> const& f) const
+Ledger::forEachTx(std::function<void(STTx const&)> const& f, ParsedTxs const* parsed) const
 {
     for (auto const& item : txMap_)
     {
+        if (parsed != nullptr)
+        {
+            if (auto const it = parsed->find(item.key()); it != parsed->end())
+            {
+                f(*it->second);
+                continue;
+            }
+        }
         SerialIter sit(item.slice());
         SerialIter txn(sit.getSlice(sit.getVLDataLength()));
         f(STTx(txn));

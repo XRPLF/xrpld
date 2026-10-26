@@ -106,6 +106,29 @@ TEST_F(TaggedCacheTest, canonicalize_replace_client_hands_back_the_cached_object
     EXPECT_EQ(cache.getTrackSize(), 0);
 }
 
+TEST_F(TaggedCacheTest, canonicalize_replace_client_batch_acts_as_each_call)
+{
+    EXPECT_FALSE(cache.insert(3, "three"));
+    auto const cached = cache.fetch(3);
+    auto candidate = std::make_shared<Value>("three");
+    auto const added = std::make_shared<Value>("four");
+    auto fresh = added;
+
+    cache.canonicalizeReplaceClientBatch([&](auto const& canonicalize) {
+        EXPECT_TRUE(canonicalize(3, candidate));
+        EXPECT_FALSE(canonicalize(4, fresh));
+        // An entry inserted earlier in the batch is canonical for the rest of it.
+        auto again = std::make_shared<Value>("four");
+        EXPECT_TRUE(canonicalize(4, again));
+        EXPECT_EQ(again.get(), added.get());
+    });
+
+    EXPECT_EQ(candidate.get(), cached.get());
+    EXPECT_EQ(fresh.get(), added.get());
+    EXPECT_EQ(cache.fetch(4).get(), added.get());
+    EXPECT_EQ(cache.getCacheSize(), 2);
+}
+
 TEST_F(TaggedCacheTest, canonicalize_replace_client_revives_a_swept_entry)
 {
     EXPECT_FALSE(cache.insert(4, "four"));
