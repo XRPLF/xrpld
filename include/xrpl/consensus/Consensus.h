@@ -147,7 +147,9 @@ checkConsensus(
  *
  *   1. A call to `startRound` places the node in the `Open` phase.  In this
  *      phase, the node is waiting for transactions to include in its open
- *      ledger.
+ *      ledger. A round on the ledger this node just built counts as open from
+ *      when the previous round reached consensus, so its open phase overlaps
+ *      the build.
  *   2. Successive calls to `timerEntry` check if the node can close the ledger.
  *      Once the node `Close`s the open ledger, it transitions to the
  *      `Establish` phase.  In this phase, the node shares/receives peer
@@ -495,7 +497,8 @@ private:
         LedgerT::ID const& prevLedgerID,
         LedgerT const& prevLedger,
         ConsensusMode mode,
-        std::unique_ptr<std::stringstream> const& clog);
+        std::unique_ptr<std::stringstream> const& clog,
+        ClockType::time_point openedAt);
 
     // Change our view of the previous ledger
     void
@@ -652,6 +655,9 @@ private:
     // How long has this round been open
     ConsensusTimer openTime_;
 
+    // When the last round this node accepted reached consensus, and that round's previous ledger
+    std::optional<std::pair<ClockType::time_point, typename LedgerT::ID>> accepted_;
+
     NetClock::duration closeResolution_ = kLedgerDefaultTimeResolution;
 
     ConsensusParms::AvalancheState closeTimeAvalancheState_ = ConsensusParms::AvalancheState::Init;
@@ -770,7 +776,14 @@ Consensus<Adaptor>::startRound(
         }
     }
 
-    startRoundInternal(now, prevLedgerID, prevLedger, startMode, clog);
+    // A round on a ledger built on the one this node last accepted has been open since that round
+    // reached consensus, so its open phase runs while the ledger is built.
+    auto const openedAt = accepted_ && startMode != ConsensusMode::WrongLedger &&
+            prevLedger.parentID() == accepted_->second
+        ? accepted_->first
+        : clock_.now();
+    accepted_.reset();
+    startRoundInternal(now, prevLedgerID, prevLedger, startMode, clog, openedAt);
 }
 template <class Adaptor>
 void
@@ -779,7 +792,8 @@ Consensus<Adaptor>::startRoundInternal(
     LedgerT::ID const& prevLedgerID,
     LedgerT const& prevLedger,
     ConsensusMode mode,
-    std::unique_ptr<std::stringstream> const& clog)
+    std::unique_ptr<std::stringstream> const& clog,
+    ClockType::time_point openedAt)
 {
     phase_ = ConsensusPhase::Open;
     JLOG(j_.debug()) << "transitioned to ConsensusPhase::Open ";
@@ -794,7 +808,8 @@ Consensus<Adaptor>::startRoundInternal(
     convergePercent_ = 0;
     closeTimeAvalancheState_ = ConsensusParms::AvalancheState::Init;
     haveCloseTimeConsensus_ = false;
-    openTime_.reset(clock_.now());
+    openTime_.reset(openedAt);
+    openTime_.tick(clock_.now());
     currPeerPositions_.clear();
     acquired_.clear();
     rawCloseTimes_.peers.clear();
@@ -809,10 +824,10 @@ Consensus<Adaptor>::startRoundInternal(
     playbackProposals();
     CLOG(clog) << "number of peer proposals,previous proposers: " << currPeerPositions_.size()
                << ',' << prevProposers_ << ". ";
-    if (currPeerPositions_.size() > (prevProposers_ / 2))
+    // Falling behind, or open long enough already: consider closing without waiting for the timer
+    if (currPeerPositions_.size() > (prevProposers_ / 2) ||
+        openTime_.read() >= adaptor_.parms().ledgerMinOpen)
     {
-        // We may be falling behind, don't wait for the timer
-        // consider closing the ledger immediately
         CLOG(clog) << "consider closing the ledger immediately. ";
         timerEntry(now_, clog);
     }
@@ -1187,7 +1202,8 @@ Consensus<Adaptor>::handleWrongLedger(
     {
         JLOG(j_.info()) << "Have the consensus ledger " << prevLedgerID_;
         CLOG(clog) << "Have the consensus ledger " << prevLedgerID_ << ". ";
-        startRoundInternal(now_, lgrId, *newLedger, ConsensusMode::SwitchedLedger, clog);
+        startRoundInternal(
+            now_, lgrId, *newLedger, ConsensusMode::SwitchedLedger, clog, clock_.now());
     }
     else
     {
@@ -1513,6 +1529,7 @@ Consensus<Adaptor>::phaseEstablish(std::unique_ptr<std::stringstream> const& clo
         prevProposerIds_.insert(nodeId);
     prevRoundTime_ = result_->roundTime.read();
     phase_ = ConsensusPhase::Accepted;
+    accepted_.emplace(clock_.now(), previousLedger_.id());
     JLOG(j_.debug()) << "transitioned to ConsensusPhase::Accepted";
     adaptor_.onAccept(
         *result_,

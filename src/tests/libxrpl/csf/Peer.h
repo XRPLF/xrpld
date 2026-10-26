@@ -352,13 +352,17 @@ struct Peer
     double batchLoss = 0;
     // Extra delay before this peer's batch and acknowledgement messages leave it
     SimDuration batchSendDelay{0};
+    // The lowest ledger a batch sealed now names: the one after the next once a ledger reached
+    // consensus, as TxBatches::consensusReached
+    Ledger::Seq sealFloor{0};
 
     // A sealed batch: author and sequence identify it
     struct TxBatchMsg
     {
         PeerID author;
         std::uint32_t seq = 0;
-        // The ledger the author had open when it sealed the batch
+        // The ledger the author had open when it sealed the batch, or the one after the ledger it
+        // was building
         Ledger::Seq sealedIn{0};
         TxSetType txs;
     };
@@ -685,6 +689,7 @@ struct Peer
     {
         consensusLines.push_back(
             consensusPerfLine(static_cast<std::uint32_t>(prevLedger.seq()) + 1, result.stats));
+        sealFloor = prevLedger.seq() + Ledger::Seq{2};
         schedule(delays.ledgerAccept, [mode, result, prevLedger, closeResolution, this] {
             bool const proposing = mode == ConsensusMode::Proposing;
             bool const consensusFail = result.state == ConsensusState::MovedOn;
@@ -1151,7 +1156,7 @@ struct Peer
             TxBatchMsg const batch{
                 .author = id,
                 .seq = ++nextBatchSeq,
-                .sealedIn = lastClosedLedger.seq() + Ledger::Seq{1},
+                .sealedIn = std::max(lastClosedLedger.seq() + Ledger::Seq{1}, sealFloor),
                 .txs = TxSetType(batchQueue.begin(), batchQueue.end())};
             batchQueue.clear();
             auto& state = txBatches[{id, batch.seq}];

@@ -595,6 +595,8 @@ RCLConsensus::Adaptor::onAccept(
     bool const validating)
 {
     JLOG(perfJ_.info()) << consensusPerfLine(prevLedger.seq() + 1, result.stats);
+    if (auto& batches = app_.getOverlay().txBatches(); batches.enabled())
+        batches.consensusReached(prevLedger.seq() + 1);
     app_.getJobQueue().addJob(
         JtAccept,
         "AcceptLedger",
