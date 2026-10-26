@@ -352,6 +352,8 @@ struct Peer
     double batchLoss = 0;
     // Extra delay before this peer's batch and acknowledgement messages leave it
     SimDuration batchSendDelay{0};
+    // Time from a batch's arrival to this peer holding it, as the check job waits under load
+    SimDuration batchCheckDelay{0};
 
     // A sealed batch: author and sequence identify it
     struct TxBatchMsg
@@ -366,6 +368,10 @@ struct Peer
     struct TxBatchState
     {
         std::optional<TxBatchMsg> batch;
+        // A copy arrived and waits batchCheckDelay to be held
+        bool checking = false;
+        // The sealing ledger named by the first acknowledgement or copy
+        std::optional<Ledger::Seq> sealedIn;
         std::set<PeerID> acks;
         std::vector<PeerID> sources;
         std::optional<SimTime> asked;
@@ -1142,6 +1148,21 @@ struct Peer
         });
     }
 
+    // Whether a certified batch sealed before the ledger after `prevLedger` opened, recent enough
+    // to enter its position, is neither held nor stale here
+    [[nodiscard]] bool
+    positionPending(Ledger const& prevLedger) const
+    {
+        if (!batchMode)
+            return false;
+        auto const closing = prevLedger.seq() + Ledger::Seq{1};
+        return std::ranges::any_of(txBatches, [&](auto const& entry) {
+            auto const& b = entry.second;
+            return !b.batch && b.sealedIn && *b.sealedIn < closing &&
+                *b.sealedIn + Ledger::Seq{5} >= lastClosedLedger.seq() && certified(b);
+        });
+    }
+
     // Seals the queued transactions, then asks again for certified batches still missing
     void
     batchTick()
@@ -1167,7 +1188,7 @@ struct Peer
         auto const now = scheduler.now();
         for (auto& [key, b] : txBatches)
         {
-            if (b.batch || !certified(b) || b.sources.empty() ||
+            if (b.batch || b.checking || !certified(b) || b.sources.empty() ||
                 (b.asked && now - *b.asked < batchFetchRetry))
                 continue;
             askBatch(key, b, b.sources[b.askCount++ % b.sources.size()]);
@@ -1196,9 +1217,27 @@ struct Peer
         }
     }
 
-    // Holds a batch, counts its author's acknowledgement and acknowledges it to its linked peers
+    // Takes the first copy of a batch and holds it after batchCheckDelay; later copies are dropped
     bool
     receiveBatch(TxBatchMsg const& batch, PeerID from)
+    {
+        auto& b = txBatches[{batch.author, batch.seq}];
+        if (b.batch || b.checking)
+            return false;
+        b.sealedIn = batch.sealedIn;
+        if (batchCheckDelay == SimDuration{})
+            return holdBatch(batch, from);
+        b.checking = true;
+        scheduler.in(batchCheckDelay, [this, batch, from] {
+            txBatches[{batch.author, batch.seq}].checking = false;
+            holdBatch(batch, from);
+        });
+        return true;
+    }
+
+    // Holds a batch, counts its author's acknowledgement and acknowledges it to its linked peers
+    bool
+    holdBatch(TxBatchMsg const& batch, PeerID from)
     {
         // A batch sealed too long before the last closed ledger is stale, as TxBatchStore::add
         if (batch.sealedIn + Ledger::Seq{5} < lastClosedLedger.seq())
@@ -1219,21 +1258,30 @@ struct Peer
         for (auto const link : net.links(this))
         {
             sendBatchMessage(
-                link.target, [to = link.target, key = std::pair{batch.author, batch.seq}, by = id] {
-                    to->receiveAck(key, by);
-                });
+                link.target,
+                [to = link.target,
+                 key = std::pair{batch.author, batch.seq},
+                 by = id,
+                 sealedIn = batch.sealedIn] { to->receiveAck(key, by, sealedIn); });
         }
+        // A close may be waiting for this batch, as NetworkOPs::batchHeld
+        if (consensus.phase() == ConsensusPhase::Open)
+            scheduleCheck();
         return true;
     }
 
+    // An acknowledgement names the batch's sealing ledger; a certified batch with no copy here is
+    // asked for at once from the acknowledger
     void
-    receiveAck(std::pair<PeerID, std::uint32_t> const& key, PeerID by)
+    receiveAck(std::pair<PeerID, std::uint32_t> const& key, PeerID by, Ledger::Seq sealedIn)
     {
         auto& b = txBatches[key];
         b.acks.insert(by);
+        if (!b.sealedIn)
+            b.sealedIn = sealedIn;
         if (std::ranges::find(b.sources, by) == b.sources.end())
             b.sources.push_back(by);
-        if (!b.batch && certified(b) && !b.asked)
+        if (!b.batch && !b.checking && certified(b) && !b.asked)
             askBatch(key, b, by);
     }
 

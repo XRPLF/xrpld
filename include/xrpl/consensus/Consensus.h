@@ -270,6 +270,11 @@ checkConsensus(
  *     // until the late avalanche state
  *     bool mustInclude(Ledger const & prevLedger, Tx const & tx) const;
  *
+ *     // Whether the initial position for the ledger after prevLedger still
+ *     // lacks input this node expects to hold shortly; the close waits for it
+ *     // up to ledgerMaxCloseWait
+ *     bool positionPending(Ledger const & prevLedger) const;
+ *
  *     // Number of proposers that have validated the given ledger
  *     std::size_t proposersValidated(Ledger::ID const & prevLedger) const;
  *
@@ -652,6 +657,12 @@ private:
     // How long has this round been open
     ConsensusTimer openTime_;
 
+    // Whether this round's close may wait for input its position lacks
+    bool closeMayWait_ = false;
+
+    // When the close first waited for input its position lacked
+    std::optional<ClockType::time_point> closeWaitStart_;
+
     NetClock::duration closeResolution_ = kLedgerDefaultTimeResolution;
 
     ConsensusParms::AvalancheState closeTimeAvalancheState_ = ConsensusParms::AvalancheState::Init;
@@ -795,6 +806,7 @@ Consensus<Adaptor>::startRoundInternal(
     closeTimeAvalancheState_ = ConsensusParms::AvalancheState::Init;
     haveCloseTimeConsensus_ = false;
     openTime_.reset(clock_.now());
+    closeWaitStart_.reset();
     currPeerPositions_.clear();
     acquired_.clear();
     rawCloseTimes_.peers.clear();
@@ -809,7 +821,10 @@ Consensus<Adaptor>::startRoundInternal(
     playbackProposals();
     CLOG(clog) << "number of peer proposals,previous proposers: " << currPeerPositions_.size()
                << ',' << prevProposers_ << ". ";
-    if (currPeerPositions_.size() > (prevProposers_ / 2))
+    // A round that starts behind most proposers closes without waiting; the proposers wait for
+    // its position, and it adopts what it lacks once held.
+    closeMayWait_ = currPeerPositions_.size() <= (prevProposers_ / 2);
+    if (!closeMayWait_)
     {
         // We may be falling behind, don't wait for the timer
         // consider closing the ledger immediately
@@ -1309,6 +1324,18 @@ Consensus<Adaptor>::phaseOpen(std::unique_ptr<std::stringstream> const& clog)
             j_,
             clog))
     {
+        // The close waits a bounded time for input its position lacks.
+        auto const now = clock_.now();
+        if (closeMayWait_ && adaptor_.positionPending(previousLedger_))
+        {
+            if (!closeWaitStart_)
+                closeWaitStart_ = now;
+            if (now - *closeWaitStart_ < adaptor_.parms().ledgerMaxCloseWait)
+            {
+                CLOG(clog) << "close waits for position input. ";
+                return;
+            }
+        }
         CLOG(clog) << "closing ledger. ";
         closeLedger(clog);
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access) closeLedger sets result_
@@ -1545,6 +1572,11 @@ Consensus<Adaptor>::closeLedger(std::unique_ptr<std::stringstream> const& clog)
     result_.emplace(adaptor_.onClose(previousLedger_, now_, mode_.get()));
     result_->roundTime.reset(clock_.now());
     result_->stats.openTime = openTime_.read();
+    if (closeWaitStart_)
+    {
+        result_->stats.closeWait =
+            std::chrono::duration_cast<std::chrono::milliseconds>(clock_.now() - *closeWaitStart_);
+    }
     // Share the newly created transaction set if we haven't already
     // received it from a peer
     if (acquired_.emplace(result_->txns.id(), result_->txns).second)

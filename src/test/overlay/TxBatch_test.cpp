@@ -24,6 +24,7 @@
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/config/Constants.h>
 #include <xrpl/core/HashRouter.h>
+#include <xrpl/core/Job.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/json/to_string.h>
@@ -48,6 +49,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -135,13 +137,15 @@ class TxBatch_test : public beast::unit_test::Suite
     }
 
     static std::shared_ptr<protocol::TMBatchAck>
-    makeAck(KeyPair const& validator, uint256 const& digest)
+    makeAck(KeyPair const& validator, uint256 const& digest, LedgerIndex ledgerSeq)
     {
-        auto const sig = signDigest(validator.pk, validator.sk, txBatchAckDigest(digest));
+        auto const sig =
+            signDigest(validator.pk, validator.sk, txBatchAckDigest(digest, ledgerSeq));
         auto m = std::make_shared<protocol::TMBatchAck>();
         m->set_digest(digest.data(), digest.size());
         m->set_validatorkey(validator.pk.data(), validator.pk.size());
         m->set_signature(sig.data(), sig.size());
+        m->set_ledgerseq(ledgerSeq);
         return m;
     }
 
@@ -250,7 +254,8 @@ class TxBatch_test : public beast::unit_test::Suite
         BEAST_EXPECT(d != txBatchDigest(a.pk, 8, 10, ids));
         BEAST_EXPECT(d != txBatchDigest(a.pk, 7, 11, ids));
         BEAST_EXPECT(d != txBatchDigest(a.pk, 7, 10, swapped));
-        BEAST_EXPECT(txBatchAckDigest(d) != d);
+        BEAST_EXPECT(txBatchAckDigest(d, 10) != d);
+        BEAST_EXPECT(txBatchAckDigest(d, 10) != txBatchAckDigest(d, 11));
     }
 
     void
@@ -267,20 +272,20 @@ class TxBatch_test : public beast::unit_test::Suite
         BEAST_EXPECT(store.add(batch, now) == TxBatchStore::Added::New);
         BEAST_EXPECT(store.held(batch->digest));
         // The author's own acknowledgement counts once.
-        BEAST_EXPECT(!store.addAck(batch->digest, author.pk, std::nullopt, now));
-        BEAST_EXPECT(!store.addAck(batch->digest, author.pk, 4, now));
+        BEAST_EXPECT(!store.addAck(batch->digest, author.pk, std::nullopt, now, batch->ledgerSeq));
+        BEAST_EXPECT(!store.addAck(batch->digest, author.pk, 4, now, batch->ledgerSeq));
         BEAST_EXPECT(!store.certified(batch->digest));
-        BEAST_EXPECT(store.addAck(batch->digest, v2.pk, 4, now));
+        BEAST_EXPECT(store.addAck(batch->digest, v2.pk, 4, now, batch->ledgerSeq));
         BEAST_EXPECT(store.certified(batch->digest));
         // Further acknowledgements do not certify it again.
-        BEAST_EXPECT(!store.addAck(batch->digest, v3.pk, 5, now));
+        BEAST_EXPECT(!store.addAck(batch->digest, v3.pk, 5, now, batch->ledgerSeq));
         BEAST_EXPECT(store.add(batch, now) == TxBatchStore::Added::Duplicate);
 
         TxBatchStore three{3};
         three.add(batch, now);
-        BEAST_EXPECT(!three.addAck(batch->digest, author.pk, std::nullopt, now));
-        BEAST_EXPECT(!three.addAck(batch->digest, v2.pk, 1, now));
-        BEAST_EXPECT(three.addAck(batch->digest, v3.pk, 2, now));
+        BEAST_EXPECT(!three.addAck(batch->digest, author.pk, std::nullopt, now, batch->ledgerSeq));
+        BEAST_EXPECT(!three.addAck(batch->digest, v2.pk, 1, now, batch->ledgerSeq));
+        BEAST_EXPECT(three.addAck(batch->digest, v3.pk, 2, now, batch->ledgerSeq));
     }
 
     void
@@ -305,9 +310,9 @@ class TxBatch_test : public beast::unit_test::Suite
         auto const now = Clock::now();
         TxBatchStore store{2};
         auto const batch = makeStoreBatch(author, 1, 5, {});
-        BEAST_EXPECT(!store.addAck(batch->digest, author.pk, 11, now));
+        BEAST_EXPECT(!store.addAck(batch->digest, author.pk, 11, now, batch->ledgerSeq));
         BEAST_EXPECT(store.toFetch(now, 250ms).empty());
-        BEAST_EXPECT(store.addAck(batch->digest, v2.pk, 12, now));
+        BEAST_EXPECT(store.addAck(batch->digest, v2.pk, 12, now, batch->ledgerSeq));
         BEAST_EXPECT(store.certified(batch->digest));
         BEAST_EXPECT(!store.held(batch->digest));
         auto const ask = store.toFetch(now, 250ms);
@@ -339,7 +344,7 @@ class TxBatch_test : public beast::unit_test::Suite
         for (auto const& b : {mine, theirs})
         {
             store.add(b, now);
-            store.addAck(b->digest, PublicKey{b->author}, std::nullopt, now);
+            store.addAck(b->digest, PublicKey{b->author}, std::nullopt, now, b->ledgerSeq);
         }
         BEAST_EXPECT(store.uncertified(author.pk, now + 100ms, 250ms).empty());
         auto due = store.uncertified(author.pk, now + 300ms, 250ms);
@@ -348,7 +353,7 @@ class TxBatch_test : public beast::unit_test::Suite
         // Not again until another retry interval passes.
         BEAST_EXPECT(store.uncertified(author.pk, now + 400ms, 250ms).empty());
         BEAST_EXPECT(store.uncertified(author.pk, now + 600ms, 250ms).size() == 1);
-        store.addAck(mine->digest, v2.pk, 3, now);
+        store.addAck(mine->digest, v2.pk, 3, now, mine->ledgerSeq);
         BEAST_EXPECT(store.uncertified(author.pk, now + 2s, 250ms).empty());
     }
 
@@ -370,10 +375,10 @@ class TxBatch_test : public beast::unit_test::Suite
         for (auto const& b : {early, late, uncertified, repeat})
         {
             store.add(b, now);
-            store.addAck(b->digest, author.pk, std::nullopt, now);
+            store.addAck(b->digest, author.pk, std::nullopt, now, b->ledgerSeq);
         }
         for (auto const& b : {early, late, repeat})
-            store.addAck(b->digest, v2.pk, 1, now);
+            store.addAck(b->digest, v2.pk, 1, now, b->ledgerSeq);
 
         auto collect = [&](LedgerIndex closing) {
             std::vector<uint256> ids;
@@ -432,15 +437,15 @@ class TxBatch_test : public beast::unit_test::Suite
         for (auto const& b : {early, late, uncertified, excluding})
         {
             store.add(b, now);
-            store.addAck(b->digest, author.pk, std::nullopt, now);
+            store.addAck(b->digest, author.pk, std::nullopt, now, b->ledgerSeq);
         }
         for (auto const& b : {early, late})
-            store.addAck(b->digest, v2.pk, 1, now);
-        store.addAck(excluding->digest, v2.pk, 1, now);
+            store.addAck(b->digest, v2.pk, 1, now, b->ledgerSeq);
+        store.addAck(excluding->digest, v2.pk, 1, now, excluding->ledgerSeq);
         // Certified but not held.
         auto const unheld = makeStoreBatch(v2, 1, 5, {txs[5]});
         store.addAck(unheld->digest, author.pk, 1, now, 5);
-        store.addAck(unheld->digest, v2.pk, 1, now);
+        store.addAck(unheld->digest, v2.pk, 1, now, unheld->ledgerSeq);
 
         // Held, certified, sealed before the closing ledger opened and unresolved.
         BEAST_EXPECT(store.positionTx(id(0), 6));
@@ -459,8 +464,8 @@ class TxBatch_test : public beast::unit_test::Suite
         // A second batch carrying a transaction qualifies it on its own.
         auto const repeat = makeStoreBatch(v2, 2, 4, {txs[2]});
         store.add(repeat, now);
-        store.addAck(repeat->digest, author.pk, 1, now);
-        store.addAck(repeat->digest, v2.pk, 1, now);
+        store.addAck(repeat->digest, author.pk, 1, now, repeat->ledgerSeq);
+        store.addAck(repeat->digest, v2.pk, 1, now, repeat->ledgerSeq);
         BEAST_EXPECT(store.positionTx(id(2), 6));
 
         // Resolved by a built ledger.
@@ -478,48 +483,100 @@ class TxBatch_test : public beast::unit_test::Suite
     void
     testUnheldCount()
     {
-        testcase("Certified batches not held count by their sealing ledger");
+        testcase("Certified batches not held count by the sealing ledger their acks name");
+        using namespace std::chrono_literals;
         auto const author = makeKeys();
         auto const v2 = makeKeys();
+        auto const v3 = makeKeys();
         auto const now = Clock::now();
         Env env{*this, envconfig()};
-        auto const txs = payments(env, 5);
+        auto const txs = payments(env, 6);
         TxBatchStore store{2};
-        auto const certify = [&](std::shared_ptr<TxBatch const> const& b,
-                                 std::optional<LedgerIndex> sealedIn) {
-            store.addAck(b->digest, author.pk, 1, now, sealedIn);
-            store.addAck(b->digest, v2.pk, 2, now);
+        auto const certify = [&](std::shared_ptr<TxBatch const> const& b, LedgerIndex sealedIn) {
+            store.addAck(b->digest, v2.pk, 2, now, sealedIn);
+            store.addAck(b->digest, v3.pk, 3, now, sealedIn);
         };
         auto const eligible = makeStoreBatch(author, 1, 5, {txs[0]});
         certify(eligible, 5);
         auto const later = makeStoreBatch(author, 2, 6, {txs[1]});
         certify(later, 6);
-        // Known only from acknowledgements.
-        auto const unknown = makeStoreBatch(author, 3, 5, {txs[2]});
-        certify(unknown, std::nullopt);
         // Held, rejected, or not certified: not counted.
-        auto const held = makeStoreBatch(author, 4, 5, {txs[3]});
+        auto const held = makeStoreBatch(author, 3, 5, {txs[2]});
         certify(held, 5);
         store.add(held, now);
-        auto const rejected = makeStoreBatch(author, 5, 5, {txs[4]});
+        auto const rejected = makeStoreBatch(author, 4, 5, {txs[3]});
         certify(rejected, 5);
         store.reject(rejected->digest, now);
         auto const single = makeStoreBatch(v2, 1, 5, {txs[4]});
         store.addAck(single->digest, v2.pk, 2, now, 5);
 
-        auto u = store.unheld(6);
-        BEAST_EXPECT(u.eligible == 1);
-        BEAST_EXPECT(u.unknownSeal == 1);
-        u = store.unheld(7);
-        BEAST_EXPECT(u.eligible == 2);
-        BEAST_EXPECT(u.unknownSeal == 1);
-        u = store.unheld(5);
-        BEAST_EXPECT(u.eligible == 0);
-        BEAST_EXPECT(u.unknownSeal == 1);
+        BEAST_EXPECT(store.unheld(5) == 0);
+        BEAST_EXPECT(store.unheld(6) == 1);
+        BEAST_EXPECT(store.unheld(7) == 2);
+
+        // A copy being checked still counts until it is held.
+        auto const checking = makeStoreBatch(author, 5, 5, {txs[5]});
+        BEAST_EXPECT(!store.arrived(checking->digest, author.pk, 1, now, 5));
+        BEAST_EXPECT(store.addAck(checking->digest, v2.pk, 2, now, 5));
+        BEAST_EXPECT(store.unheld(6) == 2);
+        store.add(checking, now);
+        BEAST_EXPECT(store.unheld(6) == 1);
 
         // Once held, a batch leaves the count.
         store.add(eligible, now);
-        BEAST_EXPECT(store.unheld(6).eligible == 0);
+        BEAST_EXPECT(store.unheld(6) == 0);
+        BEAST_EXPECT(store.unheld(7) == 1);
+
+        // A batch too old to enter a position is not counted.
+        store.resolve(6 + kTxBatchHoldLedgers + 1, {}, now);
+        BEAST_EXPECT(store.unheld(6 + kTxBatchHoldLedgers + 2) == 0);
+    }
+
+    void
+    testSealLedgerFromAuthor()
+    {
+        testcase("The author's signed sealing ledger replaces the one acknowledgements named");
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        auto const v3 = makeKeys();
+        auto const now = Clock::now();
+        TxBatchStore store{2};
+        uint256 const digest{7};
+        // The first acknowledgement's sealing ledger stands against later ones.
+        store.addAck(digest, v2.pk, 2, now, 9);
+        BEAST_EXPECT(store.addAck(digest, v3.pk, 3, now, 4));
+        BEAST_EXPECT(store.unheld(10) == 1);
+        BEAST_EXPECT(store.unheld(5) == 0);
+        store.arrived(digest, author.pk, 1, now, 4);
+        BEAST_EXPECT(store.unheld(5) == 1);
+        BEAST_EXPECT(store.unheld(4) == 0);
+    }
+
+    void
+    testNoFetchWhileChecking()
+    {
+        testcase("A certified batch whose copy is being checked is not asked for");
+        using namespace std::chrono_literals;
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        auto const v3 = makeKeys();
+        auto const now = Clock::now();
+        TxBatchStore store{2};
+        uint256 const digest{11};
+        BEAST_EXPECT(!store.arrived(digest, author.pk, 1, now, 5));
+        BEAST_EXPECT(store.addAck(digest, v2.pk, 2, now, 5));
+        BEAST_EXPECT(store.certified(digest) && !store.held(digest));
+        BEAST_EXPECT(!store.ask(digest, now, 250ms));
+        BEAST_EXPECT(store.toFetch(now + 1s, 250ms).empty());
+        // A copy that fails its check is rejected, and never asked for.
+        store.reject(digest, now);
+        BEAST_EXPECT(store.toFetch(now + 2s, 250ms).empty());
+
+        // Without a copy, the certified batch is asked for.
+        uint256 const missing{12};
+        store.addAck(missing, v2.pk, 2, now, 5);
+        BEAST_EXPECT(store.addAck(missing, v3.pk, 3, now, 5));
+        BEAST_EXPECT(store.ask(missing, now, 250ms));
     }
 
     //--------------------------------------------------------------------------
@@ -643,8 +700,13 @@ class TxBatch_test : public beast::unit_test::Suite
                 BEAST_EXPECT(uint256::fromRaw(a.digest()) == digest);
                 PublicKey const signer{makeSlice(a.validatorkey())};
                 BEAST_EXPECT(signer == env.app().getValidationPublicKey());
+                // The acknowledgement names the batch's sealing ledger and signs it.
+                BEAST_EXPECT(a.ledgerseq() == m->ledgerseq());
                 BEAST_EXPECT(verifyDigest(
-                    signer, txBatchAckDigest(digest), makeSlice(a.signature()), false));
+                    signer,
+                    txBatchAckDigest(digest, a.ledgerseq()),
+                    makeSlice(a.signature()),
+                    false));
             }
         }
         BEAST_EXPECT(sentOf<protocol::TMBatchAck>(*legacy, protocol::mtBATCH_ACK).empty());
@@ -744,13 +806,13 @@ class TxBatch_test : public beast::unit_test::Suite
         auto const digest = digestOf(*m);
 
         // The author's acknowledgement alone does not certify the batch.
-        authorPeer->onMessage(makeAck(author, digest));
+        authorPeer->onMessage(makeAck(author, digest, m->ledgerseq()));
         BEAST_EXPECT(authorPeer->feeCharge() == resource::kFeeTrivialPeer);
         BEAST_EXPECT(!batches.store().certified(digest));
         BEAST_EXPECT(
             sentOf<protocol::TMGetTxBatches>(*authorPeer, protocol::mtGET_TX_BATCHES).empty());
 
-        ackPeer->onMessage(makeAck(v2, digest));
+        ackPeer->onMessage(makeAck(v2, digest, m->ledgerseq()));
         BEAST_EXPECT(batches.store().certified(digest));
         BEAST_EXPECT(!batches.store().held(digest));
         auto const asks = sentOf<protocol::TMGetTxBatches>(*ackPeer, protocol::mtGET_TX_BATCHES);
@@ -759,12 +821,23 @@ class TxBatch_test : public beast::unit_test::Suite
 
         // A forged acknowledgement is charged and not counted.
         auto const forger = makeKeys();
-        auto forged = makeAck(v2, digest);
-        auto const badSig = signDigest(forger.pk, forger.sk, txBatchAckDigest(digest));
+        auto forged = makeAck(v2, digest, m->ledgerseq());
+        auto const badSig =
+            signDigest(forger.pk, forger.sk, txBatchAckDigest(digest, m->ledgerseq()));
         forged->set_signature(badSig.data(), badSig.size());
         auto const third = makeBatchPeer(env);
         third->onMessage(forged);
         BEAST_EXPECT(third->feeCharge() == resource::kFeeInvalidSignature);
+        // So is one naming another sealing ledger than the one its validator signed.
+        auto moved = makeAck(v2, digest, m->ledgerseq());
+        moved->set_ledgerseq(m->ledgerseq() + 1);
+        auto const fourth = makeBatchPeer(env);
+        fourth->onMessage(moved);
+        BEAST_EXPECT(fourth->feeCharge() == resource::kFeeInvalidSignature);
+
+        // Known only from acknowledgements, the batch counts by the sealing ledger they name.
+        BEAST_EXPECT(batches.store().unheld(m->ledgerseq() + 1) == 1);
+        BEAST_EXPECT(batches.store().unheld(m->ledgerseq()) == 0);
 
         // The reply is held; a node that is not a validator does not acknowledge.
         m->set_fetched(true);
@@ -772,10 +845,56 @@ class TxBatch_test : public beast::unit_test::Suite
         env.app().getJobQueue().rendezvous();
         BEAST_EXPECT(ackPeer->feeCharge() == resource::kFeeTrivialPeer);
         BEAST_EXPECT(batches.store().held(digest));
+        BEAST_EXPECT(batches.store().unheld(m->ledgerseq() + 1) == 0);
         BEAST_EXPECT(sentOf<protocol::TMBatchAck>(*ackPeer, protocol::mtBATCH_ACK).empty());
         // A fetched reply teaches no author peer, so routing still reaches every batch peer.
         auto const routed = batches.route(*txs[1], {authorPeer, ackPeer});
         BEAST_EXPECT(routed.size() == 2);
+    }
+
+    void
+    testNoFetchWhileCheckQueued()
+    {
+        testcase("An acknowledgement does not ask for a batch whose copy waits for its check");
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        auto cfg = batchConfig(false, {author.pk, v2.pk});
+        cfg->workers = 1;
+        Env env{*this, std::move(cfg)};
+        auto const txs = payments(env, 1);
+        auto& batches = env.app().getOverlay().txBatches();
+        auto const authorPeer = makeBatchPeer(env);
+        auto const ackPeer = makeBatchPeer(env);
+        auto const m = makeWireBatch(author, 1, env.current()->seq(), {serialized(*txs[0])});
+        auto const digest = digestOf(*m);
+
+        // The only worker is busy, so the batch's check waits in the job queue.
+        std::promise<void> release;
+        std::promise<void> started;
+        env.app().getJobQueue().addJob(
+            JtAdmin, "BusyWorker", [busy = release.get_future().share(), &started] {
+                started.set_value();
+                busy.wait();
+            });
+        started.get_future().wait();
+        authorPeer->onMessage(m);
+        ackPeer->onMessage(makeAck(v2, digest, m->ledgerseq()));
+        BEAST_EXPECT(batches.store().certified(digest));
+        BEAST_EXPECT(!batches.store().held(digest));
+        BEAST_EXPECT(batches.store().unheld(m->ledgerseq() + 1) == 1);
+        BEAST_EXPECT(
+            sentOf<protocol::TMGetTxBatches>(*ackPeer, protocol::mtGET_TX_BATCHES).empty());
+
+        release.set_value();
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(batches.store().held(digest));
+        BEAST_EXPECT(batches.store().unheld(m->ledgerseq() + 1) == 0);
+        batches.tick();
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(
+            sentOf<protocol::TMGetTxBatches>(*ackPeer, protocol::mtGET_TX_BATCHES).empty());
+        BEAST_EXPECT(
+            sentOf<protocol::TMGetTxBatches>(*authorPeer, protocol::mtGET_TX_BATCHES).empty());
     }
 
     void
@@ -796,8 +915,8 @@ class TxBatch_test : public beast::unit_test::Suite
         {
             uint256 const digest{1000 + i};
             missing.insert(digest);
-            batches.store().addAck(digest, author.pk, peerA->id(), now);
-            batches.store().addAck(digest, v2.pk, peerB->id(), now);
+            batches.store().addAck(digest, author.pk, peerA->id(), now, env.current()->seq());
+            batches.store().addAck(digest, v2.pk, peerB->id(), now, env.current()->seq());
             BEAST_EXPECT(batches.store().certified(digest));
         }
 
@@ -883,8 +1002,8 @@ class TxBatch_test : public beast::unit_test::Suite
         for (auto const& m : {stale, broken})
         {
             auto const digest = digestOf(*m);
-            peer->onMessage(makeAck(author, digest));
-            peer->onMessage(makeAck(v2, digest));
+            peer->onMessage(makeAck(author, digest, m->ledgerseq()));
+            peer->onMessage(makeAck(v2, digest, m->ledgerseq()));
             BEAST_EXPECT(store.certified(digest));
             m->set_fetched(true);
             peer->onMessage(m);
@@ -921,8 +1040,8 @@ class TxBatch_test : public beast::unit_test::Suite
         auto const second = makeWireBatch(author, 1, seq, {serialized(*txs[1])});
         auto const digest = digestOf(*second);
         auto const responder = makeBatchPeer(env);
-        responder->onMessage(makeAck(author, digest));
-        responder->onMessage(makeAck(v2, digest));
+        responder->onMessage(makeAck(author, digest, second->ledgerseq()));
+        responder->onMessage(makeAck(v2, digest, second->ledgerseq()));
         BEAST_EXPECT(
             sentOf<protocol::TMGetTxBatches>(*responder, protocol::mtGET_TX_BATCHES).size() == 1);
         second->set_fetched(true);
@@ -1367,11 +1486,14 @@ public:
         testPositionTxs();
         testPositionTxLookup();
         testUnheldCount();
+        testSealLedgerFromAuthor();
+        testNoFetchWhileChecking();
         testConfig();
         testSealing();
         testAckOnReceive();
         testRejected();
         testFetchOnMiss();
+        testNoFetchWhileCheckQueued();
         testFetchChunks();
         testServeFetch();
         testRejectedNotFetched();

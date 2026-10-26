@@ -203,6 +203,13 @@ public:
     virtual void
     mapComplete(std::shared_ptr<SHAMap> const& map, bool fromAcquire) = 0;
 
+    /**
+     * This node now holds a transaction batch; an open ledger whose close waits for one is
+     * checked again.
+     */
+    virtual void
+    batchHeld() = 0;
+
     // network state machine
     virtual bool
     beginConsensus(UInt256 const& netLCL, std::unique_ptr<std::stringstream> const& clog) = 0;

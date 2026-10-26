@@ -529,6 +529,9 @@ public:
     void
     mapComplete(std::shared_ptr<SHAMap> const& map, bool fromAcquire) override;
 
+    void
+    batchHeld() override;
+
     // Network state machine.
 
     // Used for the "jump" case.
@@ -2747,6 +2750,13 @@ NetworkOPsImp::mapComplete(std::shared_ptr<SHAMap> const& map, bool fromAcquire)
         consensus_.gotTxSet(registry_.get().getTimeKeeper().closeTime(), RCLTxSet{map});
         scheduleConsensusCheck();
     }
+}
+
+void
+NetworkOPsImp::batchHeld()
+{
+    if (consensus_.phase() == ConsensusPhase::Open)
+        scheduleConsensusCheck();
 }
 
 void

@@ -40,10 +40,11 @@ txBatchDigest(
     std::span<uint256 const> txIds);
 
 /**
- * The digest a validator signs to acknowledge that it holds the batch `batchDigest`.
+ * The digest a validator signs to acknowledge that it holds the batch `batchDigest`, sealed in
+ * ledger `ledgerSeq`.
  */
 uint256
-txBatchAckDigest(uint256 const& batchDigest);
+txBatchAckDigest(uint256 const& batchDigest, LedgerIndex ledgerSeq);
 
 /**
  * Transactions one validator admitted, sealed and signed as one batch.
@@ -121,8 +122,9 @@ public:
     add(std::shared_ptr<TxBatch const> batch, Clock::time_point now);
 
     /**
-     * Record that `validator` (a master key) holds `digest`, as told by peer `from`; `sealedIn` is
-     * the sealing ledger named by the author's signed batch, when this node has seen it.
+     * Record that `validator` (a master key) holds `digest`, sealed in ledger `sealedIn`, as told
+     * by peer `from`. The first sealing ledger named stands until the author's signed batch
+     * arrives.
      *
      * @return true when this acknowledgement certified the batch
      */
@@ -132,7 +134,22 @@ public:
         PublicKey const& validator,
         std::optional<PeerId> from,
         Clock::time_point now,
-        std::optional<LedgerIndex> sealedIn = std::nullopt);
+        LedgerIndex sealedIn);
+
+    /**
+     * Record that a copy of `digest`, signed by `author` (a master key) as sealed in `sealedIn`,
+     * arrived from peer `from` and waits for its transactions' check: the signature counts as the
+     * author's acknowledgement, and the batch is not asked for while the check runs.
+     *
+     * @return true when this certified the batch
+     */
+    bool
+    arrived(
+        uint256 const& digest,
+        PublicKey const& author,
+        PeerId from,
+        Clock::time_point now,
+        LedgerIndex sealedIn);
 
     [[nodiscard]] bool
     held(uint256 const& digest) const;
@@ -150,16 +167,16 @@ public:
     reject(uint256 const& digest, Clock::time_point now);
 
     /**
-     * Certified batches this node does not hold, has not rejected and has not asked for within
-     * `retry`, each with the peers that told it of the batch; each returned batch is marked asked
-     * at `now`.
+     * Certified batches this node does not hold, has not rejected, is not checking and has not
+     * asked for within `retry`, each with the peers that told it of the batch; each returned batch
+     * is marked asked at `now`.
      */
     std::vector<std::pair<uint256, std::vector<PeerId>>>
     toFetch(Clock::time_point now, Clock::duration retry);
 
     /**
-     * Whether to ask for `digest` now: certified, not held, not rejected and not asked within
-     * `retry`; if so it is marked asked at `now`.
+     * Whether to ask for `digest` now: certified, not held, not rejected, not being checked and
+     * not asked within `retry`; if so it is marked asked at `now`.
      */
     bool
     ask(uint256 const& digest, Clock::time_point now, Clock::duration retry);
@@ -193,21 +210,10 @@ public:
     positionTx(uint256 const& txId, LedgerIndex closingSeq) const;
 
     /**
-     * Certified batches this node does not hold and has not rejected.
+     * @return the certified batches sealed before ledger `closingSeq` opened, recent enough to
+     *         enter its position, that this node neither holds nor rejected
      */
-    struct Unheld
-    {
-        /**
-         * Sealed before ledger `closingSeq` opened, by the author's signed batch.
-         */
-        std::size_t eligible = 0;
-        /**
-         * Known only from acknowledgements, so their sealing ledger is unknown.
-         */
-        std::size_t unknownSeal = 0;
-    };
-
-    [[nodiscard]] Unheld
+    [[nodiscard]] std::size_t
     unheld(LedgerIndex closingSeq) const;
 
     /**
@@ -244,14 +250,23 @@ private:
         std::vector<PeerId> sources;
         Clock::time_point created;
         std::optional<Clock::time_point> asked;
-        // The sealing ledger the author's signed batch names, once seen.
+        // The sealing ledger the first acknowledgement named, then the author's signed batch.
         std::optional<LedgerIndex> sealedIn;
         bool certified = false;
         bool rejected = false;
+        // A copy arrived and its check has not finished.
+        bool checking = false;
     };
 
     bool
     certifiedLocked(Entry const& e) const;
+
+    bool
+    addAckLocked(
+        Entry& e,
+        PublicKey const& validator,
+        std::optional<PeerId> from,
+        LedgerIndex sealedIn) const;
 
     mutable std::mutex mutex_;
     std::size_t certifyAcks_;

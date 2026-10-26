@@ -592,8 +592,7 @@ class PerfJournal_test : public beast::unit_test::Suite
                  "young_deferred",
                  "pos_batch",
                  "pos_fallback",
-                 "unheld_eligible",
-                 "unheld_unknown"}));
+                 "unheld_eligible"}));
             BEAST_EXPECT(fl.at("seq") == seq);
             BEAST_EXPECT(fl.at("txs") == "3");
             // Standalone closes take every open transaction.
@@ -848,26 +847,24 @@ class PerfJournal_test : public beast::unit_test::Suite
         auto const [bPk, bSk] = randomKeyPair(KeyType::Secp256k1);
         auto const now = TxBatchStore::Clock::now();
         auto const lastClosed = env->closed()->seq();
-        auto const certify = [&](std::uint32_t d, std::optional<LedgerIndex> sealedIn) {
+        auto const certify = [&](std::uint32_t d, LedgerIndex sealedIn) {
             store.addAck(uint256{d}, aPk, 1, now, sealedIn);
-            store.addAck(uint256{d}, bPk, 2, now);
+            store.addAck(uint256{d}, bPk, 2, now, sealedIn);
         };
         // Sealed while the last closed ledger was open: eligible for the closing ledger.
         certify(1, lastClosed);
         certify(2, lastClosed);
         // Sealed in the closing ledger itself.
         certify(3, lastClosed + 1);
-        // Known only from acknowledgements.
-        certify(4, std::nullopt);
 
         clearLines();
         env->close();
         auto const closes = events("close");
         if (BEAST_EXPECT(closes.size() == 1) &&
-            BEAST_EXPECT(hasCounts(closes.front(), {"unheld_eligible", "unheld_unknown"})))
+            BEAST_EXPECT(hasCounts(closes.front(), {"unheld_eligible"})))
         {
             BEAST_EXPECT(closes.front().at("unheld_eligible") == "2");
-            BEAST_EXPECT(closes.front().at("unheld_unknown") == "1");
+            BEAST_EXPECT(!closes.front().contains("unheld_unknown"));
         }
 
         // A server without the feature counts none.
@@ -876,10 +873,9 @@ class PerfJournal_test : public beast::unit_test::Suite
         plain->close();
         auto const plainCloses = events("close");
         if (BEAST_EXPECT(plainCloses.size() == 1) &&
-            BEAST_EXPECT(hasCounts(plainCloses.front(), {"unheld_eligible", "unheld_unknown"})))
+            BEAST_EXPECT(hasCounts(plainCloses.front(), {"unheld_eligible"})))
         {
             BEAST_EXPECT(plainCloses.front().at("unheld_eligible") == "0");
-            BEAST_EXPECT(plainCloses.front().at("unheld_unknown") == "0");
         }
     }
 

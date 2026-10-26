@@ -395,6 +395,13 @@ RCLConsensus::Adaptor::mustInclude(RCLCxLedger const& prevLedger, RCLCxTx const&
     return isBatchPositionTx(open.get(), batches.store(), tx.id(), prevLedger.seq() + 1);
 }
 
+bool
+RCLConsensus::Adaptor::positionPending(RCLCxLedger const& prevLedger) const
+{
+    return positionFromBatches() &&
+        app_.getOverlay().txBatches().store().unheld(prevLedger.seq() + 1) != 0;
+}
+
 std::size_t
 addConsensusTxs(
     SHAMap const& set,
@@ -522,8 +529,7 @@ RCLConsensus::Adaptor::onClose(
         auto const closeResolution = getNextLedgerTimeResolution(
             ledger.closeTimeResolution(), ledger.closeAgree(), ledger.seq() + 1);
         // Certified batches peers may propose that this node does not hold yet.
-        auto const unheld =
-            batches.enabled() ? batches.store().unheld(ledger.seq() + 1) : TxBatchStore::Unheld{};
+        auto const unheld = batches.enabled() ? batches.store().unheld(ledger.seq() + 1) : 0;
         JLOG(perfJ_.info()) << "close seq=" << ledger.seq() + 1 << " close_ms="
                             << std::chrono::duration_cast<std::chrono::milliseconds>(
                                    closeWall.time_since_epoch())
@@ -533,8 +539,7 @@ RCLConsensus::Adaptor::onClose(
                             << " young_deferred=" << youngDeferred
                             << " pos_batch=" << positionBatched
                             << " pos_fallback=" << positionFallback
-                            << " unheld_eligible=" << unheld.eligible
-                            << " unheld_unknown=" << unheld.unknownSeal;
+                            << " unheld_eligible=" << unheld;
     }
 
     // The peer transaction receive totals since the previous close; taking them resets them.

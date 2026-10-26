@@ -240,7 +240,7 @@ TxBatches::onBatch(std::shared_ptr<Peer> const& peer, std::shared_ptr<protocol::
         authorPeers_[*master] = peer->id();
     }
     // The author's signature shows it holds the batch and covers its sealing ledger.
-    if (store_.addAck(digest, *master, peer->id(), TxBatchStore::Clock::now(), m->ledgerseq()))
+    if (store_.arrived(digest, *master, peer->id(), TxBatchStore::Clock::now(), m->ledgerseq()))
         count(Stat::Certified);
 
     app_.getJobQueue().addJob(
@@ -365,7 +365,9 @@ TxBatches::receive(
     count(Stat::ReceivedTxs, batch->txs.size());
     if (m->fetched())
         count(Stat::Fetched);
-    acknowledge(digest);
+    acknowledge(digest, batch->ledgerSeq);
+    // A close may be waiting for this batch.
+    app_.getOPs().batchHeld();
 
     auto& router = app_.getHashRouter();
     auto& master = app_.getMasterTransaction();
@@ -402,19 +404,20 @@ TxBatches::receive(
 }
 
 void
-TxBatches::acknowledge(uint256 const& digest)
+TxBatches::acknowledge(uint256 const& digest, LedgerIndex ledgerSeq)
 {
     if (!keys_)
         return;
     auto const& k = *keys_;
-    auto const sig = signDigest(k.signing, k.secret, txBatchAckDigest(digest));
+    auto const sig = signDigest(k.signing, k.secret, txBatchAckDigest(digest, ledgerSeq));
     protocol::TMBatchAck ack;
     ack.set_digest(digest.data(), digest.size());
     ack.set_validatorkey(k.signing.data(), k.signing.size());
     ack.set_signature(sig.data(), sig.size());
+    ack.set_ledgerseq(ledgerSeq);
     sendToFeaturePeers(std::make_shared<Message>(ack, protocol::mtBATCH_ACK));
     count(Stat::AcksSent);
-    if (store_.addAck(digest, k.master, std::nullopt, TxBatchStore::Clock::now()))
+    if (store_.addAck(digest, k.master, std::nullopt, TxBatchStore::Clock::now(), ledgerSeq))
         count(Stat::Certified);
 }
 
@@ -430,12 +433,13 @@ TxBatches::onAck(std::shared_ptr<Peer> const& peer, protocol::TMBatchAck const& 
     if (!master)
         return resource::kFeeUselessData;
     auto const digest = uint256::fromRaw(m.digest());
-    if (!verifyDigest(key, txBatchAckDigest(digest), makeSlice(m.signature()), false))
+    if (!verifyDigest(
+            key, txBatchAckDigest(digest, m.ledgerseq()), makeSlice(m.signature()), false))
         return resource::kFeeInvalidSignature;
 
     count(Stat::AcksReceived);
     auto const now = TxBatchStore::Clock::now();
-    if (store_.addAck(digest, *master, peer->id(), now))
+    if (store_.addAck(digest, *master, peer->id(), now, m.ledgerseq()))
     {
         count(Stat::Certified);
         // The peer that sent the certifying acknowledgement holds the batch.
@@ -597,7 +601,7 @@ TxBatches::seal()
         for (auto const& id : ids)
             queued_.erase(id);
     }
-    if (store_.addAck(batch->digest, k.master, std::nullopt, now))
+    if (store_.addAck(batch->digest, k.master, std::nullopt, now, batch->ledgerSeq))
         count(Stat::Certified);
     sendToFeaturePeers(std::make_shared<Message>(toWire(*batch, false), protocol::mtTX_BATCH));
 

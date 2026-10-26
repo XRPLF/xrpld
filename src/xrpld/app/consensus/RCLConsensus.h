@@ -307,6 +307,13 @@ class RCLConsensus
         mustInclude(RCLCxLedger const& prevLedger, RCLCxTx const& tx) const;
 
         /**
+         * Whether the initial position for the ledger after `prevLedger` still lacks a certified
+         * transaction batch it would take, one this node neither holds nor rejected.
+         */
+        bool
+        positionPending(RCLCxLedger const& prevLedger) const;
+
+        /**
          * Whether positions come from certified transaction batches instead of the open ledger.
          */
         bool

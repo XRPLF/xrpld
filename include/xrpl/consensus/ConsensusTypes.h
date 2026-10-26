@@ -3,6 +3,7 @@
 #include <xrpl/basics/UnorderedContainers.h>
 #include <xrpl/basics/chrono.h>
 #include <xrpl/beast/utility/instrumentation.h>
+#include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/consensus/ConsensusProposal.h>
 #include <xrpl/consensus/DisputedTx.h>
 
@@ -346,6 +347,8 @@ struct ConsensusRoundStats
 {
     // Time from the start of the round to close.
     std::chrono::milliseconds openTime{};
+    // Part of openTime the close waited for input its position lacked.
+    std::chrono::milliseconds closeWait{};
     // Time from close to accept.
     std::chrono::milliseconds establishTime{};
     // Number of establish phase checks.
