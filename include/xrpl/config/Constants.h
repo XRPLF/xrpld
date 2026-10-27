@@ -168,6 +168,7 @@ struct Keys
     static constexpr auto kServer = "server";
     static constexpr auto kServerMaxWindowBits = "server_max_window_bits";
     static constexpr auto kServerNoContextTakeover = "server_no_context_takeover";
+    static constexpr auto kShards = "shards";
     static constexpr auto kSlowConsensusDecreasePercent = "slow_consensus_decrease_percent";
     static constexpr auto kSslCert = "ssl_cert";
     static constexpr auto kSslCertChain = "ssl_cert_chain";

@@ -96,7 +96,7 @@ runLedgerWrite(benchmark::State& state, std::string const& config, std::size_t p
 }
 
 // The production backends, RocksDB as xrpld configures it at [node_size] huge when its keys are
-// unset, and NuDB at larger block sizes.
+// unset, NuDB at larger block sizes, and NuDB split over several stores.
 std::vector<BackendConfig> const&
 ledgerWriteConfigs()
 {
@@ -106,6 +106,9 @@ ledgerWriteConfigs()
             {.name = "rocksdb-huge", .config = "type=rocksdb,cache_mb=128,filter_bits=10"});
         configs.push_back({.name = "nudb-block:16k", .config = "type=nudb,nudb_block_size=16384"});
         configs.push_back({.name = "nudb-block:32k", .config = "type=nudb,nudb_block_size=32768"});
+        configs.push_back({.name = "nudb-shards:4", .config = "type=nudb,shards=4"});
+        configs.push_back({.name = "nudb-shards:8", .config = "type=nudb,shards=8"});
+        configs.push_back({.name = "nudb-shards:16", .config = "type=nudb,shards=16"});
         return configs;
     }();
     return kConfigs;

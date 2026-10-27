@@ -11,18 +11,62 @@
 #include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/nodestore/Scheduler.h>
 #include <xrpl/nodestore/detail/DatabaseNodeImp.h>
+#include <xrpl/nodestore/detail/ShardedBackend.h>
 
 #include <boost/algorithm/string/predicate.hpp>
 
 #include <algorithm>
 #include <cstddef>
+#include <filesystem>
+#include <format>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
+#include <vector>
 
 namespace xrpl::node_store {
+
+namespace {
+
+constexpr std::size_t kMaxShards = 64;
+
+// Refuses a store at `path` written with another shard count than `shards`.
+void
+checkShardLayout(std::string const& path, std::size_t shards)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (path.empty() || !fs::is_directory(path, ec))
+        return;
+
+    auto const shardExists = [&](std::size_t i) {
+        return fs::is_directory(ShardedBackend::shardPath(path, i), ec);
+    };
+    bool mismatch = false;
+    if (shards == 1)
+    {
+        mismatch = shardExists(0);
+    }
+    else
+    {
+        bool hasFiles = false;
+        for (auto const& entry : fs::directory_iterator(path, ec))
+            hasFiles = hasFiles || entry.is_regular_file(ec);
+        mismatch = hasFiles || shardExists(shards) || (shardExists(0) && !shardExists(shards - 1));
+    }
+    if (mismatch)
+    {
+        Throw<std::runtime_error>(std::format(
+            "node_db path {} holds a store written with another shard count than {}",
+            path,
+            shards));
+    }
+}
+
+}  // namespace
 
 ManagerImp&
 ManagerImp::instance()
@@ -81,8 +125,30 @@ ManagerImp::makeBackend(
         missingBackend();
     }
 
-    return factory->createInstance(
-        NodeObject::kKeyBytes, parameters, burstSize, scheduler, journal);
+    auto const shards = get<std::size_t>(parameters, Keys::kShards, 1);
+    if (shards < 1 || shards > kMaxShards)
+    {
+        Throw<std::runtime_error>(
+            std::format("Invalid shards: {}, must be 1 to {}", shards, kMaxShards));
+    }
+    auto const path = get(parameters, Keys::kPath);
+    checkShardLayout(path, shards);
+    if (shards == 1)
+    {
+        return factory->createInstance(
+            NodeObject::kKeyBytes, parameters, burstSize, scheduler, journal);
+    }
+
+    std::vector<std::unique_ptr<Backend>> parts;
+    parts.reserve(shards);
+    for (std::size_t i = 0; i < shards; ++i)
+    {
+        Section part = parameters;
+        part.set(Keys::kPath, ShardedBackend::shardPath(path, i));
+        parts.push_back(
+            factory->createInstance(NodeObject::kKeyBytes, part, burstSize, scheduler, journal));
+    }
+    return std::make_unique<ShardedBackend>(path, std::move(parts));
 }
 
 std::unique_ptr<Database>
