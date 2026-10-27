@@ -1,24 +1,31 @@
 #include <xrpl/basics/ByteUtilities.h>
 #include <xrpl/basics/FileUtilities.h>
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/core/CurrentThreadName.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/xor_shift_engine.h>
 #include <xrpl/config/BasicConfig.h>
+#include <xrpl/nodestore/Backend.h>
 #include <xrpl/nodestore/Database.h>
 #include <xrpl/nodestore/DummyScheduler.h>
+#include <xrpl/nodestore/Factory.h>
 #include <xrpl/nodestore/Manager.h>
 #include <xrpl/nodestore/NodeObject.h>
+#include <xrpl/nodestore/Scheduler.h>
 #include <xrpl/nodestore/Types.h>
 
 #include <gtest/gtest.h>
 #include <helpers/TestSink.h>
 #include <nodestore/TestBase.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -59,7 +66,171 @@ asyncFound(Database& db, Batch const& batch)
     return found;
 }
 
+// Writes a CountingBackend saw, by kind.
+struct WriteCounts
+{
+    std::mutex m;
+    std::size_t singles = 0;
+    std::size_t batches = 0;
+    std::size_t largestBatch = 0;
+    std::map<uint256, std::shared_ptr<NodeObject>> objects;
+};
+
+// A backend in memory that counts its single and batch writes.
+class CountingBackend : public Backend
+{
+    WriteCounts& counts_;
+    bool open_ = false;
+
+public:
+    explicit CountingBackend(WriteCounts& counts) : counts_(counts)
+    {
+    }
+
+    std::string
+    getName() override
+    {
+        return "counting";
+    }
+
+    void
+    open(bool) override
+    {
+        open_ = true;
+    }
+
+    bool
+    isOpen() override
+    {
+        return open_;
+    }
+
+    void
+    close() override
+    {
+        open_ = false;
+    }
+
+    Status
+    fetch(uint256 const& hash, std::shared_ptr<NodeObject>* pObject) override
+    {
+        std::scoped_lock const lock(counts_.m);
+        auto const it = counts_.objects.find(hash);
+        if (it == counts_.objects.end())
+        {
+            pObject->reset();
+            return Status::NotFound;
+        }
+        *pObject = it->second;
+        return Status::Ok;
+    }
+
+    void
+    store(std::shared_ptr<NodeObject> const& object) override
+    {
+        std::scoped_lock const lock(counts_.m);
+        ++counts_.singles;
+        counts_.objects.emplace(object->getHash(), object);
+    }
+
+    void
+    storeBatch(Batch const& batch) override
+    {
+        std::scoped_lock const lock(counts_.m);
+        ++counts_.batches;
+        counts_.largestBatch = std::max(counts_.largestBatch, batch.size());
+        for (auto const& object : batch)
+            counts_.objects.emplace(object->getHash(), object);
+    }
+
+    void
+    sync() override
+    {
+    }
+
+    void
+    forEach(std::function<void(std::shared_ptr<NodeObject>)>) override
+    {
+    }
+
+    int
+    getWriteLoad() override
+    {
+        return 0;
+    }
+
+    void
+    setDeletePath() override
+    {
+    }
+
+    [[nodiscard]] int
+    fdRequired() const override
+    {
+        return 0;
+    }
+};
+
+// Registers CountingBackend as NodeStore type "counting" for its lifetime.
+class CountingFactory : public Factory
+{
+public:
+    WriteCounts counts;
+
+    CountingFactory()
+    {
+        Manager::instance().insert(*this);
+    }
+
+    CountingFactory(CountingFactory const&) = delete;
+    CountingFactory&
+    operator=(CountingFactory const&) = delete;
+
+    ~CountingFactory() override
+    {
+        Manager::instance().erase(*this);
+    }
+
+    [[nodiscard]] std::string
+    getName() const override
+    {
+        return "counting";
+    }
+
+    std::unique_ptr<Backend>
+    createInstance(std::size_t, Section const&, std::size_t, Scheduler&, beast::Journal) override
+    {
+        return std::make_unique<CountingBackend>(counts);
+    }
+};
+
 }  // namespace
+
+// The writer hands each deferred batch to the backend's storeBatch() in parts of at most
+// kBatchWriteLimitSize objects, never object by object.
+TEST(DeferredWriteBatches, writer_uses_backend_batches)
+{
+    CountingFactory factory;
+    DummyScheduler scheduler;
+    Section params;
+    params.set("type", "counting");
+    params.set("path", "counting");
+    auto db = Manager::instance().makeDatabase(
+        megabytes(4), scheduler, 1, params, beast::Journal{TestSink::instance()});
+
+    auto const small = createPredictableBatch(kNumObjects, kSeedValue + 10);
+    auto const large = createPredictableBatch(kBatchWriteLimitSize + 100, kSeedValue + 11);
+    db->storeDeferred(Batch{small}, 7);
+    db->storeDeferred(Batch{large}, 8);
+    db->waitDeferredWrites();
+
+    std::scoped_lock const lock(factory.counts.m);
+    EXPECT_EQ(factory.counts.singles, 0u);
+    EXPECT_EQ(factory.counts.batches, 3u);
+    EXPECT_EQ(factory.counts.largestBatch, static_cast<std::size_t>(kBatchWriteLimitSize));
+    EXPECT_EQ(factory.counts.objects.size(), small.size() + large.size());
+    EXPECT_EQ(db->getStoreCount(), small.size() + large.size());
+}
 
 class DeferredWriteTest : public ::testing::TestWithParam<std::string>
 {

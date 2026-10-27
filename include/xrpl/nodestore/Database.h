@@ -317,6 +317,23 @@ protected:
     }
 
     /**
+     * Write objects to the backend, as store() does for each; the deferred
+     * writer's path.
+     *
+     * @param batch The objects to write.
+     * @param ledgerSeq The sequence of the ledger the objects belong to.
+     */
+    virtual void
+    storeBatch(Batch const& batch, std::uint32_t ledgerSeq);
+
+    /**
+     * Call `write` on `batch` in parts of at most kBatchWriteLimitSize
+     * objects, the most a Backend::storeBatch() takes.
+     */
+    static void
+    forEachBackendBatch(Batch const& batch, std::function<void(Batch const&)> const& write);
+
+    /**
      * The deferred object with this hash, or nullptr if none is pending.
      */
     [[nodiscard]] std::shared_ptr<NodeObject>

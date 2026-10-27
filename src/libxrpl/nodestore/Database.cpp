@@ -306,8 +306,8 @@ void
 Database::writeBatch(DeferredBatch& batch)
 {
     auto const start = std::chrono::steady_clock::now();
-    for (auto const& obj : batch.objects)
-        store(obj->getType(), Blob(obj->getData()), obj->getHash(), batch.ledgerSeq);
+    if (!batch.objects.empty())
+        storeBatch(batch.objects, batch.ledgerSeq);
     auto const elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - start);
 
@@ -325,6 +325,31 @@ Database::writeBatch(DeferredBatch& batch)
     }
     if (batch.done)
         batch.done(batch.objects.size(), elapsed);
+}
+
+void
+Database::storeBatch(Batch const& batch, std::uint32_t ledgerSeq)
+{
+    for (auto const& obj : batch)
+        store(obj->getType(), Blob(obj->getData()), obj->getHash(), ledgerSeq);
+}
+
+void
+Database::forEachBackendBatch(Batch const& batch, std::function<void(Batch const&)> const& write)
+{
+    auto const limit = static_cast<std::size_t>(kBatchWriteLimitSize);
+    if (batch.size() <= limit)
+    {
+        write(batch);
+        return;
+    }
+    for (std::size_t i = 0; i < batch.size(); i += limit)
+    {
+        auto const end = std::min(i + limit, batch.size());
+        write(Batch(
+            batch.begin() + static_cast<std::ptrdiff_t>(i),
+            batch.begin() + static_cast<std::ptrdiff_t>(end)));
+    }
 }
 
 void

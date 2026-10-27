@@ -34,6 +34,26 @@ DatabaseNodeImp::store(NodeObjectType type, Blob&& data, UInt256 const& hash, st
 }
 
 void
+DatabaseNodeImp::storeBatch(Batch const& batch, std::uint32_t)
+{
+    forEachBackendBatch(batch, [this](Batch const& part) { backend_->storeBatch(part); });
+    std::uint64_t bytes = 0;
+    for (auto const& obj : batch)
+        bytes += obj->getData().size();
+    storeStats(batch.size(), bytes);
+    if (cache_)
+    {
+        // After the store, replace a negative cache entry if there is one
+        for (auto obj : batch)
+        {
+            cache_->canonicalize(obj->getHash(), obj, [](std::shared_ptr<NodeObject> const& n) {
+                return n->getType() == NodeObjectType::Dummy;
+            });
+        }
+    }
+}
+
+void
 DatabaseNodeImp::asyncFetch(
     UInt256 const& hash,
     std::uint32_t ledgerSeq,

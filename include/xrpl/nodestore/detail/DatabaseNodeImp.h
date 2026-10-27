@@ -13,6 +13,7 @@
 #include <xrpl/nodestore/Database.h>
 #include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/nodestore/Scheduler.h>
+#include <xrpl/nodestore/Types.h>
 
 #include <chrono>
 #include <cstdint>
@@ -97,6 +98,9 @@ public:
 
     void
     store(NodeObjectType type, Blob&& data, UInt256 const& hash, std::uint32_t) override;
+
+    void
+    storeBatch(Batch const& batch, std::uint32_t ledgerSeq) override;
 
     bool
     isSameDB(std::uint32_t, std::uint32_t) override
