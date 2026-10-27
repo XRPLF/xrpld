@@ -1,11 +1,17 @@
 #include <test/jtx/Env.h>
+#include <test/jtx/envconfig.h>
+
+#include <xrpld/core/Config.h>
 
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/core/Job.h>
 #include <xrpl/core/JobQueue.h>
 
 #include <atomic>
+#include <condition_variable>
+#include <future>
 #include <memory>
+#include <mutex>
 
 namespace xrpl::test {
 
@@ -149,6 +155,51 @@ class JobQueue_test : public beast::unit_test::Suite
         BEAST_EXPECT(jQueue.getJobsAdded() - before >= kN);
     }
 
+    void
+    testBlockedSavesLeaveConsensusRunnable()
+    {
+        testcase("blocked ledger saves leave consensus jobs runnable");
+        using namespace std::chrono_literals;
+        static constexpr int kWorkers = 4;
+        jtx::Env env{*this, jtx::envconfig([](std::unique_ptr<Config> cfg) {
+                         cfg->forceMultiThread = true;
+                         cfg->workers = kWorkers;
+                         return cfg;
+                     })};
+        JobQueue& jQueue = env.app().getJobQueue();
+        jQueue.rendezvous();
+
+        // More ledger saves than workers, each blocked as a save waiting on storage.
+        std::mutex m;
+        std::condition_variable cv;
+        bool release = false;
+        auto const blocked = [&] {
+            std::unique_lock lock(m);
+            cv.wait(lock, [&] { return release; });
+        };
+        for (int i = 0; i < 2 * kWorkers; ++i)
+        {
+            BEAST_EXPECT(jQueue.addJob(JtPubledger, "BlockedPub", blocked));
+            BEAST_EXPECT(jQueue.addJob(JtPuboldledger, "BlockedPubOld", blocked));
+        }
+
+        // The heartbeat, proposals and validations still find a worker.
+        for (auto const type : {JtNetopTimer, JtProposalT, JtValidationT})
+        {
+            auto const ran = std::make_shared<std::promise<void>>();
+            auto done = ran->get_future();
+            BEAST_EXPECT(jQueue.addJob(type, "Consensus", [ran] { ran->set_value(); }));
+            BEAST_EXPECT(done.wait_for(5s) == std::future_status::ready);
+        }
+
+        {
+            std::scoped_lock const lock(m);
+            release = true;
+            cv.notify_all();
+        }
+        jQueue.rendezvous();
+    }
+
 public:
     void
     run() override
@@ -156,6 +207,7 @@ public:
         testAddJob();
         testPostCoro();
         testJobsAdded();
+        testBlockedSavesLeaveConsensusRunnable();
     }
 };
 
