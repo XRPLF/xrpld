@@ -149,7 +149,10 @@ checkConsensus(
  *      phase, the node is waiting for transactions to include in its open
  *      ledger. A round on the ledger this node just built counts as open from
  *      when the previous round reached consensus, so its open phase overlaps
- *      the build.
+ *      the build. Such a round closes only once more than half of the previous
+ *      proposers have built the previous ledger (validated it, or closed the
+ *      ledger after it), or once it has been open ledgerMaxConsensus, so a node
+ *      that builds faster than the others does not close ahead of them.
  *   2. Successive calls to `timerEntry` check if the node can close the ledger.
  *      Once the node `Close`s the open ledger, it transitions to the
  *      `Establish` phase.  In this phase, the node shares/receives peer
@@ -503,7 +506,7 @@ private:
         LedgerT const& prevLedger,
         ConsensusMode mode,
         std::unique_ptr<std::stringstream> const& clog,
-        ClockType::time_point openedAt);
+        std::optional<ClockType::time_point> carriedFrom);
 
     // Change our view of the previous ledger
     void
@@ -669,6 +672,10 @@ private:
     // When the last round this node accepted reached consensus, and that round's previous ledger
     std::optional<std::pair<ClockType::time_point, typename LedgerT::ID>> accepted_;
 
+    // Whether this round, open since the previous consensus, still waits for more than half of the
+    // previous proposers to build the previous ledger
+    bool awaitingBuilds_ = false;
+
     NetClock::duration closeResolution_ = kLedgerDefaultTimeResolution;
 
     ConsensusParms::AvalancheState closeTimeAvalancheState_ = ConsensusParms::AvalancheState::Init;
@@ -789,12 +796,12 @@ Consensus<Adaptor>::startRound(
 
     // A round on a ledger built on the one this node last accepted has been open since that round
     // reached consensus, so its open phase runs while the ledger is built.
-    auto const openedAt = accepted_ && startMode != ConsensusMode::WrongLedger &&
+    auto const carriedFrom = accepted_ && startMode != ConsensusMode::WrongLedger &&
             prevLedger.parentID() == accepted_->second
-        ? accepted_->first
-        : clock_.now();
+        ? std::optional{accepted_->first}
+        : std::nullopt;
     accepted_.reset();
-    startRoundInternal(now, prevLedgerID, prevLedger, startMode, clog, openedAt);
+    startRoundInternal(now, prevLedgerID, prevLedger, startMode, clog, carriedFrom);
 }
 template <class Adaptor>
 void
@@ -804,7 +811,7 @@ Consensus<Adaptor>::startRoundInternal(
     LedgerT const& prevLedger,
     ConsensusMode mode,
     std::unique_ptr<std::stringstream> const& clog,
-    ClockType::time_point openedAt)
+    std::optional<ClockType::time_point> carriedFrom)
 {
     phase_ = ConsensusPhase::Open;
     JLOG(j_.debug()) << "transitioned to ConsensusPhase::Open ";
@@ -819,8 +826,10 @@ Consensus<Adaptor>::startRoundInternal(
     convergePercent_ = 0;
     closeTimeAvalancheState_ = ConsensusParms::AvalancheState::Init;
     haveCloseTimeConsensus_ = false;
-    openTime_.reset(openedAt);
-    openTime_.tick(clock_.now());
+    auto const started = clock_.now();
+    openTime_.reset(carriedFrom.value_or(started));
+    openTime_.tick(started);
+    awaitingBuilds_ = carriedFrom.has_value();
     closeWaitStart_.reset();
     currPeerPositions_.clear();
     acquired_.clear();
@@ -1215,7 +1224,7 @@ Consensus<Adaptor>::handleWrongLedger(
         JLOG(j_.info()) << "Have the consensus ledger " << prevLedgerID_;
         CLOG(clog) << "Have the consensus ledger " << prevLedgerID_ << ". ";
         startRoundInternal(
-            now_, lgrId, *newLedger, ConsensusMode::SwitchedLedger, clog, clock_.now());
+            now_, lgrId, *newLedger, ConsensusMode::SwitchedLedger, clog, std::nullopt);
     }
     else
     {
@@ -1283,6 +1292,21 @@ Consensus<Adaptor>::phaseOpen(std::unique_ptr<std::stringstream> const& clog)
     auto const proposersValidated = adaptor_.proposersValidated(prevLedgerID_);
 
     openTime_.tick(clock_.now());
+
+    // A round open since the previous consensus waits until more than half of the previous
+    // proposers have built the previous ledger, so its position holds the batches theirs will;
+    // ledgerMaxConsensus bounds this pause for laggards.
+    if (awaitingBuilds_)
+    {
+        if (prevProposers_ > 0 &&
+            std::max(proposersClosed, proposersValidated) <= prevProposers_ / 2 &&
+            openTime_.read() < adaptor_.parms().ledgerMaxConsensus)
+        {
+            CLOG(clog) << "not closing until most previous proposers built the previous ledger. ";
+            return;
+        }
+        awaitingBuilds_ = false;
+    }
 
     // This computes how long since last ledger's close time
     milliseconds sinceClose;

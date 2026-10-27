@@ -1031,7 +1031,11 @@ struct Peer
             return false;
 
         // Will only relay if current
-        return addTrustedValidation(v);
+        bool const relay = addTrustedValidation(v);
+        // A close may be waiting for the previous ledger's builds, as NetworkOPs::recvValidation
+        if (consensus.phase() == ConsensusPhase::Open)
+            scheduleCheck();
+        return relay;
     }
 
     bool

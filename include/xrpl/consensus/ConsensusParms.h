@@ -97,7 +97,9 @@ struct ConsensusParms
      * Minimum time a ledger stays open unless more than half of the previous
      * proposers already closed it. A ledger built on the one this node last
      * accepted is open from when that ledger reached consensus, so the build
-     * counts toward this and ledgerMinClose. Close times and validation sign
+     * counts toward this and ledgerMinClose; such a ledger closes only once
+     * more than half of the previous proposers have built the one before it,
+     * or after ledgerMaxConsensus. Close times and validation sign
      * times have one second resolution and the signer and effCloseTime advance
      * each by at least one second per ledger, so ledgers cannot close faster
      * than one per second.

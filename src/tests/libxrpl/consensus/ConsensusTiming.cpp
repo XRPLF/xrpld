@@ -386,6 +386,8 @@ struct JitterRun
     // Rounds whose avalanche state passed init, and passed mid
     std::size_t avalanchePastInit = 0;
     std::size_t avalanchePastMid = 0;
+    // Fewest peer positions any validator held at an accept
+    std::int64_t minPeerPositions = -1;
 };
 
 // Seven validators on 20 ms links take `tps` transactions per second for
@@ -455,6 +457,8 @@ runRelayJitter(
     run.maxDisputes = disputes.empty() ? -1 : std::ranges::max(disputes);
     run.meanEstablishMs = mean(fieldValues(peers, "establish_ms", 3));
     run.rounds = disputes.size() / peers.size();
+    auto const positions = fieldValues(peers, "peer_positions_at_accept", 3);
+    run.minPeerPositions = positions.empty() ? -1 : std::ranges::min(positions);
     for (Peer const* p : peers)
     {
         run.batchMessagesLost += p->batchMessagesLost;
@@ -1235,6 +1239,7 @@ runBatchSkew(std::function<void(csf::PeerGroup&)> const& skew)
     ::testing::Test::RecordProperty("shared_txs_dropped", std::to_string(run.sharedTxsDropped));
     ::testing::Test::RecordProperty("avalanche_past_init", std::to_string(run.avalanchePastInit));
     ::testing::Test::RecordProperty("avalanche_past_mid", std::to_string(run.avalanchePastMid));
+    ::testing::Test::RecordProperty("min_peer_positions", std::to_string(run.minPeerPositions));
     return run;
 }
 
@@ -1330,9 +1335,12 @@ TEST(ConsensusTimingTest, open_phase_overlaps_slow_accept)
         EXPECT_TRUE(log.everyRoundValidated(p->id, 20)) << p->id;
     auto const establish = std::chrono::milliseconds{
         static_cast<std::int64_t>(mean(fieldValues(peers, "establish_ms", 3)))};
-    // Serial phases would take ledgerMinOpen more; one heartbeat of slack.
+    // Serial phases would take ledgerMinOpen more. A round waits for most peers to build the
+    // previous ledger, and their validations arm a check, so it closes within two event checks of
+    // them rather than at the next heartbeat.
     EXPECT_LT(
-        log.meanValidatedInterval(peers[0]->id, 2), accept + establish + parms.ledgerGRANULARITY);
+        log.meanValidatedInterval(peers[0]->id, 2),
+        accept + establish + (2 * parms.eventCheckInterval));
     auto const ends = establishEnds(peers);
     EXPECT_EQ(ends.count("stalled") + ends.count("expired") + ends.count("moved_on"), 0u);
 }
@@ -1352,6 +1360,110 @@ TEST(ConsensusTimingTest, batch_positions_agree_with_open_phase_overlapping_acce
     EXPECT_EQ(run.maxDisputes, 0);
     EXPECT_EQ(run.sharedTxsDropped, 0u);
     EXPECT_EQ(run.avalanchePastInit, 0u);
+}
+
+// One validator builds each ledger in 0.5 s and six take 3 s, and every validator holds and
+// acknowledges a batch 2.5 s after it arrives, as its check jobs queue under load. The fast
+// validator's next round has been open since the previous one reached consensus, so its timers
+// pass before the batches sealed just before that consensus are certified there; it closes only
+// once most of the previous proposers have built the previous ledger, by when it holds the batches
+// their positions hold: every position counts at every accept and nothing is disputed. No batch
+// message is lost, since a lost batch fetched and checked again takes two check delays and is
+// disputed with or without the fast validator.
+TEST(ConsensusTimingTest, batch_positions_fast_acceptor_waits_for_builds)
+{
+    using namespace std::chrono_literals;
+    auto const run = runBatchSkew([](csf::PeerGroup& peers) {
+        for (csf::Peer* p : peers)
+        {
+            p->delays.ledgerAccept = 3000ms;
+            p->batchCheckDelay = 2500ms;
+            p->batchLoss = 0;
+        }
+        peers[0]->delays.ledgerAccept = 500ms;
+    });
+    EXPECT_GE(run.rounds, 12u);
+    EXPECT_EQ(run.minPeerPositions, 6);
+    EXPECT_EQ(run.maxDisputes, 0);
+    EXPECT_EQ(run.sharedTxsDropped, 0u);
+    EXPECT_EQ(run.avalanchePastInit, 0u);
+}
+
+namespace {
+
+// Makes each `slow` peer take `accept` to build the ledger after `at`, once.
+struct SlowAcceptOnce
+{
+    csf::PeerGroup& slow;
+    std::uint32_t at;
+    std::chrono::milliseconds accept;
+
+    template <class E>
+    void
+    on(csf::PeerID, csf::SimTime, E const&)
+    {
+    }
+
+    void
+    on(csf::PeerID who, csf::SimTime, csf::AcceptLedger const& e)
+    {
+        auto const seq = static_cast<std::uint32_t>(e.ledger.seq());
+        for (csf::Peer* p : slow)
+        {
+            if (p->id == who && seq == at)
+            {
+                p->delays.ledgerAccept = accept;
+            }
+            else if (p->id == who && seq == at + 1)
+            {
+                p->delays.ledgerAccept = std::chrono::milliseconds{0};
+            }
+        }
+    }
+};
+
+}  // namespace
+
+// Four of seven validators take 20 s to build ledger 6 and three build it at once. The three wait
+// for most previous proposers to build ledger 6 before closing ledger 7, but no longer than
+// ledgerMaxConsensus from ledger 6's consensus, and the network converges once the four are back.
+TEST(ConsensusTimingTest, carried_round_waits_for_builds_up_to_max_consensus)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    ConsensusParms const parms{};
+    Sim sim;
+    PeerGroup const fast = sim.createGroup(3);
+    PeerGroup slow = sim.createGroup(4);
+    PeerGroup peers = fast + slow;
+    peers.trustAndConnect(peers, 20ms);
+    RoundLog log;
+    SlowAcceptOnce slowOnce{.slow = slow, .at = 5, .accept = 20s};
+    sim.collectors.add(log);
+    sim.collectors.add(slowOnce);
+
+    auto selector =
+        makeSelector(peers.begin(), peers.end(), std::vector<double>(peers.size(), 1.), sim.rng);
+    auto const load = submitLoad(sim, selector, sim.scheduler.now() + 60s);
+    sim.run(60s);
+    recordTiming(log, peers);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    EXPECT_TRUE(sim.synchronized());
+    EXPECT_TRUE(log.identicalValidatedLedgers());
+    for (Peer const* p : peers)
+        EXPECT_GE(p->fullyValidatedLedger.seq(), Ledger::Seq{14}) << p->id;
+    for (Peer const* p : fast)
+    {
+        auto const it = std::ranges::find_if(p->consensusLines, [](std::string const& line) {
+            return asInt(parseConsensusLine(line), "seq") == 7;
+        });
+        ASSERT_NE(it, p->consensusLines.end()) << p->id;
+        auto const open = std::chrono::milliseconds{asInt(parseConsensusLine(*it), "open_ms")};
+        EXPECT_GE(open, parms.ledgerMaxConsensus) << *it;
+        EXPECT_LT(open, parms.ledgerMaxConsensus + parms.ledgerGRANULARITY) << *it;
+    }
 }
 
 }  // namespace xrpl::test

@@ -817,7 +817,8 @@ private:
     void
     processClusterTimer();
 
-    // Arm a consensus check for a peer proposal or acquired transaction set.
+    // Arm a consensus check for a peer proposal, acquired transaction set, held batch or trusted
+    // validation.
     void
     scheduleConsensusCheck();
     void
@@ -3226,6 +3227,10 @@ NetworkOPsImp::recvValidation(std::shared_ptr<STValidation> const& val, std::str
         pendingValidations_.erase(val->getLedgerHash());
     }
     lock.unlock();
+
+    // A close may be waiting for the previous ledger's builds
+    if (val->isTrusted() && consensus_.phase() == ConsensusPhase::Open)
+        scheduleConsensusCheck();
 
     pubValidation(val);
 
