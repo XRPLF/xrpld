@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -29,6 +31,10 @@ JobQueue::JobQueue(
     perf::PerfLog& perfLog)
     : journal_(journal)
     , invalidJobData_(JobTypes::instance().getInvalid(), collector, logs)
+    , coroStacks_(
+          std::make_shared<CoroStackPool>(
+              kCoroStackSize,
+              static_cast<std::size_t>(std::max(threadCount, 1))))
     , workers_(*this, &perfLog, "JobQueue", threadCount)
     , perfLog_(perfLog)
     , collector_(collector)
@@ -151,6 +157,13 @@ JobQueue::getJobCountGE(JobType t) const
     }
 
     return ret;
+}
+
+std::uint64_t
+JobQueue::getJobsAdded() const
+{
+    std::scoped_lock const lock(mutex_);
+    return lastJob_;
 }
 
 std::unique_ptr<LoadEvent>

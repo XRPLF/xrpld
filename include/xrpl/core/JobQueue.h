@@ -17,8 +17,8 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/core/Job.h>
 #include <xrpl/core/LoadEvent.h>
+#include <xrpl/core/detail/CoroStackPool.h>
 
-#include <boost/context/protected_fixedsize_stack.hpp>
 #include <boost/coroutine2/coroutine.hpp>
 
 #include <atomic>
@@ -255,6 +255,21 @@ public:
     bool
     isStopped() const;
 
+    /**
+     * Jobs added since construction.
+     */
+    [[nodiscard]] std::uint64_t
+    getJobsAdded() const;
+
+    /**
+     * Coroutine stacks mapped from the system since construction.
+     */
+    [[nodiscard]] std::uint64_t
+    getCoroStacksMapped() const
+    {
+        return coroStacks_->mapped();
+    }
+
 private:
     friend class Coro;
 
@@ -275,6 +290,9 @@ private:
 
     // The number of suspended coroutines
     int nSuspend_ = 0;
+
+    // Stacks for coroutines, reused across them
+    std::shared_ptr<CoroStackPool> coroStacks_;
 
     Workers workers_;
 

@@ -263,6 +263,10 @@ public:
     boost::asio::steady_timer sweepTimer_;
     boost::asio::steady_timer entropyTimer_;
 
+    // JobQueue::getJobsAdded and the time at the previous sweep, read only by doSweep
+    std::uint64_t sweepJobsAdded_{0};
+    std::chrono::steady_clock::time_point sweepTime_{std::chrono::steady_clock::now()};
+
     std::optional<SQLiteDatabase> relationalDatabase_;
     std::unique_ptr<DatabaseCon> walletDB_;
     std::unique_ptr<Overlay> overlay_;
@@ -1100,7 +1104,22 @@ public:
                                    << "; size after: " << cachedSLEs_.size();
         }
 
-        mallocTrim("doSweep", journal_);
+        {
+            auto const now = std::chrono::steady_clock::now();
+            auto const jobsAdded = jobQueue_->getJobsAdded();
+            auto const jobsSinceSweep = jobsAdded - sweepJobsAdded_;
+            if (isIdleForMallocTrim(jobsSinceSweep, now - sweepTime_))
+            {
+                mallocTrim("doSweep", journal_);
+            }
+            else
+            {
+                JLOG(journal_.debug()) << "malloc_trim skipped: " << jobsSinceSweep
+                                       << " jobs added since the previous sweep";
+            }
+            sweepJobsAdded_ = jobsAdded;
+            sweepTime_ = now;
+        }
 
         // Set timer to do another sweep later.
         setSweepTimer();

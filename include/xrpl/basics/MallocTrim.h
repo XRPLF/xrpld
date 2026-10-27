@@ -70,4 +70,25 @@ struct MallocTrimReport
 MallocTrimReport
 mallocTrim(std::string_view tag, beast::Journal journal);
 
+/**
+ * Most jobs per second a node may have added to its JobQueue and still count
+ * as idle for isIdleForMallocTrim.
+ */
+constexpr std::uint64_t kMallocTrimMaxJobsPerSecond = 1000;
+
+/**
+ * Whether a node that added `jobsAdded` jobs to its JobQueue over `elapsed`
+ * is idle enough for mallocTrim.
+ *
+ * Under load the heap pages a trim returns are faulted straight back in, and
+ * each trim's madvise is a TLB shootdown across every CPU running the process,
+ * so a node trims only while its job rate is at most kMallocTrimMaxJobsPerSecond.
+ *
+ * @param jobsAdded Jobs added to the JobQueue over the interval.
+ * @param elapsed Length of the interval.
+ * @return true when the job rate over the interval is at most the threshold.
+ */
+[[nodiscard]] bool
+isIdleForMallocTrim(std::uint64_t jobsAdded, std::chrono::steady_clock::duration elapsed);
+
 }  // namespace xrpl

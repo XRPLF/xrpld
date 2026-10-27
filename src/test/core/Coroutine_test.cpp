@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <string>
 
 namespace xrpl::test {
 
@@ -164,11 +165,44 @@ public:
     }
 
     void
+    stackReuse()
+    {
+        using namespace std::chrono_literals;
+        using namespace jtx;
+
+        testcase("stack reuse");
+
+        Env env(*this, envconfig([](std::unique_ptr<Config> cfg) {
+            cfg->forceMultiThread = true;
+            return cfg;
+        }));
+
+        auto& jq = env.app().getJobQueue();
+        auto const before = jq.getCoroStacksMapped();
+
+        // Each coroutine is destroyed before the next is posted, so one stack serves them all.
+        static int const kN = 32;
+        for (int i = 0; i < kN; ++i)
+        {
+            Gate g;
+            std::weak_ptr<JobQueue::Coro> const weak =
+                jq.postCoro(JtClient, "CoroTest", [&](auto const&) { g.signal(); });
+            BEAST_EXPECT(g.waitFor(5s));
+            // The job holding the last reference is destroyed before rendezvous returns.
+            jq.rendezvous();
+            BEAST_EXPECT(weak.expired());
+        }
+        auto const mapped = jq.getCoroStacksMapped() - before;
+        BEAST_EXPECTS(mapped <= 1, std::to_string(mapped) + " stacks mapped");
+    }
+
+    void
     run() override
     {
         correctOrder();
         incorrectOrder();
         threadSpecificStorage();
+        stackReuse();
     }
 };
 
