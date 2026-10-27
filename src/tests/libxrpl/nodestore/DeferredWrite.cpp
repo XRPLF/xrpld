@@ -1,5 +1,6 @@
 #include <xrpl/basics/ByteUtilities.h>
 #include <xrpl/basics/FileUtilities.h>
+#include <xrpl/beast/core/CurrentThreadName.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/xor_shift_engine.h>
 #include <xrpl/config/BasicConfig.h>
@@ -14,6 +15,7 @@
 #include <nodestore/TestBase.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +23,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace xrpl::node_store {
@@ -87,27 +90,21 @@ protected:
     beast::Journal const journal_{TestSink::instance()};
 };
 
-// Deferred objects are fetchable at once and reach the backend only on writeDeferred.
+// Deferred objects are fetchable at once and stay fetchable once the writer has written them.
 TEST_P(DeferredWriteTest, fetchable_before_and_after_write)
 {
     auto db = makeDatabase(false);
     auto const batch = makeBatch(kSeedValue);
 
     db->storeDeferred(Batch{batch}, 7);
-    EXPECT_EQ(db->getStoreCount(), 0u);
-    EXPECT_EQ(db->deferredCount(), batch.size());
     EXPECT_EQ(fetchCopyOfBatch(*db, batch), batch);
     EXPECT_EQ(asyncFound(*db, batch), batch.size());
 
-    EXPECT_EQ(db->writeDeferred(), batch.size());
+    db->waitDeferredWrites();
     EXPECT_EQ(db->getStoreCount(), batch.size());
     EXPECT_EQ(db->deferredCount(), 0u);
     EXPECT_EQ(fetchCopyOfBatch(*db, batch), batch);
     EXPECT_EQ(asyncFound(*db, batch), batch.size());
-
-    // Nothing left to write.
-    EXPECT_EQ(db->writeDeferred(), 0u);
-    EXPECT_EQ(db->getStoreCount(), batch.size());
 }
 
 // A miss cached before the object was deferred does not hide it.
@@ -123,12 +120,12 @@ TEST_P(DeferredWriteTest, negative_cache_entry_does_not_hide_deferred)
     EXPECT_EQ(fetchCopyOfBatch(*db, batch), batch);
     EXPECT_EQ(asyncFound(*db, batch), batch.size());
 
-    db->writeDeferred();
+    db->waitDeferredWrites();
     EXPECT_EQ(fetchCopyOfBatch(*db, batch), batch);
     EXPECT_EQ(asyncFound(*db, batch), batch.size());
 }
 
-// Objects stay fetchable while another thread writes them.
+// Objects stay fetchable while the writer writes them.
 TEST_P(DeferredWriteTest, fetchable_during_write)
 {
     auto db = makeDatabase(false);
@@ -147,29 +144,115 @@ TEST_P(DeferredWriteTest, fetchable_during_write)
             }
         } while (writing.load());
     });
-    db->writeDeferred();
+    db->waitDeferredWrites();
     writing = false;
     reader.join();
     EXPECT_EQ(misses.load(), 0u);
     EXPECT_EQ(db->deferredCount(), 0u);
 }
 
-// Batches deferred separately are all written, and an object deferred twice is written once
-// per deferral without losing either.
+// Batches are written in the order deferred, each reported once on the writer thread, and an
+// object deferred twice is written once per deferral without losing either.
 TEST_P(DeferredWriteTest, several_batches)
 {
     auto db = makeDatabase(false);
     auto const first = makeBatch(kSeedValue + 3);
     auto const second = makeBatch(kSeedValue + 4);
-    db->storeDeferred(Batch{first}, 7);
-    db->storeDeferred(Batch{second}, 8);
-    db->storeDeferred(Batch(first.begin(), first.begin() + 10), 9);
-    EXPECT_EQ(db->deferredCount(), first.size() + second.size());
+    std::mutex m;
+    std::vector<std::pair<std::uint32_t, std::size_t>> written;
+    std::vector<std::string> threads;
+    auto record = [&](std::uint32_t seq) {
+        return [&, seq](std::size_t objects, std::chrono::microseconds) {
+            std::scoped_lock const lock(m);
+            written.emplace_back(seq, objects);
+            threads.push_back(beast::getCurrentThreadName());
+        };
+    };
+    db->storeDeferred(Batch{first}, 7, record(7));
+    db->storeDeferred(Batch{second}, 8, record(8));
+    db->storeDeferred(Batch(first.begin(), first.begin() + 10), 9, record(9));
 
-    EXPECT_EQ(db->writeDeferred(), first.size() + second.size() + 10);
+    db->waitDeferredWrites();
+    using Written = std::vector<std::pair<std::uint32_t, std::size_t>>;
+    EXPECT_EQ(written, (Written{{7, first.size()}, {8, second.size()}, {9, 10}}));
+    EXPECT_EQ(threads, std::vector<std::string>(3, "db writer"));
+    EXPECT_EQ(db->getStoreCount(), first.size() + second.size() + 10);
     EXPECT_EQ(db->deferredCount(), 0u);
     EXPECT_EQ(fetchCopyOfBatch(*db, first), first);
     EXPECT_EQ(fetchCopyOfBatch(*db, second), second);
+}
+
+// With nothing pending, afterDeferredWrites runs its function at once on the caller.
+TEST_P(DeferredWriteTest, after_writes_runs_at_once_when_idle)
+{
+    auto db = makeDatabase(false);
+    bool ran = false;
+    db->afterDeferredWrites([&] { ran = true; });
+    EXPECT_TRUE(ran);
+
+    db->storeDeferred(makeBatch(kSeedValue + 5), 7);
+    db->waitDeferredWrites();
+    ran = false;
+    db->afterDeferredWrites([&] { ran = true; });
+    EXPECT_TRUE(ran);
+}
+
+// afterDeferredWrites waits for the batches deferred before it and runs on the writer thread.
+TEST_P(DeferredWriteTest, after_writes_waits_for_earlier_batches)
+{
+    auto db = makeDatabase(false);
+    auto const batch = makeBatch(kSeedValue + 6);
+
+    // The batch's report holds the writer until released.
+    std::mutex m;
+    std::condition_variable cv;
+    bool release = false;
+    db->storeDeferred(Batch{batch}, 7, [&](std::size_t, std::chrono::microseconds) {
+        std::unique_lock lock(m);
+        cv.wait(lock, [&] { return release; });
+    });
+
+    std::atomic<bool> ran{false};
+    std::string thread;
+    std::size_t storedWhenRun = 0;
+    db->afterDeferredWrites([&] {
+        thread = beast::getCurrentThreadName();
+        storedWhenRun = db->getStoreCount();
+        ran = true;
+    });
+    EXPECT_FALSE(ran.load());
+
+    {
+        std::scoped_lock const lock(m);
+        release = true;
+        cv.notify_all();
+    }
+    db->waitDeferredWrites();
+    EXPECT_TRUE(ran.load());
+    EXPECT_EQ(thread, "db writer");
+    EXPECT_EQ(storedWhenRun, batch.size());
+}
+
+// Stopping the database writes every batch still queued.
+TEST_P(DeferredWriteTest, stop_writes_queued_batches)
+{
+    auto db = makeDatabase(false);
+    auto const first = makeBatch(kSeedValue + 7);
+    auto const second = makeBatch(kSeedValue + 8);
+    std::atomic<std::size_t> reported{0};
+    auto report = [&](std::size_t objects, std::chrono::microseconds) { reported += objects; };
+    db->storeDeferred(Batch{first}, 7, report);
+    db->storeDeferred(Batch{second}, 8, report);
+
+    db->stop();
+    EXPECT_EQ(reported.load(), first.size() + second.size());
+    EXPECT_EQ(db->getStoreCount(), first.size() + second.size());
+    EXPECT_EQ(db->deferredCount(), 0u);
+
+    // After the stop, a batch is written on the caller.
+    auto const third = makeBatch(kSeedValue + 9);
+    db->storeDeferred(Batch{third}, 9, report);
+    EXPECT_EQ(reported.load(), first.size() + second.size() + third.size());
 }
 
 INSTANTIATE_TEST_SUITE_P(

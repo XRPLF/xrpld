@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -146,6 +147,7 @@ Database::isStopping() const
 void
 Database::stop()
 {
+    stopDeferredWriter();
     {
         std::scoped_lock const lock(readLock_);
 
@@ -230,51 +232,136 @@ Database::importInternal(Backend& dstBackend, Database& srcDB)
 }
 
 void
-Database::storeDeferred(Batch&& batch, std::uint32_t ledgerSeq)
+Database::storeDeferred(Batch&& batch, std::uint32_t ledgerSeq, DeferredDone done)
 {
     if (batch.empty())
+    {
+        if (done)
+            done(0, std::chrono::microseconds{0});
         return;
-    std::scoped_lock const lock(deferredMutex_);
-    for (auto const& obj : batch)
-        deferred_[obj->getHash()] = obj;
-    deferredQueue_.push_back({.objects = std::move(batch), .ledgerSeq = ledgerSeq});
-    deferredSize_.store(deferred_.size(), std::memory_order_release);
-}
-
-std::size_t
-Database::writeDeferred()
-{
-    std::scoped_lock const writeLock(deferredWriteMutex_);
-    std::vector<DeferredBatch> queue;
+    }
     {
         std::scoped_lock const lock(deferredMutex_);
-        queue.swap(deferredQueue_);
+        for (auto const& obj : batch)
+            deferred_[obj->getHash()] = obj;
+        deferredSize_.store(deferred_.size(), std::memory_order_release);
     }
+    pushDeferred({.objects = std::move(batch), .ledgerSeq = ledgerSeq, .done = std::move(done)});
+}
 
-    std::size_t written = 0;
-    for (auto const& batch : queue)
+void
+Database::afterDeferredWrites(std::function<void()> fn)
+{
     {
-        for (auto const& obj : batch.objects)
+        std::scoped_lock const lock(deferredMutex_);
+        if (!deferredQueue_.empty() || deferredWriting_)
         {
-            store(obj->getType(), Blob(obj->getData()), obj->getHash(), batch.ledgerSeq);
-            ++written;
+            deferredQueue_.push_back(
+                {.objects = {},
+                 .ledgerSeq = 0,
+                 .done = [fn = std::move(fn)](std::size_t, std::chrono::microseconds) { fn(); }});
+            deferredCondVar_.notify_all();
+            return;
         }
     }
+    fn();
+}
+
+void
+Database::waitDeferredWrites()
+{
+    std::mutex m;
+    std::condition_variable cv;
+    bool written = false;
+    afterDeferredWrites([&] {
+        std::scoped_lock const lock(m);
+        written = true;
+        cv.notify_all();
+    });
+    std::unique_lock lock(m);
+    cv.wait(lock, [&] { return written; });
+}
+
+void
+Database::pushDeferred(DeferredBatch&& batch)
+{
+    {
+        std::scoped_lock const lock(deferredMutex_);
+        if (!deferredStopping_ && !deferredWriter_.joinable())
+        {
+            deferredWriterRunning_ = true;
+            deferredWriter_ = std::thread([this] { runDeferredWriter(); });
+        }
+        if (deferredWriterRunning_)
+        {
+            deferredQueue_.push_back(std::move(batch));
+            deferredCondVar_.notify_all();
+            return;
+        }
+    }
+    writeBatch(batch);
+}
+
+void
+Database::writeBatch(DeferredBatch& batch)
+{
+    auto const start = std::chrono::steady_clock::now();
+    for (auto const& obj : batch.objects)
+        store(obj->getType(), Blob(obj->getData()), obj->getHash(), batch.ledgerSeq);
+    auto const elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start);
 
     // Drop each object from memory only after its backend write; an entry
-    // replaced by a later storeDeferred() stays for that call's write.
-    std::scoped_lock const lock(deferredMutex_);
-    for (auto const& batch : queue)
+    // replaced by a later storeDeferred() stays for that batch's write.
     {
+        std::scoped_lock const lock(deferredMutex_);
         for (auto const& obj : batch.objects)
         {
             auto const it = deferred_.find(obj->getHash());
             if (it != deferred_.end() && it->second == obj)
                 deferred_.erase(it);
         }
+        deferredSize_.store(deferred_.size(), std::memory_order_release);
     }
-    deferredSize_.store(deferred_.size(), std::memory_order_release);
-    return written;
+    if (batch.done)
+        batch.done(batch.objects.size(), elapsed);
+}
+
+void
+Database::runDeferredWriter()
+{
+    beast::setCurrentThreadName("db writer");
+    std::unique_lock lock(deferredMutex_);
+    while (true)
+    {
+        deferredCondVar_.wait(
+            lock, [this] { return !deferredQueue_.empty() || deferredStopping_; });
+        if (deferredQueue_.empty())
+        {
+            deferredWriterRunning_ = false;
+            return;
+        }
+        auto batch = std::move(deferredQueue_.front());
+        deferredQueue_.pop_front();
+        deferredWriting_ = true;
+        lock.unlock();
+        writeBatch(batch);
+        lock.lock();
+        deferredWriting_ = false;
+    }
+}
+
+void
+Database::stopDeferredWriter()
+{
+    {
+        std::scoped_lock const lock(deferredMutex_);
+        deferredStopping_ = true;
+        deferredCondVar_.notify_all();
+    }
+    // The writer drains the queue before it returns.
+    if (deferredWriter_.joinable())
+        deferredWriter_.join();
 }
 
 std::size_t

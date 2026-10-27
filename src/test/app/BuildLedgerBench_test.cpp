@@ -221,7 +221,7 @@ class BuildLedgerBench_test : public beast::unit_test::Suite
                     best[mode] = us;
                 if (!nodes.empty())
                     db.storeDeferred(std::move(nodes), base.seq() + 1);
-                db.writeDeferred();
+                db.waitDeferredWrites();
             }
         }
         log << "state map flush of " << 2 * kPayments << " updates (best of " << kReps
@@ -361,6 +361,7 @@ public:
                 addConsensusTxs(txSet, parsed, set, failed, j);
                 rep.canonicalUs = perf::elapsedUs(canonicalStart);
 
+                auto const storedBefore = app.getNodeStore().getStoreCount();
                 auto const start = std::chrono::steady_clock::now();
                 auto const built = buildLedger(
                     base,
@@ -383,7 +384,8 @@ public:
                 rep.storeUs = perf::elapsedUs(storeStart);
 
                 auto const writeStart = std::chrono::steady_clock::now();
-                rep.written = app.getNodeStore().writeDeferred();
+                app.getNodeStore().waitDeferredWrites();
+                rep.written = app.getNodeStore().getStoreCount() - storedBefore;
                 rep.writeUs = perf::elapsedUs(writeStart);
 
                 rep.txs = std::distance(built->txs.begin(), built->txs.end());

@@ -48,7 +48,6 @@
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/View.h>
-#include <xrpl/nodestore/Database.h>
 #include <xrpl/protocol/BuildInfo.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
@@ -781,16 +780,6 @@ RCLConsensus::Adaptor::doAccept(
         JLOG(j_.info()) << "CNF buildLCL " << newLCLHash;
     }
     auto const validateUs = perf::elapsedUs(stepStart);
-
-    // buildLCL left the new maps' nodes in memory; write them once the validate step is done.
-    auto writeNodes = [&db = app_.getNodeStore(), perfJ = perfJ_, seq = built.seq()] {
-        auto const writeStart = std::chrono::steady_clock::now();
-        auto const objects = db.writeDeferred();
-        JLOG(perfJ.info()) << "nodewrite seq=" << seq << " objects=" << objects
-                           << " us=" << perf::elapsedUs(writeStart);
-    };
-    if (!app_.getJobQueue().addJob(JtLedgerWrite, "writeLedgerNodes", writeNodes))
-        writeNodes();
 
     // See if we can accept a ledger as fully-validated
     stepStart = SteadyClock::now();

@@ -23,10 +23,8 @@
 #include <xrpl/core/StartUpType.h>
 #include <xrpl/json/to_string.h>  // IWYU pragma: keep
 #include <xrpl/ledger/PendingSaves.h>
-#include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/ErrorCodes.h>
-#include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/LedgerHeader.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/SField.h>
@@ -254,15 +252,6 @@ saveValidatedLedger(
     XRPL_ASSERT(
         ledger->header().txHash == ledger->txMap().getHash().asUInt256(),
         "xrpl::detail::saveValidatedLedger : transaction hash match");
-
-    // Save the ledger header in the hashed object store
-    {
-        Serializer s(128);
-        s.add32(HashPrefix::LedgerMaster);
-        addRaw(ledger->header(), s);
-        app.getNodeStore().store(
-            NodeObjectType::Ledger, std::move(s.modData()), ledger->header().hash, seq);
-    }
 
     // Only the transaction tables read the ledger's transactions.
     std::shared_ptr<AcceptedLedger> aLedger;

@@ -77,7 +77,6 @@ private:
         add(JtTxnData,          "fetchTxnData",                5,     0ms,     0ms);
         add(JtWal,               "writeAhead",           maxLimit,  1000ms,  2500ms);
         add(JtValidationT,      "trustedValidation",    maxLimit,   500ms,  1500ms);
-        add(JtLedgerWrite,      "writeLedgerNodes",            1,     0ms,     0ms);
         add(JtReleaseViews,     "releaseViews",                1,     0ms,     0ms);
         add(JtWrite,             "writeObjects",         maxLimit,  1750ms,  2500ms);
         add(JtAccept,            "acceptLedger",         maxLimit,     0ms,     0ms);

@@ -55,7 +55,6 @@ enum JobType {
     JtTxnData,          // Fetch a proposed set
     JtWal,              // Write-ahead logging
     JtValidationT,      // A validation from a trusted source
-    JtLedgerWrite,      // Write a built ledger's deferred NodeStore objects
     JtReleaseViews,     // Free the views a ledger build applied its transactions in
     JtWrite,            // Write out hashed objects
     JtAccept,           // Accept a consensus ledger

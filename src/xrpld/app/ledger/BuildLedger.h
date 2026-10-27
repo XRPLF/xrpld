@@ -92,7 +92,7 @@ struct BuildLedgerTimes
  *
  * The nodes of the new maps are handed to the NodeStore with
  * NodeStore::Database::storeDeferred(): fetchable at once, written to the
- * backend by the caller's NodeStore::Database::writeDeferred().
+ * backend by the NodeStore's writer thread.
  *
  * @param parent The ledger to apply transactions to
  * @param closeTime The time the ledger closed

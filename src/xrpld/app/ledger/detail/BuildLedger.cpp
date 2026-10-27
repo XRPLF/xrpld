@@ -132,11 +132,19 @@ buildLedgerImpl(
         if (deferNodeWrites)
         {
             // Hashes as below; the nodes are fetchable at once and reach the
-            // backend when the caller runs NodeStore::Database::writeDeferred().
+            // backend on the NodeStore's writer thread.
             node_store::Batch nodes;
             asf = built->stateMap().flushDirty(NodeObjectType::AccountNode, nodes, workers);
             tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode, nodes, workers);
-            app.getNodeStore().storeDeferred(std::move(nodes), built->header().seq);
+            auto const seq = built->header().seq;
+            app.getNodeStore().storeDeferred(
+                std::move(nodes),
+                seq,
+                [perfJ = app.getJournal("Perf"), seq](
+                    std::size_t objects, std::chrono::microseconds elapsed) {
+                    JLOG(perfJ.info()) << "nodewrite seq=" << seq << " objects=" << objects
+                                       << " us=" << elapsed.count();
+                });
         }
         else
         {
