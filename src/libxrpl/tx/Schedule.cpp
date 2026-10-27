@@ -103,21 +103,8 @@ scheduleApply(
 
     std::vector<AccessSet> access;
     access.reserve(txns.size());
-    bool anyGlobal = false;
     for (auto const& tx : txns)
-    {
         access.push_back(accessSetOf(*tx, base));
-        anyGlobal = anyGlobal || access.back().touchesGlobal;
-    }
-
-    // Conservative fallback: any global-touching (or pseudo) transaction forces
-    // a single serial ordering. Correctness over throughput on flag ledgers.
-    if (anyGlobal)
-    {
-        sched.fullySerial = true;
-        sched.serial = txns;
-        return sched;
-    }
 
     // Union transactions of a wave that share any declared ledger entry. An
     // inverted index (key -> its slot in the wave's keys, whose first declaring
@@ -168,8 +155,22 @@ scheduleApply(
     wave.keyIndex.reserve(declared);
     wave.keys.reserve(declared);
     firstDeclarer.reserve(declared);
+    bool globalWave = false;
     for (std::size_t i = 0; i < access.size(); ++i)
     {
+        // A run of global transactions is one group of a wave of its own, so it applies after
+        // every transaction before it and before every transaction after it.
+        bool const global = access[i].touchesGlobal;
+        if (global != globalWave && i > wave.firstPosition)
+            closeWave(i);
+        globalWave = global;
+        if (global)
+        {
+            if (i > wave.firstPosition)
+                uf.unite(i, wave.firstPosition);
+            continue;
+        }
+
         // The groups transaction i joins, and the size of the group it would make.
         joined.clear();
         access[i].forEachKey([&](uint256 const& key) {
@@ -583,15 +584,11 @@ applySchedule(
     res.outcomes.resize(sched.size(), ApplyTransactionResult::Retry);
 
     // The input in its original order.
-    std::vector<std::shared_ptr<STTx const>> serialOrder = sched.serial;
-    if (!sched.fullySerial)
+    std::vector<std::shared_ptr<STTx const>> serialOrder(sched.size());
+    for (auto const& group : sched.groups)
     {
-        serialOrder.resize(sched.size());
-        for (auto const& group : sched.groups)
-        {
-            for (std::size_t k = 0; k < group.positions.size(); ++k)
-                serialOrder[group.positions[k]] = group.txns[k];
-        }
+        for (std::size_t k = 0; k < group.positions.size(); ++k)
+            serialOrder[group.positions[k]] = group.txns[k];
     }
 
     // Serial fallback: the whole input in one view, in input order.
@@ -605,9 +602,6 @@ applySchedule(
             std::ranges::count(res.outcomes, ApplyTransactionResult::Success));
         return res;
     };
-
-    if (sched.fullySerial)
-        return applySerially();
 
     res.groupCount = sched.groups.size();
     auto const firstIndex = static_cast<std::uint32_t>(OpenView(&closed).txCount());

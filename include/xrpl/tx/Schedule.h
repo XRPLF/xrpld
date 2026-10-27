@@ -68,13 +68,8 @@ struct ScheduleWave
 };
 
 /**
- * The partitioning of a canonically-ordered transaction set for parallel
- * application.
- *
- * Either the set was partitioned into `waves` of independent `groups` (the
- * parallel case), or scheduling fell back to a single serial ordering in
- * `serial` (the conservative case — see `scheduleApply`). Exactly one of the
- * two is populated; `fullySerial` says which.
+ * The partitioning of a canonically-ordered transaction set into `waves` of
+ * independent `groups` for parallel application.
  */
 struct Schedule
 {
@@ -83,20 +78,16 @@ struct Schedule
      */
     std::vector<ConflictGroup> groups;
     /**
-     * The waves in input order; empty when `fullySerial` or the input is empty.
+     * The waves in input order; empty when the input is empty.
      */
     std::vector<ScheduleWave> waves;
-    std::vector<std::shared_ptr<STTx const>> serial;
-    bool fullySerial = false;
 
     /**
-     * Total transactions scheduled, across groups or the serial list.
+     * Total transactions scheduled, across every group.
      */
     [[nodiscard]] std::size_t
     size() const
     {
-        if (fullySerial)
-            return serial.size();
         std::size_t n = 0;
         for (auto const& g : groups)
             n += g.txns.size();
@@ -120,12 +111,13 @@ struct Schedule
  * between random accounts into one group once a set holds enough of them; the
  * cap keeps a group, which applies on one thread, from serializing the pass.
  *
- * If ANY transaction declares `touchesGlobal` (a pseudo-transaction such as
- * SetFee/EnableAmendment/UNLModify, or any not-yet-migrated transactor), the
- * schedule falls back to fully serial in canonical order. This is the
- * conservative flag-ledger handling: correctness over throughput, at a cost of
- * ~1/256 of ledgers. A later version may apply the global transactions first
- * and parallelize the remainder.
+ * A transaction that declares `touchesGlobal` (a pseudo-transaction such as
+ * SetFee, EnableAmendment or UNLModify, or a transactor without a static
+ * footprint) ends the current wave and starts one of its own, which also holds
+ * the global transactions directly after it as one group in input order; the
+ * next transaction starts a new wave. The global transactions so apply after
+ * every transaction before them and before every one after them, as in a
+ * serial pass, while the transactions around them keep their groups.
  *
  * Deterministic: identical input yields an identical schedule (the groups of a
  * wave are ordered by the transaction ID of their first member, transactions

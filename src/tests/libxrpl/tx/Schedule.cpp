@@ -68,7 +68,6 @@ TEST(Schedule, disjoint_payments_form_separate_groups)
 
     auto const sched = scheduleApply(txns, env.getClosedLedger());
 
-    EXPECT_FALSE(sched.fullySerial);
     EXPECT_EQ(sched.groups.size(), 3u);
     EXPECT_EQ(sched.size(), 3u);
     for (auto const& g : sched.groups)
@@ -113,36 +112,91 @@ TEST(Schedule, shared_destination_conflicts)
     };
 
     auto const sched = scheduleApply(txns, env.getClosedLedger());
-    EXPECT_FALSE(sched.fullySerial);
     ASSERT_EQ(sched.groups.size(), 1u);
     EXPECT_EQ(sched.groups[0].txns.size(), 2u);
 }
 
-TEST(Schedule, global_transaction_forces_fully_serial)
+// A transaction with no static footprint applies after every transaction
+// before it and before every transaction after it: it is a wave of its own,
+// and the waves on either side keep their independent groups.
+TEST(Schedule, a_global_transaction_is_a_wave_of_its_own)
 {
     TxTest env;
-    Account const a("a"), b("b"), gw("gw");
+    Account const a("a"), b("b"), c("c"), d("d"), e("e"), gw("gw");
     IOU const usd("USD", gw);
-    for (auto const* acct : {&a, &b, &gw})
+    for (auto const* acct : {&a, &b, &c, &d, &e, &gw})
         env.createAccount(*acct, XRP(10000));
     env.close();
+    auto const seq = [&](Account const& acct) {
+        return env.getAccountRoot(acct.id()).getSequence();
+    };
 
-    // An OfferCreate is touchesGlobal (dynamic footprint) -> whole set serial.
+    // An OfferCreate is touchesGlobal (dynamic footprint).
     auto const offer = transactions::OfferCreateBuilder{a, usd.amount(10), XRP(10)}
-                           .setSequence(env.getAccountRoot(a.id()).getSequence())
+                           .setSequence(seq(a))
                            .setFee(XRPAmount{10})
                            .build(a.pk(), a.sk())
                            .getSTTx();
 
     std::vector<std::shared_ptr<STTx const>> const txns{
-        payment(b, gw, XRP(1), env.getAccountRoot(b.id()).getSequence()),
+        payment(b, gw, XRP(1), seq(b)),
+        payment(c, d, XRP(1), seq(c)),
         offer,
+        payment(b, e, XRP(1), seq(b) + 1),
+    };
+    ASSERT_TRUE(accessSetOf(*offer, env.getClosedLedger()).touchesGlobal);
+
+    auto const sched = scheduleApply(txns, env.getClosedLedger());
+    EXPECT_EQ(sched.size(), txns.size());
+    ASSERT_EQ(sched.waves.size(), 3u);
+
+    std::vector<std::vector<std::vector<std::size_t>>> waves;
+    for (auto const& wave : sched.waves)
+    {
+        auto& groups = waves.emplace_back();
+        for (auto g = wave.firstGroup; g < wave.endGroup; ++g)
+            groups.push_back(sched.groups[g].positions);
+        std::ranges::sort(groups);
+    }
+    EXPECT_EQ(
+        waves, (std::vector<std::vector<std::vector<std::size_t>>>{{{0}, {1}}, {{2}}, {{3}}}));
+    EXPECT_EQ(sched.waves[1].firstPosition, 2u);
+    EXPECT_EQ(sched.waves[1].endPosition, 3u);
+    EXPECT_TRUE(sched.waves[1].keys.empty());
+}
+
+// Consecutive global transactions apply in input order in one group of one wave.
+TEST(Schedule, consecutive_global_transactions_share_a_group)
+{
+    TxTest env;
+    Account const a("a"), b("b"), c("c"), d("d"), gw("gw");
+    IOU const usd("USD", gw);
+    for (auto const* acct : {&a, &b, &c, &d, &gw})
+        env.createAccount(*acct, XRP(10000));
+    env.close();
+    auto const offer = [&](Account const& acct) {
+        return transactions::OfferCreateBuilder{acct, usd.amount(10), XRP(10)}
+            .setSequence(env.getAccountRoot(acct.id()).getSequence())
+            .setFee(XRPAmount{10})
+            .build(acct.pk(), acct.sk())
+            .getSTTx();
+    };
+
+    std::vector<std::shared_ptr<STTx const>> const txns{
+        offer(a),
+        offer(b),
+        payment(c, d, XRP(1), env.getAccountRoot(c.id()).getSequence()),
     };
 
     auto const sched = scheduleApply(txns, env.getClosedLedger());
-    EXPECT_TRUE(sched.fullySerial);
-    EXPECT_TRUE(sched.groups.empty());
-    EXPECT_EQ(sched.serial.size(), 2u);
+    EXPECT_EQ(sched.size(), txns.size());
+    ASSERT_EQ(sched.waves.size(), 2u);
+    ASSERT_EQ(sched.waves[0].endGroup - sched.waves[0].firstGroup, 1u);
+    EXPECT_EQ(sched.groups[sched.waves[0].firstGroup].positions, (std::vector<std::size_t>{0, 1}));
+    EXPECT_EQ(sched.groups[sched.waves[0].firstGroup].txns[0], txns[0]);
+    EXPECT_EQ(sched.groups[sched.waves[0].firstGroup].txns[1], txns[1]);
+    ASSERT_EQ(sched.waves[1].endGroup - sched.waves[1].firstGroup, 1u);
+    EXPECT_EQ(sched.groups[sched.waves[1].firstGroup].positions, (std::vector<std::size_t>{2}));
 }
 
 // The headline correctness property the scheduler must guarantee: any two
@@ -172,7 +226,6 @@ TEST(Schedule, groups_are_pairwise_independent)
 
     auto const& base = env.getClosedLedger();
     auto const sched = scheduleApply(txns, base);
-    ASSERT_FALSE(sched.fullySerial);
 
     // Every transaction is scheduled exactly once.
     EXPECT_EQ(sched.size(), txns.size());
@@ -270,7 +323,6 @@ TEST(Schedule, groups_are_the_connected_conflicts)
     ASSERT_LT(expected.size(), txns.size());
 
     auto const sched = scheduleApply(txns, base);
-    ASSERT_FALSE(sched.fullySerial);
     ASSERT_EQ(sched.groups.size(), expected.size());
     for (std::size_t g = 0; g < expected.size(); ++g)
     {
@@ -347,7 +399,6 @@ TEST(Schedule, a_group_over_the_cap_starts_a_wave)
 
     auto const sched = scheduleApply(txns, env.getClosedLedger(), 2);
 
-    ASSERT_FALSE(sched.fullySerial);
     EXPECT_EQ(sched.size(), txns.size());
     ASSERT_EQ(sched.waves.size(), 2u);
 
@@ -424,7 +475,6 @@ TEST(Schedule, waves_cap_a_percolating_payment_set)
     EXPECT_EQ(unbounded.groups.size(), whole.size());
 
     auto const sched = scheduleApply(txns, base, kCap);
-    ASSERT_FALSE(sched.fullySerial);
     ASSERT_GT(sched.waves.size(), 1u);
     EXPECT_EQ(sched.size(), txns.size());
 

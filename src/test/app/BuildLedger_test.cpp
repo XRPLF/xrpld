@@ -9,14 +9,22 @@
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/main/Application.h>
 
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/core/Job.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
+#include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STArray.h>
+#include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/STTx.h>
+#include <xrpl/protocol/TxFlags.h>
+#include <xrpl/protocol/TxFormats.h>
 
 #include <cstddef>
 #include <future>
@@ -138,12 +146,72 @@ class BuildLedger_test : public beast::unit_test::Suite
         BEAST_EXPECT(jobs.getJobCountTotal(JtReleaseViews) == 0);
     }
 
+    void
+    testPseudoTransactionKeepsScheduledPass()
+    {
+        testcase("a pseudo-transaction among the payments keeps the scheduled pass");
+        using namespace jtx;
+        Env env{*this};
+        std::vector<Account> accounts;
+        accounts.reserve(kAccounts);
+        for (int i = 0; i < kAccounts; ++i)
+            accounts.emplace_back("acct" + std::to_string(i));
+        for (auto const& a : accounts)
+            env.fund(XRP(10'000), a);
+        env.close();
+        for (int i = 0; i + 1 < kAccounts; ++i)
+            env(pay(accounts[i], accounts[i + 1], XRP(1 + i)));
+        std::shared_ptr<Ledger const> const parent = env.app().getLedgerMaster().getClosedLedger();
+        std::vector<std::shared_ptr<STTx const>> txs;
+        for (auto const& [tx, meta] : env.app().getOpenLedger().current()->txs)
+            txs.push_back(tx);
+
+        // The EnableAmendment vote of the ledger after a flag ledger.
+        uint256 const amendment{1};
+        txs.push_back(std::make_shared<STTx const>(ttAMENDMENT, [&](STObject& obj) {
+            obj.setAccountID(sfAccount, AccountID());
+            obj.setFieldH256(sfAmendment, amendment);
+            obj.setFieldU32(sfLedgerSequence, parent->header().seq + 1);
+            obj.setFieldU32(sfFlags, tfGotMajority);
+        }));
+        env.app().getJobQueue().rendezvous();
+
+        CanonicalTXSet set{parent->header().hash};
+        for (auto const& tx : txs)
+            set.insert(tx);
+        std::set<TxID> failed;
+        BuildLedgerTimes times;
+        auto const res = parent->header().closeTimeResolution;
+        auto const built = buildLedger(
+            parent,
+            parent->header().closeTime + res,
+            true,
+            res,
+            env.app(),
+            set,
+            failed,
+            env.journal,
+            &times);
+
+        BEAST_EXPECT(failed.empty());
+        BEAST_EXPECT(std::distance(built->txs.begin(), built->txs.end()) == kAccounts);
+        auto const amendments = built->read(keylet::amendments());
+        BEAST_EXPECT(
+            amendments && amendments->isFieldPresent(sfMajorities) &&
+            amendments->getFieldArray(sfMajorities).size() == 1 &&
+            amendments->getFieldArray(sfMajorities)[0].getFieldH256(sfAmendment) == amendment);
+        // Only the scheduled pass applies conflict groups.
+        BEAST_EXPECT(times.groupsUs > 0);
+        BEAST_EXPECT(times.mergeUs > 0);
+    }
+
 public:
     void
     run() override
     {
         testReadsOpenLedgerEntriesFromCache();
         testReleasesViewsOnJob();
+        testPseudoTransactionKeepsScheduledPass();
     }
 };
 

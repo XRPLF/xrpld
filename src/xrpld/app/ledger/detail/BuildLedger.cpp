@@ -213,8 +213,8 @@ struct ScheduledPass
  * outcome the serial first pass would give it, and is erased from `txns`
  * (applied or failed) or left there (retry) exactly as that pass would.
  *
- * @return what the pass did, or std::nullopt when the set has to apply
- *         serially; `txns` then holds every transaction not already in `built`.
+ * @return what the pass did, or std::nullopt when `view` already holds
+ *         transactions; `txns` is then unchanged.
  */
 std::optional<ScheduledPass>
 applyFirstPassScheduled(
@@ -248,11 +248,6 @@ applyFirstPassScheduled(
     auto const sched = scheduleApply(ordered, built, scheduleGroupCap(ordered.size(), workers));
     if (times != nullptr)
         times->scheduleUs = perf::elapsedUs(scheduleStart);
-    if (sched.fullySerial)
-    {
-        JLOG(j.debug()) << "Parallel apply: serial pass, a transaction touches global state";
-        return std::nullopt;
-    }
 
     auto res = applySchedule(app, built, view, sched, true, j, workers);
     auto const releaseStart = std::chrono::steady_clock::now();

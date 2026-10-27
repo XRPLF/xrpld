@@ -16,6 +16,8 @@
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/ReadView.h>
+#include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Fees.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
@@ -367,35 +369,121 @@ TEST(ScheduledApply, threaded_matches_serial_across_many_groups)
     }
 }
 
-TEST(ScheduledApply, fully_serial_path_also_matches)
+TEST(ScheduledApply, global_transaction_wave_matches_serial)
 {
     TxTest env;
-    Account const a("a"), b("b"), gw("gw");
+    Account const a("a"), b("b"), c("c"), d("d"), gw("gw");
     IOU const usd("USD", gw);
-    for (auto const* acct : {&a, &b, &gw})
+    for (auto const* acct : {&a, &b, &c, &d, &gw})
         env.createAccount(*acct, XRP(10000));
     env.close();
 
     auto const& closed = *env.getClosedLedgerPtr();
+    auto const seqB = env.getAccountRoot(b.id()).getSequence();
 
-    // An OfferCreate is touchesGlobal -> scheduleApply falls back to fully
-    // serial; applyScheduled then applies the whole set in canonical order.
+    // An OfferCreate is touchesGlobal, so it applies in a wave of its own
+    // between the payments before and after it.
     auto const offer = transactions::OfferCreateBuilder{a, usd.amount(10), XRP(10)}
                            .setSequence(env.getAccountRoot(a.id()).getSequence())
                            .setFee(XRPAmount{10})
                            .build(a.pk(), a.sk())
                            .getSTTx();
     std::vector<std::shared_ptr<STTx const>> const txns{
-        payment(b, gw, XRP(1), env.getAccountRoot(b.id()).getSequence()),
+        payment(b, gw, XRP(1), seqB),
+        payment(c, d, XRP(1), env.getAccountRoot(c.id()).getSequence()),
         offer,
+        payment(b, a, XRP(1), seqB + 1),
     };
 
-    auto const serialRoot = serialStateRoot(env, closed, txns);
-    auto const [scheduledRoot, res] = scheduledStateRoot(env, closed, txns);
+    auto const [serial, serialOutcomes] = serialPass(env, closed, txns, true);
+    for (unsigned const workers : {1u, 4u})
+    {
+        auto const [scheduled, res] = scheduledPass(env, closed, txns, true, workers);
+        EXPECT_FALSE(res.fullySerial);
+        EXPECT_EQ(res.groupCount, 4u);
+        EXPECT_EQ(res.outcomes, serialOutcomes);
+        EXPECT_NE(serial->header().accountHash, closed.header().accountHash);
+        EXPECT_EQ(scheduled->header().accountHash, serial->header().accountHash);
+        EXPECT_EQ(scheduled->header().txHash, serial->header().txHash);
+    }
+}
 
-    EXPECT_TRUE(res.fullySerial);
-    EXPECT_NE(serialRoot, uint256{});
-    EXPECT_EQ(serialRoot, scheduledRoot);
+namespace {
+
+// A SetFee pseudo-transaction for the ledger after `closed`, valid under its rules.
+std::shared_ptr<STTx const>
+setFee(Ledger const& closed)
+{
+    auto const& rules = closed.rules();
+    return std::make_shared<STTx const>(ttFEE, [&](STObject& obj) {
+        obj.setAccountID(sfAccount, AccountID());
+        obj.setFieldU32(sfLedgerSequence, closed.header().seq + 1);
+        if (rules.enabled(featureXRPFees))
+        {
+            obj.setFieldAmount(sfBaseFeeDrops, XRPAmount{20});
+            obj.setFieldAmount(sfReserveBaseDrops, XRPAmount{1'000'000});
+            obj.setFieldAmount(sfReserveIncrementDrops, XRPAmount{200'000});
+        }
+        else
+        {
+            obj.setFieldU64(sfBaseFee, 20);
+            obj.setFieldU32(sfReserveBase, 1'000'000);
+            obj.setFieldU32(sfReserveIncrement, 200'000);
+            obj.setFieldU32(sfReferenceFeeUnits, 10);
+        }
+        if (rules.enabled(featureSmartEscrow))
+        {
+            obj.setFieldU32(sfGasLimit, 1'000);
+            obj.setFieldU32(sfBytecodeSizeLimit, 1'000);
+            obj.setFieldU32(sfGasPrice, kMinGasPrice);
+        }
+    });
+}
+
+}  // namespace
+
+// The ledger after a flag ledger carries the SetFee and EnableAmendment
+// pseudo-transactions among the payments; the payments still apply in
+// independent groups and the ledger matches a serial pass.
+TEST(ScheduledApply, pseudo_transaction_keeps_the_scheduled_pass)
+{
+    TxTest env;
+    constexpr int kPairs = 8;
+    std::vector<Account> accts;
+    accts.reserve(kPairs * 2);
+    for (int i = 0; i < kPairs * 2; ++i)
+        accts.emplace_back("ps" + std::to_string(i));
+    for (auto const& a : accts)
+        env.createAccount(a, XRP(10000));
+    env.close();
+
+    auto const& closed = *env.getClosedLedgerPtr();
+    auto const fee = setFee(closed);
+    std::vector<std::shared_ptr<STTx const>> txns;
+    for (int p = 0; p < kPairs; ++p)
+    {
+        if (p == kPairs / 2)
+            txns.push_back(fee);
+        auto const& from = accts[2 * p];
+        auto const& to = accts[(2 * p) + 1];
+        txns.push_back(payment(from, to, XRP(p + 1), env.getAccountRoot(from.id()).getSequence()));
+    }
+
+    auto const [serial, serialOutcomes] = serialPass(env, closed, txns, true);
+    ASSERT_EQ(
+        std::ranges::count(serialOutcomes, ApplyTransactionResult::Success),
+        static_cast<std::ptrdiff_t>(txns.size()));
+    ASSERT_TRUE(serial->read(keylet::feeSettings()));
+
+    for (unsigned const workers : {1u, 4u})
+    {
+        auto const [scheduled, res] = scheduledPass(env, closed, txns, true, workers);
+        EXPECT_FALSE(res.fullySerial);
+        EXPECT_EQ(res.groupCount, txns.size());
+        EXPECT_EQ(res.outcomes, serialOutcomes);
+        EXPECT_EQ(scheduled->header().accountHash, serial->header().accountHash);
+        EXPECT_EQ(scheduled->header().txHash, serial->header().txHash);
+    }
 }
 
 TEST(ScheduledApply, transaction_tree_matches_serial)
