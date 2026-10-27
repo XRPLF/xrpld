@@ -73,11 +73,12 @@ private:
         add(JtTransaction,       "transaction",          maxLimit,   250ms,  1000ms);
         add(JtBatch,             "batch",                maxLimit,   250ms,  1000ms);
         add(JtAdvance,           "advanceLedger",        maxLimit,     0ms,     0ms);
-        add(JtPubledger,         "publishNewLedger",     maxLimit,  3000ms,  4500ms);
+        // Ledger saves take one worker: they serialise on the transaction database, and a
+        // save waiting on storage must not hold the workers consensus jobs need.
+        add(JtPubledger,         "publishNewLedger",            1,  3000ms,  4500ms);
         add(JtTxnData,          "fetchTxnData",                5,     0ms,     0ms);
         add(JtWal,               "writeAhead",           maxLimit,  1000ms,  2500ms);
         add(JtValidationT,      "trustedValidation",    maxLimit,   500ms,  1500ms);
-        add(JtLedgerWrite,      "writeLedgerNodes",            1,     0ms,     0ms);
         add(JtReleaseViews,     "releaseViews",                1,     0ms,     0ms);
         add(JtWrite,             "writeObjects",         maxLimit,  1750ms,  2500ms);
         add(JtAccept,            "acceptLedger",         maxLimit,     0ms,     0ms);

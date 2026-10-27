@@ -133,6 +133,23 @@ DatabaseRotatingImp::store(NodeObjectType type, Blob&& data, UInt256 const& hash
 }
 
 void
+DatabaseRotatingImp::storeBatch(Batch const& batch, std::uint32_t)
+{
+    // Each part goes to the backend that is writable when the part starts.
+    forEachBackendBatch(batch, [this](Batch const& part) {
+        auto const backend = [&] {
+            std::scoped_lock const lock(mutex_);
+            return writableBackend_;
+        }();
+        backend->storeBatch(part);
+    });
+    std::uint64_t bytes = 0;
+    for (auto const& obj : batch)
+        bytes += obj->getData().size();
+    storeStats(batch.size(), bytes);
+}
+
+void
 DatabaseRotatingImp::sweep()
 {
     // Nothing to do.

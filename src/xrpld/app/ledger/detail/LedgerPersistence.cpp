@@ -10,8 +10,12 @@
 #include <xrpl/ledger/PendingSaves.h>
 #include <xrpl/ledger/entries/FeeSettingsEntry.h>
 #include <xrpl/nodestore/Database.h>
+#include <xrpl/nodestore/NodeObject.h>
+#include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/Indexes.h>  // IWYU pragma: keep
+#include <xrpl/protocol/LedgerHeader.h>
 #include <xrpl/protocol/Rules.h>
+#include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/SystemParameters.h>  // IWYU pragma: keep
 #include <xrpl/rdb/RelationalDatabase.h>
 
@@ -20,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
 
 namespace xrpl {
 
@@ -37,9 +42,6 @@ saveValidatedLedger(
         JLOG(j.debug()) << "Save aborted";
         return true;
     }
-
-    // The ledger's deferred nodes reach the backend before its header does.
-    registry.getNodeStore().writeDeferred();
 
     auto& db = registry.getRelationalDatabase();
 
@@ -82,18 +84,37 @@ pendSaveValidated(
         return true;
     }
 
-    // See if we can use the JobQueue.
-    if (!isSynchronous &&
-        registry.getJobQueue().addJob(
-            isCurrent ? JtPubledger : JtPuboldledger,
-            "Pub" + std::to_string(ledger->seq()),
-            [&registry, ledger, isCurrent] { saveValidatedLedger(registry, ledger, isCurrent); }))
+    // The header object joins the ledger's deferred nodes, and the SQL save
+    // starts only once the NodeStore writer has written them all.
     {
-        return true;
+        Serializer s(128);
+        s.add32(HashPrefix::LedgerMaster);
+        addRaw(ledger->header(), s);
+        registry.getNodeStore().storeDeferred(
+            {NodeObject::createObject(
+                NodeObjectType::Ledger, std::move(s.modData()), ledger->header().hash)},
+            ledger->header().seq);
     }
 
-    // The JobQueue won't do the Job.  Do the save synchronously.
-    return saveValidatedLedger(registry, ledger, isCurrent);
+    if (isSynchronous)
+    {
+        registry.getNodeStore().waitDeferredWrites();
+        return saveValidatedLedger(registry, ledger, isCurrent);
+    }
+
+    registry.getNodeStore().afterDeferredWrites([&registry, ledger, isCurrent] {
+        if (!registry.getJobQueue().addJob(
+                isCurrent ? JtPubledger : JtPuboldledger,
+                "Pub" + std::to_string(ledger->seq()),
+                [&registry, ledger, isCurrent] {
+                    saveValidatedLedger(registry, ledger, isCurrent);
+                }))
+        {
+            // The JobQueue won't do the Job.  Do the save here.
+            saveValidatedLedger(registry, ledger, isCurrent);
+        }
+    });
+    return true;
 }
 
 std::shared_ptr<Ledger>

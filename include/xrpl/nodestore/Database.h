@@ -13,14 +13,17 @@
 #include <xrpl/nodestore/Types.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -104,8 +107,15 @@ public:
     store(NodeObjectType type, Blob&& data, UInt256 const& hash, std::uint32_t ledgerSeq) = 0;
 
     /**
-     * Make objects fetchable at once and leave their backend writes to
-     * writeDeferred().
+     * Called once a deferred batch is in the backend, with its object count
+     * and the time its write took.
+     */
+    using DeferredDone =
+        std::function<void(std::size_t objects, std::chrono::microseconds elapsed)>;
+
+    /**
+     * Make objects fetchable at once and hand their backend writes to the
+     * deferred writer thread, which writes batches in the order deferred.
      *
      * Until written, fetchNodeObject() and asyncFetch() return the objects
      * from memory, ahead of any cache or backend lookup.
@@ -113,22 +123,27 @@ public:
      * @note This can be called concurrently.
      * @param batch The objects to store.
      * @param ledgerSeq The sequence of the ledger the objects belong to.
+     * @param done Called on the writer thread once the batch is written.
      */
     void
-    storeDeferred(Batch&& batch, std::uint32_t ledgerSeq);
+    storeDeferred(Batch&& batch, std::uint32_t ledgerSeq, DeferredDone done = {});
 
     /**
-     * Write every object deferred by storeDeferred() to the backend through
-     * store().
+     * Run a function once every batch deferred before the call is in the
+     * backend.
      *
-     * When it returns, every object deferred before the call is in the
-     * backend: a concurrent call that took some of them first is waited for.
-     * Each object stays fetchable from memory until its write completes.
-     *
-     * @return The number of objects this call wrote.
+     * @param fn Run at once on the caller when no deferred batch is pending,
+     *        otherwise on the writer thread after those batches; it must not
+     *        call waitDeferredWrites().
      */
-    std::size_t
-    writeDeferred();
+    void
+    afterDeferredWrites(std::function<void()> fn);
+
+    /**
+     * Block until every batch deferred before the call is in the backend.
+     */
+    void
+    waitDeferredWrites();
 
     /**
      * Distinct objects deferred and not yet written.
@@ -302,6 +317,23 @@ protected:
     }
 
     /**
+     * Write objects to the backend, as store() does for each; the deferred
+     * writer's path.
+     *
+     * @param batch The objects to write.
+     * @param ledgerSeq The sequence of the ledger the objects belong to.
+     */
+    virtual void
+    storeBatch(Batch const& batch, std::uint32_t ledgerSeq);
+
+    /**
+     * Call `write` on `batch` in parts of at most kBatchWriteLimitSize
+     * objects, the most a Backend::storeBatch() takes.
+     */
+    static void
+    forEachBackendBatch(Batch const& batch, std::function<void(Batch const&)> const& write);
+
+    /**
      * The deferred object with this hash, or nullptr if none is pending.
      */
     [[nodiscard]] std::shared_ptr<NodeObject>
@@ -328,15 +360,38 @@ private:
     {
         Batch objects;
         std::uint32_t ledgerSeq;
+        DeferredDone done;
     };
 
     // Objects from storeDeferred() not yet in the backend, by hash, and the
-    // batches still to write. deferredWriteMutex_ serializes writeDeferred().
+    // batches the writer thread still has to write, oldest first.
     mutable std::mutex deferredMutex_;
-    std::mutex deferredWriteMutex_;
+    std::condition_variable deferredCondVar_;
     HashMap<UInt256, std::shared_ptr<NodeObject>> deferred_;
-    std::vector<DeferredBatch> deferredQueue_;
+    std::deque<DeferredBatch> deferredQueue_;
     std::atomic<std::size_t> deferredSize_{0};
+    bool deferredWriting_ = false;
+    bool deferredWriterRunning_ = false;
+    bool deferredStopping_ = false;
+    std::thread deferredWriter_;
+
+    // Queue a batch for the writer thread, starting it on first use; once the
+    // writer has stopped, write the batch on the caller instead.
+    void
+    pushDeferred(DeferredBatch&& batch);
+
+    // Write one batch to the backend and drop its objects from memory.
+    void
+    writeBatch(DeferredBatch& batch);
+
+    // The writer thread: write queued batches in order until stopped and
+    // drained.
+    void
+    runDeferredWriter();
+
+    // Drain and join the writer thread.
+    void
+    stopDeferredWriter();
 
     std::atomic<bool> readStopping_ = false;
     std::atomic<int> readThreads_ = 0;

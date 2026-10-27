@@ -27,6 +27,7 @@
 #include <xrpl/shamap/SHAMap.h>
 #include <xrpl/shamap/SHAMapTreeNode.h>
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +49,49 @@ namespace xrpl::test {
 class BuildLedgerFlush_test : public beast::unit_test::Suite
 {
     static constexpr int kAccounts = 24;
+
+    // Holds the NodeStore writer inside the report of a one-object batch until released, so
+    // batches deferred meanwhile stay in memory.
+    class WriterHold
+    {
+        std::mutex m_;
+        std::condition_variable cv_;
+        bool entered_ = false;
+        bool released_ = false;
+
+    public:
+        explicit WriterHold(node_store::Database& db)
+        {
+            db.storeDeferred(
+                {NodeObject::createObject(NodeObjectType::Unknown, Blob{1, 2, 3}, UInt256{1})},
+                1,
+                [this](std::size_t, std::chrono::microseconds) {
+                    std::unique_lock lock(m_);
+                    entered_ = true;
+                    cv_.notify_all();
+                    cv_.wait(lock, [this] { return released_; });
+                });
+            std::unique_lock lock(m_);
+            cv_.wait(lock, [this] { return entered_; });
+        }
+
+        WriterHold(WriterHold const&) = delete;
+        WriterHold&
+        operator=(WriterHold const&) = delete;
+
+        ~WriterHold()
+        {
+            release();
+        }
+
+        void
+        release()
+        {
+            std::scoped_lock const lock(m_);
+            released_ = true;
+            cv_.notify_all();
+        }
+    };
 
     struct Fixture
     {
@@ -164,9 +208,10 @@ class BuildLedgerFlush_test : public beast::unit_test::Suite
             fx.env.app().getLedgerMaster().getClosedLedger();
         auto set = randomTxs(fx, *parent, rng);
 
+        // The writer is held, so the build's nodes stay in memory.
+        WriterHold hold(db);
         auto const storedBefore = db.getStoreCount();
         auto const built = build(fx, parent, set);
-        // No backend write on the build.
         BEAST_EXPECT(db.getStoreCount() == storedBefore);
 
         // A peer's TMGetObjectByHash reads through Database::fetchNodeObject.
@@ -208,10 +253,10 @@ class BuildLedgerFlush_test : public beast::unit_test::Suite
         BEAST_EXPECT(asyncFound == nodes);
 
         // After the write every node is in the backend and still fetchable.
-        auto const written = db.writeDeferred();
-        BEAST_EXPECT(written > 0);
+        hold.release();
+        db.waitDeferredWrites();
         BEAST_EXPECT(db.deferredCount() == 0);
-        BEAST_EXPECT(db.getStoreCount() == storedBefore + written);
+        BEAST_EXPECT(db.getStoreCount() > storedBefore);
         found = 0;
         forEachNode(*built, [&](SHAMapTreeNode& node) {
             auto const obj = db.fetchNodeObject(node.getHash().asUInt256(), built->seq());
@@ -224,7 +269,7 @@ class BuildLedgerFlush_test : public beast::unit_test::Suite
     void
     testConsensusWritesAfterAccept()
     {
-        testcase("a closed ledger's nodes are written by the write job");
+        testcase("a closed ledger's nodes are written by the NodeStore writer");
         using namespace jtx;
         Fixture fx(*this);
         auto& db = fx.env.app().getNodeStore();
@@ -233,6 +278,7 @@ class BuildLedgerFlush_test : public beast::unit_test::Suite
         auto const storedBefore = db.getStoreCount();
         fx.env.close();
         fx.env.app().getJobQueue().rendezvous();
+        db.waitDeferredWrites();
 
         BEAST_EXPECT(db.deferredCount() == 0);
         BEAST_EXPECT(db.getStoreCount() > storedBefore);

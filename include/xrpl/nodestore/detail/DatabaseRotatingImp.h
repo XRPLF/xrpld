@@ -8,6 +8,7 @@
 #include <xrpl/nodestore/DatabaseRotating.h>
 #include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/nodestore/Scheduler.h>
+#include <xrpl/nodestore/Types.h>
 
 #include <atomic>
 #include <cstdint>
@@ -63,6 +64,9 @@ public:
 
     void
     store(NodeObjectType type, Blob&& data, UInt256 const& hash, std::uint32_t) override;
+
+    void
+    storeBatch(Batch const& batch, std::uint32_t ledgerSeq) override;
 
     void
     sync() override;

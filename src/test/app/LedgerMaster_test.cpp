@@ -13,13 +13,25 @@
 #include <xrpl/basics/ToString.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/contract.h>
+#include <xrpl/beast/core/CurrentThreadName.h>
 #include <xrpl/beast/unit_test/suite.h>
+#include <xrpl/beast/utility/Journal.h>
+#include <xrpl/config/BasicConfig.h>
+#include <xrpl/config/Constants.h>
+#include <xrpl/core/Job.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/json/json_value.h>
+#include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/PendingSaves.h>
+#include <xrpl/nodestore/Backend.h>
+#include <xrpl/nodestore/Database.h>
+#include <xrpl/nodestore/Factory.h>
+#include <xrpl/nodestore/Manager.h>
 #include <xrpl/nodestore/NodeObject.h>
+#include <xrpl/nodestore/Scheduler.h>
+#include <xrpl/nodestore/Types.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/SField.h>
@@ -30,8 +42,13 @@
 #include <xrpl/tx/apply.h>
 
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <sstream>
@@ -41,6 +58,164 @@
 #include <vector>
 
 namespace xrpl::test {
+
+namespace {
+
+// Objects of every GatedBackend, whether its writes may proceed, and the name of the
+// thread of each write.
+struct GatedStore
+{
+    std::mutex m;
+    std::condition_variable cv;
+    bool open = true;
+    std::map<uint256, std::shared_ptr<NodeObject>> objects;
+    std::vector<std::string> writers;
+
+    void
+    setOpen(bool o)
+    {
+        std::scoped_lock const lock(m);
+        open = o;
+        cv.notify_all();
+    }
+};
+
+// A NodeStore backend in memory whose writes wait while its store is closed.
+class GatedBackend : public node_store::Backend
+{
+    GatedStore& store_;
+    bool open_ = false;
+
+public:
+    explicit GatedBackend(GatedStore& store) : store_(store)
+    {
+    }
+
+    std::string
+    getName() override
+    {
+        return "GatedMemory";
+    }
+
+    void
+    open(bool) override
+    {
+        open_ = true;
+    }
+
+    bool
+    isOpen() override
+    {
+        return open_;
+    }
+
+    void
+    close() override
+    {
+        open_ = false;
+    }
+
+    node_store::Status
+    fetch(uint256 const& hash, std::shared_ptr<NodeObject>* pObject) override
+    {
+        std::scoped_lock const lock(store_.m);
+        auto const it = store_.objects.find(hash);
+        if (it == store_.objects.end())
+        {
+            pObject->reset();
+            return node_store::Status::NotFound;
+        }
+        *pObject = it->second;
+        return node_store::Status::Ok;
+    }
+
+    void
+    store(std::shared_ptr<NodeObject> const& object) override
+    {
+        std::unique_lock lock(store_.m);
+        store_.cv.wait(lock, [this] { return store_.open; });
+        store_.writers.push_back(beast::getCurrentThreadName());
+        store_.objects.emplace(object->getHash(), object);
+    }
+
+    void
+    storeBatch(node_store::Batch const& batch) override
+    {
+        for (auto const& object : batch)
+            store(object);
+    }
+
+    void
+    sync() override
+    {
+    }
+
+    void
+    forEach(std::function<void(std::shared_ptr<NodeObject>)> f) override
+    {
+        std::vector<std::shared_ptr<NodeObject>> objects;
+        {
+            std::scoped_lock const lock(store_.m);
+            for (auto const& [hash, object] : store_.objects)
+                objects.push_back(object);
+        }
+        for (auto const& object : objects)
+            f(object);
+    }
+
+    int
+    getWriteLoad() override
+    {
+        return 0;
+    }
+
+    void
+    setDeletePath() override
+    {
+    }
+
+    [[nodiscard]] int
+    fdRequired() const override
+    {
+        return 0;
+    }
+};
+
+// Registers GatedBackend as NodeStore type "GatedMemory" for its lifetime.
+class GatedFactory : public node_store::Factory
+{
+public:
+    GatedStore store;
+
+    GatedFactory()
+    {
+        node_store::Manager::instance().insert(*this);
+    }
+
+    GatedFactory(GatedFactory const&) = delete;
+    GatedFactory&
+    operator=(GatedFactory const&) = delete;
+
+    ~GatedFactory() override
+    {
+        node_store::Manager::instance().erase(*this);
+    }
+
+    [[nodiscard]] std::string
+    getName() const override
+    {
+        return "GatedMemory";
+    }
+
+    std::unique_ptr<node_store::Backend>
+    createInstance(std::size_t, Section const&, std::size_t, node_store::Scheduler&, beast::Journal)
+        override
+    {
+        return std::make_unique<GatedBackend>(store);
+    }
+};
+
+}  // namespace
 
 class LedgerMaster_test : public beast::unit_test::Suite
 {
@@ -330,7 +505,10 @@ class LedgerMaster_test : public beast::unit_test::Suite
     // The next ledger after the last closed one, holding stx, built and
     // accepted here so that LedgerMaster has neither saved nor published it.
     static std::shared_ptr<Ledger const>
-    makeNextLedger(jtx::Env& env, std::shared_ptr<STTx const> const& stx)
+    makeNextLedger(
+        jtx::Env& env,
+        std::shared_ptr<STTx const> const& stx,
+        node_store::Batch* deferred = nullptr)
     {
         using namespace std::chrono_literals;
         auto const prev = env.app().getLedgerMaster().getClosedLedger();
@@ -341,8 +519,19 @@ class LedgerMaster_test : public beast::unit_test::Suite
             accum.apply(*next);
         }
         next->updateSkipList();
-        next->stateMap().flushDirty(NodeObjectType::AccountNode);
-        next->txMap().flushDirty(NodeObjectType::TransactionNode);
+        if (deferred != nullptr)
+        {
+            // As a consensus build does: nodes in memory, written by the NodeStore writer.
+            next->stateMap().flushDirty(NodeObjectType::AccountNode, *deferred);
+            next->txMap().flushDirty(NodeObjectType::TransactionNode, *deferred);
+            env.app().getNodeStore().storeDeferred(
+                node_store::Batch{*deferred}, next->header().seq);
+        }
+        else
+        {
+            next->stateMap().flushDirty(NodeObjectType::AccountNode);
+            next->txMap().flushDirty(NodeObjectType::TransactionNode);
+        }
         next->unshare();
         if (!next->setAccepted(next->header().closeTime, next->header().closeTimeResolution, true))
             Throw<std::runtime_error>("makeNextLedger: ledger could not be accepted");
@@ -419,6 +608,70 @@ class LedgerMaster_test : public beast::unit_test::Suite
         BEAST_EXPECT(db.getHashByIndex(seq) == next->header().hash);
     }
 
+    // Wait for the SQL save of a ledger; false after ten seconds.
+    [[nodiscard]] static bool
+    waitSaved(jtx::Env& env, LedgerIndex seq, uint256 const& hash)
+    {
+        using namespace std::chrono_literals;
+        for (int i = 0; i < 1000; ++i)
+        {
+            if (!env.app().getPendingSaves().pending(seq) &&
+                env.app().getRelationalDatabase().getHashByIndex(seq) == hash)
+                return true;
+            std::this_thread::sleep_for(10ms);
+        }
+        return false;
+    }
+
+    // Publishing a validated ledger whose nodes are still deferred leaves their backend write
+    // to the NodeStore writer: no publish job runs, or waits, until the nodes are written, the
+    // SQL save follows them, and no backend write happens on a publish job.
+    void
+    testPublishLeavesNodeWrites(FeatureBitset features)
+    {
+        testcase("publish leaves node writes to the NodeStore writer");
+
+        using namespace test::jtx;
+        GatedFactory factory;
+        Env env{
+            *this,
+            envconfig([](std::unique_ptr<Config> cfg) {
+                cfg->overwrite(Sections::kNodeDatabase, Keys::kType, "GatedMemory");
+                return cfg;
+            }),
+            features};
+        Account const alice{"alice"};
+        env.fund(XRP(1000), alice);
+        env.close();
+        env.app().getJobQueue().rendezvous();
+
+        factory.store.setOpen(false);
+        node_store::Batch nodes;
+        auto const next = makeNextLedger(env, env.jt(noop(alice)).stx, &nodes);
+        auto const seq = next->header().seq;
+        BEAST_EXPECT(!nodes.empty());
+
+        env.app().getLedgerMaster().checkAccept(next);
+        BEAST_EXPECT(waitPublished(env, seq));
+        BEAST_EXPECT(env.app().getJobQueue().getJobCountTotal(JtPubledger) == 0);
+        BEAST_EXPECT(env.app().getRelationalDatabase().getHashByIndex(seq) != next->header().hash);
+
+        factory.store.setOpen(true);
+        BEAST_EXPECT(waitSaved(env, seq, next->header().hash));
+        env.app().getJobQueue().rendezvous();
+
+        std::scoped_lock const lock(factory.store.m);
+        std::size_t stored = 0;
+        for (auto const& obj : nodes)
+            stored += factory.store.objects.contains(obj->getHash()) ? 1 : 0;
+        BEAST_EXPECT(stored == nodes.size());
+        BEAST_EXPECT(factory.store.objects.contains(next->header().hash));
+        std::size_t onPublish = 0;
+        for (auto const& name : factory.store.writers)
+            onPublish += name.starts_with("j:Pub") ? 1 : 0;
+        BEAST_EXPECT(onPublish == 0);
+    }
+
 public:
     void
     run() override
@@ -437,6 +690,7 @@ public:
         testPublishSave(features, "", false);
         testPublishSave(features, "ledger", true);
         testPublishSave(features, "transactions", true);
+        testPublishLeavesNodeWrites(features);
     }
 };
 

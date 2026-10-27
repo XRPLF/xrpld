@@ -24,6 +24,7 @@
 #include <xrpl/config/Constants.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/core/PerfLog.h>
+#include <xrpl/nodestore/Database.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/SecretKey.h>
@@ -478,9 +479,11 @@ class PerfJournal_test : public beast::unit_test::Suite
         (*env)(pay(c, d, XRP(10)));
         (*env)(pay(e, f, XRP(10)));
         env->app().getJobQueue().rendezvous();
+        env->app().getNodeStore().waitDeferredWrites();
         clearLines();
         env->close();
         env->app().getJobQueue().rendezvous();
+        env->app().getNodeStore().waitDeferredWrites();
 
         auto const seq = std::to_string(env->closed()->seq());
         bool const parallel = parallelApplyEnabledFrom(std::getenv("XRPL_PARALLEL_APPLY"));
