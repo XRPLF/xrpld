@@ -10,6 +10,7 @@
 
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/hash/uhash.h>
+#include <xrpl/beast/xor_shift_engine.h>
 #include <xrpl/core/ServiceRegistry.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/Ledger.h>
@@ -44,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -160,7 +162,8 @@ scheduledPass(
     Ledger const& closed,
     std::vector<std::shared_ptr<STTx const>> const& txns,
     bool retryAssured,
-    unsigned workers)
+    unsigned workers,
+    std::size_t maxGroup = std::numeric_limits<std::size_t>::max())
 {
     auto const closeTime = env.getCloseTime() + closed.header().closeTimeResolution;
     auto next = std::make_shared<Ledger>(closed, closeTime);
@@ -168,7 +171,7 @@ scheduledPass(
         env.getServiceRegistry(),
         closed,
         *next,
-        scheduleApply(txns, closed),
+        scheduleApply(txns, closed, maxGroup),
         retryAssured,
         env.getServiceRegistry().getJournal("apply"),
         workers);
@@ -570,6 +573,94 @@ TEST(ScheduledApply, declared_entries_read_once_from_closed)
     }
 }
 
+// A wave reads what the waves before it wrote: b can pay c only with a's
+// payment, and c can pay a only with b's, while each lands in a later wave.
+TEST(ScheduledApply, later_waves_read_earlier_waves)
+{
+    TxTest env;
+    Account const a("a"), b("b"), c("c"), d("d"), e("e");
+    for (auto const* acct : {&a, &b, &c, &d, &e})
+        env.createAccount(*acct, XRP(10000));
+    env.close();
+
+    auto const& closed = *env.getClosedLedgerPtr();
+    auto const seq = [&](Account const& acct) {
+        return env.getAccountRoot(acct.id()).getSequence();
+    };
+    std::vector<std::shared_ptr<STTx const>> const txns{
+        payment(a, b, XRP(9000), seq(a)),
+        payment(b, c, XRP(15000), seq(b)),
+        payment(d, e, XRP(1), seq(d)),
+        payment(c, a, XRP(20000), seq(c)),
+    };
+    auto const [serial, serialOutcomes] = serialPass(env, closed, txns, true);
+
+    for (unsigned const workers : {1u, 4u})
+    {
+        auto const [scheduled, res] = scheduledPass(env, closed, txns, true, workers, 1);
+        EXPECT_FALSE(res.fullySerial);
+        EXPECT_EQ(res.groupCount, 4u);
+        EXPECT_EQ(res.applied, 4u);
+        EXPECT_EQ(res.outcomes, serialOutcomes);
+        EXPECT_EQ(scheduled->header().accountHash, serial->header().accountHash);
+        EXPECT_EQ(scheduled->header().txHash, serial->header().txHash);
+        // c received b's payment and paid a, so b had a's payment first.
+        auto const sle = scheduled->read(keylet::account(c.id()));
+        ASSERT_TRUE(sle);
+        EXPECT_EQ(
+            sle->getFieldAmount(sfBalance), XRP(10000) + XRP(15000) - XRP(20000) - XRPAmount{10});
+    }
+}
+
+// Many senders paying many destinations, split into waves, on a pool: the
+// outcomes, the state and the transaction tree are the serial pass's.
+TEST(ScheduledApply, waves_match_serial_pass)
+{
+    constexpr std::size_t kSenders = 24;
+    constexpr std::size_t kDestinations = 48;
+
+    TxTest env;
+    std::vector<Account> senders;
+    std::vector<Account> destinations;
+    senders.reserve(kSenders);
+    destinations.reserve(kDestinations);
+    for (std::size_t i = 0; i < kSenders; ++i)
+    {
+        senders.emplace_back("vs" + std::to_string(i));
+        env.createAccount(senders.back(), XRP(10000));
+    }
+    for (std::size_t i = 0; i < kDestinations; ++i)
+    {
+        destinations.emplace_back("vd" + std::to_string(i));
+        env.createAccount(destinations.back(), XRP(10000));
+    }
+    env.close();
+    auto const& closed = *env.getClosedLedgerPtr();
+
+    beast::XorShiftEngine rng{2028};
+    std::vector<std::uint32_t> next(kSenders);
+    for (std::size_t i = 0; i < kSenders; ++i)
+        next[i] = env.getAccountRoot(senders[i].id()).getSequence();
+    std::vector<std::shared_ptr<STTx const>> txns;
+    for (std::size_t i = 0; i < 6 * kSenders; ++i)
+    {
+        auto const s = i % kSenders;
+        txns.push_back(payment(
+            senders[s], destinations[rng() % kDestinations], XRP(1 + (rng() % 3000)), next[s]++));
+    }
+    auto const [serial, serialOutcomes] = serialPass(env, closed, txns, true);
+
+    for (int iter = 0; iter < 4; ++iter)
+    {
+        auto const [scheduled, res] = scheduledPass(env, closed, txns, true, 8, 16);
+        EXPECT_FALSE(res.fullySerial);
+        EXPECT_EQ(res.outcomes, serialOutcomes);
+        EXPECT_EQ(scheduled->header().accountHash, serial->header().accountHash);
+        EXPECT_EQ(scheduled->header().txHash, serial->header().txHash);
+    }
+    EXPECT_GT(scheduleApply(txns, closed, 16).waves.size(), 1u);
+}
+
 // Throughput benchmark: time applyScheduled over many disjoint payments at
 // increasing worker counts. Run explicitly:
 //   xrpl.test.tx --gtest_filter='ScheduledApply.ThroughputBenchmark'
@@ -727,6 +818,96 @@ TEST(ScheduledApply, DISABLED_many_groups_benchmark)
         ms * 1e3 / static_cast<double>(res.groupCount),
         rssBefore,
         peakRssMiB());
+    std::println("(build type dominates these numbers; Debug is directional only)");
+}
+
+// Payments from 3,000 senders to random ones of 10,000 destinations, R24's
+// ledger 1002 (93,337 payments, ~30,000 senders, 100,000 destinations) at a
+// tenth of the size: one group holds most of them unless the group cap splits
+// the pass into waves. Disabled for its length; run explicitly:
+//   xrpl_tests --gtest_also_run_disabled_tests
+//       --gtest_filter='ScheduledApply.DISABLED_percolating_waves_benchmark'
+// Debug numbers are directional only.
+TEST(ScheduledApply, DISABLED_percolating_waves_benchmark)
+{
+    constexpr std::size_t kSenders = 3'000;
+    constexpr std::size_t kDestinations = 10'000;
+    constexpr std::size_t kPayments = 9'334;
+    constexpr unsigned kWorkers = 8;
+    constexpr int kReps = 3;
+
+    TxTest env;
+    auto const& parent = *env.getClosedLedgerPtr();
+    auto const closeTime = env.getCloseTime() + parent.header().closeTimeResolution;
+    auto const closed = std::make_shared<Ledger>(parent, closeTime);
+    std::vector<Account> senders;
+    senders.reserve(kSenders);
+    for (std::size_t i = 0; i < kSenders; ++i)
+    {
+        senders.emplace_back("ps" + std::to_string(i), KeyType::Ed25519);
+        fund(*closed, senders.back());
+    }
+    std::vector<Account> destinations;
+    destinations.reserve(kDestinations);
+    for (std::size_t i = 0; i < kDestinations; ++i)
+    {
+        destinations.emplace_back("pd" + std::to_string(i), KeyType::Ed25519);
+        fund(*closed, destinations.back());
+    }
+    beast::XorShiftEngine rng{2029};
+    std::vector<std::shared_ptr<STTx const>> txns;
+    txns.reserve(kPayments);
+    for (std::size_t i = 0; i < kPayments; ++i)
+    {
+        txns.push_back(payment(
+            senders[i % kSenders],
+            destinations[rng() % kDestinations],
+            XRP(1),
+            static_cast<std::uint32_t>(1 + (i / kSenders))));
+    }
+
+    std::println(
+        "\n=== applySchedule: {} payments, {} senders, {} destinations, {} workers (best of {}) "
+        "===",
+        kPayments,
+        kSenders,
+        kDestinations,
+        kWorkers,
+        kReps);
+    for (auto const maxGroup :
+         {std::numeric_limits<std::size_t>::max(), scheduleGroupCap(kPayments, kWorkers)})
+    {
+        auto const sched = scheduleApply(txns, *closed, maxGroup);
+        std::size_t largest = 0;
+        for (auto const& g : sched.groups)
+            largest = std::max(largest, g.txns.size());
+        ScheduledApplyResult best;
+        for (int r = 0; r < kReps; ++r)
+        {
+            OpenView to(&*closed);
+            auto res = applySchedule(
+                env.getServiceRegistry(),
+                *closed,
+                to,
+                sched,
+                true,
+                env.getServiceRegistry().getJournal("bench"),
+                kWorkers);
+            EXPECT_EQ(res.applied, kPayments);
+            if (r == 0 || res.groupsUs < best.groupsUs)
+                best = std::move(res);
+        }
+        std::println(
+            "  cap {:>20}: {} waves, {} groups, largest {:>5}; fill {:8.1f} ms, groups {:8.1f} ms, "
+            "merge {:7.1f} ms",
+            maxGroup,
+            sched.waves.size(),
+            sched.groups.size(),
+            largest,
+            best.fillUs / 1e3,
+            best.groupsUs / 1e3,
+            best.mergeUs / 1e3);
+    }
     std::println("(build type dominates these numbers; Debug is directional only)");
 }
 
