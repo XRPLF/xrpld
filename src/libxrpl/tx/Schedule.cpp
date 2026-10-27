@@ -34,9 +34,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -77,6 +79,13 @@ public:
         size_[a] += size_[b];
     }
 
+    // Members of the set whose root is `root`.
+    [[nodiscard]] std::size_t
+    size(std::size_t root) const
+    {
+        return size_[root];
+    }
+
 private:
     std::vector<std::size_t> parent_;
     std::vector<std::size_t> size_;
@@ -85,7 +94,10 @@ private:
 }  // namespace
 
 Schedule
-scheduleApply(std::vector<std::shared_ptr<STTx const>> const& txns, ReadView const& base)
+scheduleApply(
+    std::vector<std::shared_ptr<STTx const>> const& txns,
+    ReadView const& base,
+    std::size_t maxGroup)
 {
     Schedule sched;
 
@@ -107,25 +119,76 @@ scheduleApply(std::vector<std::shared_ptr<STTx const>> const& txns, ReadView con
         return sched;
     }
 
-    // Union transactions that share any declared ledger entry. An inverted
-    // index (key -> its slot in `keys`, whose first declaring transaction is
-    // kept) makes this near-linear in the total number of declared keys, rather
-    // than O(n^2) pairwise.
-    UnionFind uf(txns.size());
+    // Union transactions of a wave that share any declared ledger entry. An
+    // inverted index (key -> its slot in the wave's keys, whose first declaring
+    // transaction is kept) makes this near-linear in the total number of
+    // declared keys, rather than O(n^2) pairwise.
     std::size_t declared = 0;
     for (auto const& a : access)
         a.forEachKey([&declared](uint256 const&) { ++declared; });
-    sched.keyIndex.reserve(declared);
-    sched.keys.reserve(declared);
+
+    static constexpr auto kNoGroup = static_cast<std::size_t>(-1);
+    UnionFind uf(txns.size());
+    std::vector<std::size_t> groupOfRoot(txns.size(), kNoGroup);
     std::vector<std::size_t> firstDeclarer;
+    std::vector<std::size_t> joined;
+    ScheduleWave wave;
+
+    // Collect the wave's components into groups. Iterating i ascending
+    // preserves canonical order within each group; the wave's groups are then
+    // ordered deterministically by the transaction id of their first (lowest
+    // canonical index) member.
+    auto const closeWave = [&](std::size_t end) {
+        wave.endPosition = end;
+        wave.firstGroup = sched.groups.size();
+        for (auto i = wave.firstPosition; i < end; ++i)
+        {
+            auto& g = groupOfRoot[uf.find(i)];
+            if (g == kNoGroup)
+            {
+                g = sched.groups.size();
+                sched.groups.emplace_back();
+            }
+            sched.groups[g].positions.push_back(i);
+            sched.groups[g].txns.push_back(txns[i]);
+        }
+        wave.endGroup = sched.groups.size();
+        std::ranges::sort(
+            std::ranges::subrange(
+                sched.groups.begin() + static_cast<std::ptrdiff_t>(wave.firstGroup),
+                sched.groups.end()),
+            [](ConflictGroup const& a, ConflictGroup const& b) {
+                return a.txns.front()->getTransactionID() < b.txns.front()->getTransactionID();
+            });
+        sched.waves.push_back(std::move(wave));
+        wave = ScheduleWave{.firstPosition = end};
+        firstDeclarer.clear();
+    };
+
+    wave.keyIndex.reserve(declared);
+    wave.keys.reserve(declared);
     firstDeclarer.reserve(declared);
     for (std::size_t i = 0; i < access.size(); ++i)
     {
+        // The groups transaction i joins, and the size of the group it would make.
+        joined.clear();
         access[i].forEachKey([&](uint256 const& key) {
-            auto const [it, inserted] = sched.keyIndex.try_emplace(key, sched.keys.size());
+            if (auto const it = wave.keyIndex.find(key); it != wave.keyIndex.end())
+                joined.push_back(uf.find(firstDeclarer[it->second]));
+        });
+        std::ranges::sort(joined);
+        auto const distinct = std::ranges::unique(joined);
+        std::size_t merged = 1;
+        for (auto it = joined.begin(); it != distinct.begin(); ++it)
+            merged += uf.size(*it);
+        if (merged > maxGroup && i > wave.firstPosition)
+            closeWave(i);
+
+        access[i].forEachKey([&](uint256 const& key) {
+            auto const [it, inserted] = wave.keyIndex.try_emplace(key, wave.keys.size());
             if (inserted)
             {
-                sched.keys.push_back(key);
+                wave.keys.push_back(key);
                 firstDeclarer.push_back(i);
             }
             else
@@ -134,34 +197,21 @@ scheduleApply(std::vector<std::shared_ptr<STTx const>> const& txns, ReadView con
             }
         });
     }
-
-    // Collect components. Iterating i ascending preserves canonical order within
-    // each group; groups are then ordered deterministically by the transaction
-    // id of their first (lowest canonical index) member.
-    static constexpr auto kNoGroup = static_cast<std::size_t>(-1);
-    std::vector<std::size_t> groupOfRoot(txns.size(), kNoGroup);
-    for (std::size_t i = 0; i < txns.size(); ++i)
-    {
-        auto& g = groupOfRoot[uf.find(i)];
-        if (g == kNoGroup)
-        {
-            g = sched.groups.size();
-            sched.groups.emplace_back();
-        }
-        sched.groups[g].positions.push_back(i);
-        sched.groups[g].txns.push_back(txns[i]);
-    }
-
-    // Deterministic group order: by the transaction ID of each group's first
-    // member.
-    std::ranges::sort(
-        sched.groups,
-
-        [](ConflictGroup const& a, ConflictGroup const& b) {
-            return a.txns.front()->getTransactionID() < b.txns.front()->getTransactionID();
-        });
+    if (!txns.empty())
+        closeWave(txns.size());
 
     return sched;
+}
+
+std::size_t
+scheduleGroupCap(std::size_t txCount, unsigned workers)
+{
+    static constexpr std::size_t kGroupsPerWorkerShare = 8;
+    static constexpr std::size_t kMinGroupCap = 256;
+    if (workers <= 1)
+        return std::numeric_limits<std::size_t>::max();
+    auto const per = kGroupsPerWorkerShare * workers;
+    return std::max(kMinGroupCap, (txCount + per - 1) / per);
 }
 
 namespace {
@@ -169,14 +219,14 @@ namespace {
 // Declared keys each thread reads from the base per claim while filling a DeclaredReadView.
 constexpr std::size_t kFillChunk = 256;
 
-// `base` with a schedule's declared ledger entries read once: read() and exists() of a declared
-// key answer from the filled slot without locking or reading `base`; every other call goes to
-// `base`. Valid while `base` is immutable, as the closed snapshot is during an apply pass.
+// `base` with a wave's declared ledger entries read once: read() and exists() of a declared key
+// answer from the filled slot without locking or reading `base`; every other call goes to
+// `base`. Valid while `base` does not change, as during the wave's apply.
 class DeclaredReadView final : public ReadView
 {
 public:
-    DeclaredReadView(ReadView const& base, Schedule const& sched)
-        : base_(base), sched_(sched), sles_(sched.keys.size())
+    DeclaredReadView(ReadView const& base, ScheduleWave const& wave)
+        : base_(base), wave_(wave), sles_(wave.keys.size())
     {
     }
 
@@ -186,7 +236,7 @@ public:
     fill(std::size_t first, std::size_t last)
     {
         base_.readBatch(
-            std::span{sched_.keys}.subspan(first, last - first),
+            std::span{wave_.keys}.subspan(first, last - first),
             std::span{sles_}.subspan(first, last - first));
     }
 
@@ -217,7 +267,7 @@ public:
     [[nodiscard]] bool
     exists(Keylet const& k) const override
     {
-        if (sched_.keyIndex.contains(k.key))
+        if (wave_.keyIndex.contains(k.key))
             return read(k) != nullptr;
         return base_.exists(k);
     }
@@ -231,8 +281,8 @@ public:
     [[nodiscard]] SLE::const_pointer
     read(Keylet const& k) const override
     {
-        auto const it = sched_.keyIndex.find(k.key);
-        if (it == sched_.keyIndex.end())
+        auto const it = wave_.keyIndex.find(k.key);
+        if (it == wave_.keyIndex.end())
             return base_.read(k);
         auto const& sle = sles_[it->second];
         if (!sle || !k.check(*sle))
@@ -316,7 +366,7 @@ public:
 
 private:
     ReadView const& base_;
-    Schedule const& sched_;
+    ScheduleWave const& wave_;
     std::vector<SLE::const_pointer> sles_;
 };
 
@@ -328,12 +378,20 @@ struct GroupResult
     std::vector<ApplyTransactionResult> outcomes;
 };
 
-// The views of one scheduled pass: the groups' views and the declared-entry view they read,
-// the groups destroyed first.
-struct PassViews
+// The views of one wave: the groups' views and the declared-entry view they read, the groups
+// destroyed first.
+struct WaveViews
 {
     std::unique_ptr<DeclaredReadView> declared;
     std::vector<std::unique_ptr<GroupResult>> groups;
+};
+
+// The views of one scheduled pass: the view holding the earlier waves' writes, when there is more
+// than one wave, and each wave's views, destroyed before it.
+struct PassViews
+{
+    std::unique_ptr<OpenView> stage;
+    std::vector<WaveViews> waves;
 };
 
 // Apply a group's transactions in order into a fresh view over `closed`. Reads
@@ -552,66 +610,86 @@ applySchedule(
         return applySerially();
 
     res.groupCount = sched.groups.size();
-
-    // Read every declared entry once, so the groups read them without the base's locks.
-    auto stepStart = std::chrono::steady_clock::now();
-    auto declared = std::make_unique<DeclaredReadView>(closed, sched);
-    auto const keyCount = sched.keys.size();
-    runOnThreads((keyCount + kFillChunk - 1) / kFillChunk, workers, [&](std::size_t chunk) {
-        declared->fill(chunk * kFillChunk, std::min(keyCount, (chunk + 1) * kFillChunk));
-    });
-    res.fillUs = perf::elapsedUs(stepStart);
-
-    // Apply each group in isolation. Results go into index-keyed slots so the
-    // merge below follows the deterministic group order, not completion order.
-    stepStart = std::chrono::steady_clock::now();
-    std::vector<std::unique_ptr<GroupResult>> slots(sched.groups.size());
-    runOnThreads(sched.groups.size(), workers, [&](std::size_t i) {
-        slots[i] = std::make_unique<GroupResult>(
-            applyGroupIsolated(registry, *declared, sched.groups[i].txns, retryAssured, j));
-    });
-    res.groupsUs = perf::elapsedUs(stepStart);
-
-    stepStart = std::chrono::steady_clock::now();
-    if (writeSetsOverlap(slots))
-    {
-        JLOG(j.warn()) << "applySchedule: groups wrote the same ledger entry; applying serially";
-        return applySerially();
-    }
-    res.overlapUs = perf::elapsedUs(stepStart);
-
-    stepStart = std::chrono::steady_clock::now();
-
-    for (std::size_t g = 0; g < sched.groups.size(); ++g)
-    {
-        auto const& positions = sched.groups[g].positions;
-        auto const& outcomes = slots[g]->outcomes;
-        for (std::size_t k = 0; k < positions.size(); ++k)
-            res.outcomes[positions[k]] = outcomes[k];
-    }
-
-    // A serial pass gives each applied transaction the next TransactionIndex,
-    // so its index is its rank, in input order, among those that applied.
-    std::unordered_map<uint256, std::uint32_t, beast::Uhash<>> indices;
     auto const firstIndex = static_cast<std::uint32_t>(OpenView(&closed).txCount());
-    for (std::size_t pos = 0; pos < serialOrder.size(); ++pos)
+
+    // With more than one wave, each wave reads `closed` with the earlier waves' writes, which
+    // `views.stage` collects until the last wave is done.
+    PassViews views;
+    if (sched.waves.size() > 1)
+        views.stage = std::make_unique<OpenView>(&closed);
+    views.waves.reserve(sched.waves.size());
+    std::unordered_map<uint256, std::uint32_t, beast::Uhash<>> indices;
+    for (auto const& wave : sched.waves)
     {
-        if (res.outcomes[pos] == ApplyTransactionResult::Success)
+        ReadView const& base = views.stage ? *views.stage : closed;
+
+        // Read every declared entry once, so the groups read them without the base's locks.
+        auto stepStart = std::chrono::steady_clock::now();
+        auto declared = std::make_unique<DeclaredReadView>(base, wave);
+        auto const keyCount = wave.keys.size();
+        runOnThreads((keyCount + kFillChunk - 1) / kFillChunk, workers, [&](std::size_t chunk) {
+            declared->fill(chunk * kFillChunk, std::min(keyCount, (chunk + 1) * kFillChunk));
+        });
+        res.fillUs += perf::elapsedUs(stepStart);
+
+        // Apply each group in isolation. Results go into index-keyed slots so the
+        // merge below follows the deterministic group order, not completion order.
+        stepStart = std::chrono::steady_clock::now();
+        std::vector<std::unique_ptr<GroupResult>> slots(wave.endGroup - wave.firstGroup);
+        runOnThreads(slots.size(), workers, [&](std::size_t i) {
+            slots[i] = std::make_unique<GroupResult>(applyGroupIsolated(
+                registry, *declared, sched.groups[wave.firstGroup + i].txns, retryAssured, j));
+        });
+        res.groupsUs += perf::elapsedUs(stepStart);
+
+        stepStart = std::chrono::steady_clock::now();
+        if (writeSetsOverlap(slots))
         {
-            indices.emplace(
-                serialOrder[pos]->getTransactionID(),
-                firstIndex + static_cast<std::uint32_t>(res.applied++));
+            JLOG(j.warn())
+                << "applySchedule: groups wrote the same ledger entry; applying serially";
+            return applySerially();
         }
+        res.overlapUs += perf::elapsedUs(stepStart);
+
+        stepStart = std::chrono::steady_clock::now();
+        for (std::size_t g = 0; g < slots.size(); ++g)
+        {
+            auto const& positions = sched.groups[wave.firstGroup + g].positions;
+            auto const& outcomes = slots[g]->outcomes;
+            for (std::size_t k = 0; k < positions.size(); ++k)
+                res.outcomes[positions[k]] = outcomes[k];
+        }
+
+        // A serial pass gives each applied transaction the next TransactionIndex,
+        // so its index is its rank, in input order, among those that applied.
+        for (auto pos = wave.firstPosition; pos < wave.endPosition; ++pos)
+        {
+            if (res.outcomes[pos] == ApplyTransactionResult::Success)
+            {
+                indices.emplace(
+                    serialOrder[pos]->getTransactionID(),
+                    firstIndex + static_cast<std::uint32_t>(res.applied++));
+            }
+        }
+
+        // Merge the disjoint write-sets in fixed group order.
+        IndexingTxsView target(views.stage ? *views.stage : to, indices);
+        for (auto const& slot : slots)
+            slot->view.apply(target);
+        res.mergeUs += perf::elapsedUs(stepStart);
+
+        views.waves.push_back(
+            WaveViews{.declared = std::move(declared), .groups = std::move(slots)});
     }
 
-    // Merge the disjoint write-sets into the target in fixed group order.
-    IndexingTxsView target(to, indices);
-    for (auto const& slot : slots)
-        slot->view.apply(target);
-    res.mergeUs = perf::elapsedUs(stepStart);
+    if (views.stage)
+    {
+        auto const stepStart = std::chrono::steady_clock::now();
+        views.stage->apply(to);
+        res.mergeUs += perf::elapsedUs(stepStart);
+    }
 
-    res.views = std::make_shared<PassViews>(
-        PassViews{.declared = std::move(declared), .groups = std::move(slots)});
+    res.views = std::make_shared<PassViews>(std::move(views));
     return res;
 }
 

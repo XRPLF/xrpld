@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -19,13 +20,14 @@ namespace xrpl {
 class ServiceRegistry;
 
 /**
- * A maximal set of transactions that conflict (transitively) with each other.
+ * A maximal set of transactions of one wave that conflict (transitively) with
+ * each other.
  *
  * The transactions are held in canonical (input) order, which is significant:
  * within a group they must be applied serially in this order. Two distinct
- * groups are independent by construction — their declared access sets are
- * disjoint — so groups may be applied concurrently, and the order in which
- * groups are applied does not affect the resulting state.
+ * groups of the same wave are independent by construction — their declared
+ * access sets are disjoint — so they may be applied concurrently, and the order
+ * in which they are applied does not affect the resulting state.
  */
 struct ConflictGroup
 {
@@ -37,28 +39,55 @@ struct ConflictGroup
 };
 
 /**
- * The partitioning of a canonically-ordered transaction set for parallel
- * application.
+ * A run of consecutive input transactions partitioned into independent groups.
  *
- * Either the set was partitioned into independent `groups` (the parallel
- * case), or scheduling fell back to a single serial ordering in `serial`
- * (the conservative case — see `scheduleApply`). Exactly one of the two is
- * populated; `fullySerial` says which.
+ * A wave applies after every wave before it, so its transactions see the
+ * earlier waves' writes, exactly as a serial pass over the whole input would.
  */
-struct Schedule
+struct ScheduleWave
 {
-    std::vector<ConflictGroup> groups;
-    std::vector<std::shared_ptr<STTx const>> serial;
-    bool fullySerial = false;
     /**
-     * Every distinct ledger entry key the transactions declare, in the order
-     * first declared; empty when `fullySerial`.
+     * The wave's groups are `Schedule::groups[firstGroup, endGroup)`.
+     */
+    std::size_t firstGroup = 0;
+    std::size_t endGroup = 0;
+    /**
+     * The wave holds the input transactions at positions [firstPosition, endPosition).
+     */
+    std::size_t firstPosition = 0;
+    std::size_t endPosition = 0;
+    /**
+     * Every distinct ledger entry key the wave's transactions declare, in the
+     * order first declared.
      */
     std::vector<uint256> keys;
     /**
      * The index in `keys` of each declared key.
      */
     std::unordered_map<uint256, std::size_t, beast::Uhash<>> keyIndex;
+};
+
+/**
+ * The partitioning of a canonically-ordered transaction set for parallel
+ * application.
+ *
+ * Either the set was partitioned into `waves` of independent `groups` (the
+ * parallel case), or scheduling fell back to a single serial ordering in
+ * `serial` (the conservative case — see `scheduleApply`). Exactly one of the
+ * two is populated; `fullySerial` says which.
+ */
+struct Schedule
+{
+    /**
+     * The groups of every wave, wave after wave.
+     */
+    std::vector<ConflictGroup> groups;
+    /**
+     * The waves in input order; empty when `fullySerial` or the input is empty.
+     */
+    std::vector<ScheduleWave> waves;
+    std::vector<std::shared_ptr<STTx const>> serial;
+    bool fullySerial = false;
 
     /**
      * Total transactions scheduled, across groups or the serial list.
@@ -76,13 +105,20 @@ struct Schedule
 };
 
 /**
- * Partition a canonically-ordered transaction set into independent groups by
- * static access-set conflict, for parallel application.
+ * Partition a canonically-ordered transaction set into waves of independent
+ * groups by static access-set conflict, for parallel application.
  *
  * For each transaction, `accessSetOf` is consulted against `base` (the closed
- * -ledger snapshot the round applies to). Transactions are merged into the
- * same group iff their access sets conflict — i.e. they share any declared
- * ledger entry, or (implicitly, via the access set) act on the same account.
+ * -ledger snapshot the round applies to). Transactions of a wave are merged
+ * into the same group iff their access sets conflict — i.e. they share any
+ * declared ledger entry, or (implicitly, via the access set) act on the same
+ * account.
+ *
+ * Transactions are taken in input order. One that would make its group hold
+ * more than `maxGroup` transactions ends the current wave and starts the next,
+ * whose groups hold only the transactions from it on. Conflicts join payments
+ * between random accounts into one group once a set holds enough of them; the
+ * cap keeps a group, which applies on one thread, from serializing the pass.
  *
  * If ANY transaction declares `touchesGlobal` (a pseudo-transaction such as
  * SetFee/EnableAmendment/UNLModify, or any not-yet-migrated transactor), the
@@ -91,19 +127,37 @@ struct Schedule
  * ~1/256 of ledgers. A later version may apply the global transactions first
  * and parallelize the remainder.
  *
- * Deterministic: identical input yields an identical schedule (groups are
- * ordered by the transaction ID of their first member, transactions within a
- * group keep canonical order). Applies nothing and reads only `base`.
+ * Deterministic: identical input yields an identical schedule (the groups of a
+ * wave are ordered by the transaction ID of their first member, transactions
+ * within a group keep canonical order). Applies nothing and reads only `base`.
+ *
+ * @param txns     transactions in canonical order.
+ * @param base     the closed-ledger snapshot the access sets are read against.
+ * @param maxGroup the most transactions a group may hold before a wave ends;
+ *                 a transaction alone in its wave exceeds it only if it is 0.
  */
 Schedule
-scheduleApply(std::vector<std::shared_ptr<STTx const>> const& txns, ReadView const& base);
+scheduleApply(
+    std::vector<std::shared_ptr<STTx const>> const& txns,
+    ReadView const& base,
+    std::size_t maxGroup = std::numeric_limits<std::size_t>::max());
+
+/**
+ * The `maxGroup` for scheduleApply of `txCount` transactions applied by
+ * `workers` threads.
+ *
+ * @return no cap for one worker; otherwise an eighth of a worker's share of
+ *         the transactions, and at least 256.
+ */
+[[nodiscard]] std::size_t
+scheduleGroupCap(std::size_t txCount, unsigned workers);
 
 /**
  * Outcome of applySchedule / applyScheduled.
  */
 struct ScheduledApplyResult
 {
-    std::size_t groupCount = 0;  // independent groups (1 if fully serial)
+    std::size_t groupCount = 0;  // groups across every wave (1 if fully serial)
     std::size_t applied = 0;     // transactions that applied successfully
     bool fullySerial = false;
     /**
@@ -132,15 +186,17 @@ struct ScheduledApplyResult
  *
  * Each transaction goes through `applyTransaction` with `retryAssured`, exactly
  * as one pass of the serial consensus apply loop would, and its result is
- * reported in `outcomes`. Each ledger entry in `sched.keys` is read from
- * `closed` once, up to `workers` threads at a time, before any group applies;
- * the groups' reads of those entries are then served from that map without
- * reading `closed`. Independent groups are applied in their own `OpenView`
- * over the immutable `closed` snapshot, up to `workers` at a time, and their
- * write-sets are merged into `to` in fixed group order. If two groups wrote the
- * same ledger entry (an access set that missed an entry, such as a directory
- * page), the group results are discarded and the whole input is applied
- * serially instead; `fullySerial` is then true.
+ * reported in `outcomes`. The waves apply one after another; each reads
+ * `closed` with the earlier waves' writes. Each ledger entry a wave declares is
+ * read once, up to `workers` threads at a time, before any of its groups
+ * applies; the groups' reads of those entries are then served from that map.
+ * The independent groups of a wave are applied in their own `OpenView`, up to
+ * `workers` at a time, and their write-sets are merged in fixed group order,
+ * into `to` for a single wave and otherwise into a view that reaches `to` after
+ * the last wave. If two groups of a wave wrote the same ledger entry (an access
+ * set that missed an entry, such as a directory page), the group results are
+ * discarded and the whole input is applied serially instead; `fullySerial` is
+ * then true.
  *
  * Every applied transaction's metadata carries the TransactionIndex a serial
  * pass over a fresh view of `closed` would give it: its rank, in input order,

@@ -191,6 +191,10 @@ struct ScheduledPass
      * Transactions in the largest group.
      */
     std::size_t largest = 0;
+    /**
+     * Waves the groups applied in, one after another; 1 when the merge fell back to serial.
+     */
+    std::size_t waves = 0;
 };
 
 /**
@@ -231,8 +235,9 @@ applyFirstPassScheduled(
         ++it;
     }
 
+    auto const workers = app.config().parallelApplyWorkers;
     auto const scheduleStart = std::chrono::steady_clock::now();
-    auto const sched = scheduleApply(ordered, built);
+    auto const sched = scheduleApply(ordered, built, scheduleGroupCap(ordered.size(), workers));
     if (times != nullptr)
         times->scheduleUs = perf::elapsedUs(scheduleStart);
     if (sched.fullySerial)
@@ -241,7 +246,7 @@ applyFirstPassScheduled(
         return std::nullopt;
     }
 
-    auto res = applySchedule(app, built, view, sched, true, j, app.config().parallelApplyWorkers);
+    auto res = applySchedule(app, built, view, sched, true, j, workers);
     auto const releaseStart = std::chrono::steady_clock::now();
     releaseOnJob(app, std::move(res.views));
     if (times != nullptr)
@@ -273,7 +278,7 @@ applyFirstPassScheduled(
     }
 
     JLOG(j.debug()) << "Parallel apply: " << res.applied << " applied across " << res.groupCount
-                    << " group(s)";
+                    << " group(s) in " << sched.waves.size() << " wave(s)";
 
     std::size_t largest = ordered.size();
     if (!res.fullySerial)
@@ -283,7 +288,10 @@ applyFirstPassScheduled(
             largest = std::max(largest, g.txns.size());
     }
     return ScheduledPass{
-        .applied = static_cast<int>(res.applied), .groups = res.groupCount, .largest = largest};
+        .applied = static_cast<int>(res.applied),
+        .groups = res.groupCount,
+        .largest = largest,
+        .waves = res.fullySerial ? 1 : sched.waves.size()};
 }
 
 }  // namespace
@@ -402,7 +410,8 @@ applyTransactions(
     JLOG(perfJ.info()) << "build seq=" << built.header().seq << " txs=" << inputTxs
                        << " scheduled=" << (scheduled ? 1 : 0)
                        << " groups=" << (scheduled ? scheduled->groups : 0)
-                       << " largest=" << (scheduled ? scheduled->largest : 0) << " workers="
+                       << " largest=" << (scheduled ? scheduled->largest : 0)
+                       << " waves=" << (scheduled ? scheduled->waves : 0) << " workers="
                        << (parallelApplyEnabled() ? app.config().parallelApplyWorkers : 0)
                        << " pass0_us=" << pass0Us
                        << " schedule_us=" << (times != nullptr ? times->scheduleUs : 0)

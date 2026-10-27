@@ -9,6 +9,8 @@
 #include <xrpl/tx/Schedule.h>
 
 #include <xrpl/beast/xor_shift_engine.h>
+#include <xrpl/ledger/ReadView.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/XRPAmount.h>
@@ -25,6 +27,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -276,6 +279,202 @@ TEST(Schedule, groups_are_the_connected_conflicts)
         for (std::size_t k = 0; k < expected[g].size(); ++k)
             EXPECT_EQ(sched.groups[g].txns[k], txns[expected[g][k]]);
     }
+}
+
+namespace {
+
+// Positions of `txns` grouped into the connected components of their pairwise
+// access-set conflicts.
+std::vector<std::vector<std::size_t>>
+conflictComponents(
+    std::vector<std::shared_ptr<STTx const>> const& txns,
+    std::vector<std::size_t> const& positions,
+    ReadView const& base)
+{
+    std::vector<AccessSet> access;
+    access.reserve(positions.size());
+    for (auto const pos : positions)
+        access.push_back(accessSetOf(*txns[pos], base));
+    std::vector<std::size_t> component(positions.size());
+    std::ranges::iota(component, std::size_t{0});
+    for (std::size_t i = 0; i < positions.size(); ++i)
+    {
+        for (std::size_t j = i + 1; j < positions.size(); ++j)
+        {
+            if (!access[i].conflictsWith(access[j]) || component[i] == component[j])
+                continue;
+            auto const from = component[j];
+            for (auto& c : component)
+            {
+                if (c == from)
+                    c = component[i];
+            }
+        }
+    }
+    std::map<std::size_t, std::vector<std::size_t>> members;
+    for (std::size_t i = 0; i < positions.size(); ++i)
+        members[component[i]].push_back(positions[i]);
+    std::vector<std::vector<std::size_t>> out;
+    out.reserve(members.size());
+    for (auto& [c, m] : members)
+        out.push_back(std::move(m));
+    return out;
+}
+
+}  // namespace
+
+// A transaction that would grow a group past the cap closes the wave; the
+// next wave starts with it and groups only the transactions after it.
+TEST(Schedule, a_group_over_the_cap_starts_a_wave)
+{
+    TxTest env;
+    Account const a("a"), b("b"), c("c"), d("d"), e("e"), f("f"), g("g");
+    for (auto const* acct : {&a, &b, &c, &d, &e, &f, &g})
+        env.createAccount(*acct, XRP(10000));
+    env.close();
+    auto const seq = [&](Account const& acct) {
+        return env.getAccountRoot(acct.id()).getSequence();
+    };
+
+    // A chain a-b-c-d-g broken by an unrelated e-f.
+    std::vector<std::shared_ptr<STTx const>> const txns{
+        payment(a, b, XRP(1), seq(a)),
+        payment(b, c, XRP(1), seq(b)),
+        payment(c, d, XRP(1), seq(c)),
+        payment(e, f, XRP(1), seq(e)),
+        payment(d, g, XRP(1), seq(d)),
+    };
+
+    auto const sched = scheduleApply(txns, env.getClosedLedger(), 2);
+
+    ASSERT_FALSE(sched.fullySerial);
+    EXPECT_EQ(sched.size(), txns.size());
+    ASSERT_EQ(sched.waves.size(), 2u);
+
+    auto const& first = sched.waves[0];
+    EXPECT_EQ(first.firstPosition, 0u);
+    EXPECT_EQ(first.endPosition, 2u);
+    ASSERT_EQ(first.endGroup - first.firstGroup, 1u);
+    EXPECT_EQ(sched.groups[first.firstGroup].positions, (std::vector<std::size_t>{0, 1}));
+    EXPECT_EQ(first.keys.size(), first.keyIndex.size());
+    EXPECT_TRUE(first.keyIndex.contains(keylet::account(a.id()).key));
+    EXPECT_FALSE(first.keyIndex.contains(keylet::account(d.id()).key));
+
+    auto const& second = sched.waves[1];
+    EXPECT_EQ(second.firstPosition, 2u);
+    EXPECT_EQ(second.endPosition, 5u);
+    EXPECT_EQ(second.firstGroup, first.endGroup);
+    ASSERT_EQ(second.endGroup, sched.groups.size());
+    std::vector<std::vector<std::size_t>> secondGroups;
+    for (auto i = second.firstGroup; i < second.endGroup; ++i)
+        secondGroups.push_back(sched.groups[i].positions);
+    std::ranges::sort(secondGroups);
+    EXPECT_EQ(secondGroups, (std::vector<std::vector<std::size_t>>{{2, 4}, {3}}));
+    EXPECT_FALSE(second.keyIndex.contains(keylet::account(a.id()).key));
+    EXPECT_TRUE(second.keyIndex.contains(keylet::account(c.id()).key));
+}
+
+// Payments from a few senders to many destinations join into one group once
+// there are enough of them; with a cap every wave's groups stay within it,
+// each wave is the components of its own transactions, and a wave closes only
+// where its next transaction would push a group past the cap.
+TEST(Schedule, waves_cap_a_percolating_payment_set)
+{
+    constexpr std::size_t kSenders = 30;
+    constexpr std::size_t kDestinations = 60;
+    constexpr std::size_t kCap = 24;
+
+    TxTest env;
+    std::vector<Account> senders;
+    std::vector<Account> destinations;
+    senders.reserve(kSenders);
+    destinations.reserve(kDestinations);
+    for (std::size_t i = 0; i < kSenders; ++i)
+    {
+        senders.emplace_back("ws" + std::to_string(i));
+        env.createAccount(senders.back(), XRP(10000));
+    }
+    for (std::size_t i = 0; i < kDestinations; ++i)
+    {
+        destinations.emplace_back("wd" + std::to_string(i));
+        env.createAccount(destinations.back(), XRP(10000));
+    }
+    env.close();
+    auto const& base = env.getClosedLedger();
+
+    beast::XorShiftEngine rng{2027};
+    std::vector<std::uint32_t> next(kSenders);
+    for (std::size_t i = 0; i < kSenders; ++i)
+        next[i] = env.getAccountRoot(senders[i].id()).getSequence();
+    std::vector<std::shared_ptr<STTx const>> txns;
+    for (std::size_t i = 0; i < 6 * kSenders; ++i)
+    {
+        auto const s = i % kSenders;
+        txns.push_back(payment(senders[s], destinations[rng() % kDestinations], XRP(1), next[s]++));
+    }
+
+    std::vector<std::size_t> all(txns.size());
+    std::ranges::iota(all, std::size_t{0});
+    auto const whole = conflictComponents(txns, all, base);
+    auto const largestWhole = std::ranges::max(whole, {}, &std::vector<std::size_t>::size).size();
+    ASSERT_GT(largestWhole, txns.size() / 2) << "the set must percolate";
+
+    auto const unbounded = scheduleApply(txns, base);
+    ASSERT_EQ(unbounded.waves.size(), 1u);
+    EXPECT_EQ(unbounded.groups.size(), whole.size());
+
+    auto const sched = scheduleApply(txns, base, kCap);
+    ASSERT_FALSE(sched.fullySerial);
+    ASSERT_GT(sched.waves.size(), 1u);
+    EXPECT_EQ(sched.size(), txns.size());
+
+    std::size_t position = 0;
+    std::size_t group = 0;
+    for (std::size_t w = 0; w < sched.waves.size(); ++w)
+    {
+        auto const& wave = sched.waves[w];
+        EXPECT_EQ(wave.firstPosition, position);
+        EXPECT_EQ(wave.firstGroup, group);
+        ASSERT_GT(wave.endPosition, wave.firstPosition);
+        position = wave.endPosition;
+        group = wave.endGroup;
+
+        std::vector<std::size_t> members(wave.endPosition - wave.firstPosition);
+        std::ranges::iota(members, wave.firstPosition);
+        auto expected = conflictComponents(txns, members, base);
+        std::vector<std::vector<std::size_t>> actual;
+        for (auto i = wave.firstGroup; i < wave.endGroup; ++i)
+        {
+            EXPECT_LE(sched.groups[i].txns.size(), kCap);
+            actual.push_back(sched.groups[i].positions);
+        }
+        std::ranges::sort(expected);
+        std::ranges::sort(actual);
+        EXPECT_EQ(actual, expected) << "wave " << w;
+
+        if (w + 1 < sched.waves.size())
+        {
+            members.push_back(wave.endPosition);
+            auto const grown = conflictComponents(txns, members, base);
+            EXPECT_GT(std::ranges::max(grown, {}, &std::vector<std::size_t>::size).size(), kCap)
+                << "wave " << w << " closed early";
+        }
+    }
+    EXPECT_EQ(position, txns.size());
+    EXPECT_EQ(group, sched.groups.size());
+}
+
+// One worker gets no cap; more workers cap a group at an eighth of a worker's
+// share of the transactions, and never below 256.
+TEST(Schedule, group_cap_follows_workers)
+{
+    auto const unbounded = std::numeric_limits<std::size_t>::max();
+    EXPECT_EQ(scheduleGroupCap(93'337, 0), unbounded);
+    EXPECT_EQ(scheduleGroupCap(93'337, 1), unbounded);
+    EXPECT_EQ(scheduleGroupCap(1'000, 8), 256u);
+    EXPECT_EQ(scheduleGroupCap(93'337, 8), 1'459u);
+    EXPECT_EQ(scheduleGroupCap(444'624, 8), 6'948u);
+    EXPECT_EQ(scheduleGroupCap(444'624, 16), 3'474u);
 }
 
 TEST(Schedule, parallel_apply_is_on_unless_disabled)
