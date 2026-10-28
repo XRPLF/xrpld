@@ -11,7 +11,6 @@
 #include <xrpl/beast/insight/NullCollector.h>
 #include <xrpl/beast/utility/Journal.h>
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -20,7 +19,6 @@
 #include <mutex>
 #include <span>
 #include <string>
-#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -412,29 +410,10 @@ private:
 
     using Entry = std::conditional_t<IsKeyCache, KeyOnlyEntry, ValueEntry>;
 
-    using KeyOnlyCacheType = HardenedPartitionedHashMap<key_type, KeyOnlyEntry, Hash, KeyEqual>;
-
-    using KeyValueCacheType = HardenedPartitionedHashMap<key_type, ValueEntry, Hash, KeyEqual>;
-
     using CacheType = HardenedPartitionedHashMap<key_type, Entry, Hash, KeyEqual>;
 
-    [[nodiscard]] std::thread
-    sweepHelper(
-        ClockType::time_point const& whenExpire,
-        [[maybe_unused]] ClockType::time_point const& now,
-        KeyValueCacheType::MapType& partition,
-        SweptPointersVector& stuffToSweep,
-        std::atomic<int>& allRemovals,
-        std::scoped_lock<std::recursive_mutex> const&);
-
-    [[nodiscard]] std::thread
-    sweepHelper(
-        ClockType::time_point const& whenExpire,
-        ClockType::time_point const& now,
-        KeyOnlyCacheType::MapType& partition,
-        SweptPointersVector&,
-        std::atomic<int>& allRemovals,
-        std::scoped_lock<std::recursive_mutex> const&);
+    // Most buckets of one partition that sweep() walks per hold of mutex_.
+    static constexpr std::size_t kSweepChunkBuckets = 4096;
 
     beast::Journal journal_;
     ClockType& clock_;

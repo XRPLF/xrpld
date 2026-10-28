@@ -236,15 +236,9 @@ inline void
 TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash, KeyEqual, Mutex>::
     sweep()
 {
-    // Keep references to all the stuff we sweep
-    // For performance, each worker thread should exit before the swept data
-    // is destroyed but still within the main cache lock.
-    std::vector<SweptPointersVector> allStuffToSweep(cache_.partitions());
-
     ClockType::time_point const now(clock_.now());
     ClockType::time_point whenExpire;
 
-    auto const start = std::chrono::steady_clock::now();
     {
         std::scoped_lock const lock(mutex_);
 
@@ -264,28 +258,82 @@ TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash,
                 << name_ << " is growing fast " << cache_.size() << " of " << targetSize_
                 << " aging at " << (now - whenExpire).count() << " of " << targetAge_.count();
         }
-
-        std::vector<std::thread> workers;
-        workers.reserve(cache_.partitions());
-        std::atomic<int> allRemovals = 0;
-
-        for (std::size_t p = 0; p < cache_.partitions(); ++p)
-        {
-            workers.push_back(sweepHelper(
-                whenExpire, now, cache_.map()[p], allStuffToSweep[p], allRemovals, lock));
-        }
-        for (std::thread& worker : workers)
-            worker.join();
-
-        cacheCount_ -= allRemovals;
     }
-    // At this point allStuffToSweep will go out of scope outside the lock
-    // and decrement the reference count on each strong pointer.
-    JLOG(journal_.debug()) << name_ << " TaggedCache sweep lock duration "
-                           << std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  std::chrono::steady_clock::now() - start)
-                                  .count()
-                           << "ms";
+
+    std::chrono::steady_clock::duration lockHeld{};
+    std::size_t chunks = 0;
+    std::vector<key_type> expired;
+
+    for (auto& partition : cache_.map())
+    {
+        std::size_t bucket = 0;
+        std::size_t bucketCount = 0;
+        do
+        {
+            // Declared before the lock so the swept pointers are released after it.
+            SweptPointersVector swept;
+            std::scoped_lock const lock(mutex_);
+            auto const start = std::chrono::steady_clock::now();
+
+            // Re-read each chunk so a rehash resumes at the same index on the new count.
+            bucketCount = partition.bucket_count();
+            auto const last = std::min(bucket + kSweepChunkBuckets, bucketCount);
+            int cacheRemovals = 0;
+            expired.clear();
+
+            for (; bucket < last; ++bucket)
+            {
+                for (auto it = partition.begin(bucket); it != partition.end(bucket); ++it)
+                {
+                    auto& entry = it->second;
+                    if constexpr (IsKeyCache)
+                    {
+                        if (entry.lastAccess > now)
+                        {
+                            entry.lastAccess = now;
+                        }
+                        else if (entry.lastAccess <= whenExpire)
+                        {
+                            expired.push_back(it->first);
+                        }
+                    }
+                    else if (entry.isWeak())
+                    {
+                        if (entry.isExpired())
+                        {
+                            swept.push_back(std::move(entry.ptr));
+                            expired.push_back(it->first);
+                        }
+                    }
+                    else if (entry.lastAccess <= whenExpire)
+                    {
+                        ++cacheRemovals;
+                        if (entry.ptr.useCount() == 1)
+                        {
+                            swept.push_back(std::move(entry.ptr));
+                            expired.push_back(it->first);
+                        }
+                        else
+                        {
+                            entry.ptr.convertToWeak();
+                        }
+                    }
+                }
+            }
+
+            for (auto const& key : expired)
+                partition.erase(key);
+            cacheCount_ -= cacheRemovals;
+
+            lockHeld += std::chrono::steady_clock::now() - start;
+            ++chunks;
+        } while (bucket < bucketCount);
+    }
+
+    JLOG(journal_.debug())
+        << name_ << " TaggedCache sweep lock duration "
+        << std::chrono::duration_cast<std::chrono::milliseconds>(lockHeld).count() << "ms over "
+        << chunks << " chunks";
 }
 
 template <
@@ -632,14 +680,26 @@ TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash,
 {
     std::vector<key_type> v;
 
+    // Caps the reserve retries; past the cap one reservation is made under the lock.
+    std::size_t allocationIterations = 0;
+    std::unique_lock lock(mutex_, std::defer_lock);
+
+    // Copies one partition per lock hold.
+    for (std::size_t p = 0; p < cache_.partitions(); ++p)
     {
-        // Keep track of how many iterations are needed. Exit the loop if the number of retries gets
-        // absurd. (Note that if this somehow ever happens, one more allocation will be done under
-        // lock, which is undesirable, but really should be almost impossible.)
-        std::size_t allocationIterations = 0;
-        std::unique_lock lock(mutex_);
-        for (auto size = cache_.size(); v.capacity() < size && allocationIterations < 20;
-             size = cache_.size())
+        lock.lock();
+        auto const& partition = cache_.map()[p];
+
+        // Keys still to copy: this partition and every later one.
+        auto const needed = [&] {
+            std::size_t n = v.size();
+            for (std::size_t q = p; q < cache_.partitions(); ++q)
+                n += cache_.map()[q].size();
+            return n;
+        };
+
+        for (auto size = needed(); v.capacity() < size && allocationIterations < 20;
+             size = needed())
         {
             ScopeUnlock const unlock(lock);
             if (allocationIterations > 0)
@@ -649,9 +709,7 @@ TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash,
                     << allocationIterations << " prior attempt(s). Have " << v.capacity()
                     << ", need " << size << ". Retrying allocation";
             }
-            // Allocate the current size plus a little extra, in case the cache grows while
-            // allocating. Each time another allocation is needed, the extra also gets bigger until
-            // it ultimately doubles the size + 1.
+            // Reserves the needed size plus an extra that grows with each retry, up to double.
             constexpr std::size_t baseShift = 5;
             auto const bufferOffset = std::min(allocationIterations, std::size_t{baseShift});
             auto const bufferShift = baseShift - bufferOffset;
@@ -659,18 +717,20 @@ TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash,
             v.reserve(size);
             ++allocationIterations;
         }
-        if (v.capacity() < cache_.size())
+        if (v.capacity() < v.size() + partition.size())
         {
             // LCOV_EXCL_START
             UNREACHABLE("xrpl::TaggedCache::getKeys(): failed to allocate sufficient capacity");
-            v.reserve(cache_.size());
+            v.reserve(v.size() + partition.size());
             // LCOV_EXCL_STOP
         }
         XRPL_ASSERT(lock.owns_lock(), "xrpl::TaggedCache::getKeys(): owns lock");
         XRPL_ASSERT(
-            v.capacity() >= cache_.size(), "xrpl::TaggedCache::getKeys(): sufficient capacity");
-        for (auto const& _ : cache_)
-            v.push_back(_.first);
+            v.capacity() >= v.size() + partition.size(),
+            "xrpl::TaggedCache::getKeys(): sufficient capacity");
+        for (auto const& entry : partition)
+            v.push_back(entry.first);
+        lock.unlock();
     }
 
     return v;
@@ -893,144 +953,6 @@ TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash,
         }
         stats_.hitRate.set(hitRate);
     }
-}
-
-template <
-    class Key,
-    class T,
-    bool IsKeyCache,
-    class SharedWeakUnionPointer,
-    class SharedPointerType,
-    class Hash,
-    class KeyEqual,
-    class Mutex>
-inline std::thread
-TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash, KeyEqual, Mutex>::
-    sweepHelper(
-        ClockType::time_point const& whenExpire,
-        [[maybe_unused]] ClockType::time_point const& now,
-        KeyValueCacheType::MapType& partition,
-        SweptPointersVector& stuffToSweep,
-        std::atomic<int>& allRemovals,
-        std::scoped_lock<std::recursive_mutex> const&)
-{
-    return std::thread([&, this] {
-        int cacheRemovals = 0;
-        int mapRemovals = 0;
-
-        // Keep references to all the stuff we sweep
-        // so that we can destroy them outside the lock.
-        stuffToSweep.reserve(partition.size());
-        {
-            auto cit = partition.begin();
-            while (cit != partition.end())
-            {
-                if (cit->second.isWeak())
-                {
-                    // weak
-                    if (cit->second.isExpired())
-                    {
-                        stuffToSweep.emplace_back(std::move(cit->second.ptr));
-                        ++mapRemovals;
-                        cit = partition.erase(cit);
-                    }
-                    else
-                    {
-                        ++cit;
-                    }
-                }
-                else if (cit->second.lastAccess <= whenExpire)
-                {
-                    // strong, expired
-                    ++cacheRemovals;
-                    if (cit->second.ptr.useCount() == 1)
-                    {
-                        stuffToSweep.emplace_back(std::move(cit->second.ptr));
-                        ++mapRemovals;
-                        cit = partition.erase(cit);
-                    }
-                    else
-                    {
-                        // remains weakly cached
-                        cit->second.ptr.convertToWeak();
-                        ++cit;
-                    }
-                }
-                else
-                {
-                    // strong, not expired
-                    ++cit;
-                }
-            }
-        }
-
-        if (mapRemovals || cacheRemovals)
-        {
-            JLOG(journal_.debug())
-                << "TaggedCache partition sweep " << name_ << ": cache = " << partition.size()
-                << "-" << cacheRemovals << ", map-=" << mapRemovals;
-        }
-
-        allRemovals += cacheRemovals;
-    });
-}
-
-template <
-    class Key,
-    class T,
-    bool IsKeyCache,
-    class SharedWeakUnionPointer,
-    class SharedPointerType,
-    class Hash,
-    class KeyEqual,
-    class Mutex>
-inline std::thread
-TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash, KeyEqual, Mutex>::
-    sweepHelper(
-        ClockType::time_point const& whenExpire,
-        ClockType::time_point const& now,
-        KeyOnlyCacheType::MapType& partition,
-        SweptPointersVector&,
-        std::atomic<int>& allRemovals,
-        std::scoped_lock<std::recursive_mutex> const&)
-{
-    return std::thread([&, this] {
-        // NOLINTBEGIN https://github.com/XRPLF/rippled/issues/7056
-        int cacheRemovals = 0;
-        int mapRemovals = 0;
-        // NOLINTEND
-
-        // Keep references to all the stuff we sweep
-        // so that we can destroy them outside the lock.
-        {
-            auto cit = partition.begin();
-            while (cit != partition.end())
-            {
-                if (cit->second.lastAccess > now)
-                {
-                    cit->second.lastAccess = now;
-                    ++cit;
-                }
-                else if (cit->second.lastAccess <= whenExpire)
-                {
-                    cit = partition.erase(cit);
-                }
-                else
-                {
-                    ++cit;
-                }
-            }
-        }
-
-        if (mapRemovals > 0 || cacheRemovals > 0)
-        {
-            JLOG(journal_.debug())
-                << "TaggedCache partition sweep " << name_ << ": cache = " << partition.size()
-                << "-" << cacheRemovals << ", map-=" << mapRemovals;
-        }
-
-        allRemovals += cacheRemovals;
-    });
 }
 
 }  // namespace xrpl

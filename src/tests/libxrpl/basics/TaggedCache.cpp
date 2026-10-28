@@ -2,17 +2,25 @@
 
 #include <xrpl/basics/IntrusivePointer.h>
 #include <xrpl/basics/IntrusiveRefCounts.h>
+#include <xrpl/basics/SharedWeakCachePointer.h>
 #include <xrpl/basics/TaggedCache.ipp>  // IWYU pragma: keep
+#include <xrpl/basics/UnorderedContainers.h>
 #include <xrpl/basics/chrono.h>
+#include <xrpl/basics/hardened_hash.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/protocol/Protocol.h>
 
 #include <gtest/gtest.h>
 #include <helpers/TestSink.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -467,6 +475,110 @@ TEST_F(TaggedCacheTest, fetch_and_modify)
     ASSERT_NE(p3, nullptr);
     EXPECT_EQ(p3.get(), p1.get());
     EXPECT_EQ(p3->counter, 52);
+}
+
+namespace {
+
+// A recursive mutex that counts its lock() calls.
+class CountingRecursiveMutex
+{
+public:
+    static inline std::atomic<std::size_t> locks{0};
+
+    void
+    lock()
+    {
+        mutex_.lock();
+        ++locks;
+    }
+
+    void
+    unlock()
+    {
+        mutex_.unlock();
+    }
+
+private:
+    std::recursive_mutex mutex_;
+};
+
+}  // namespace
+
+struct CountingMutexTaggedCacheTest : public TaggedCacheTestBase
+{
+    using Value = std::string;
+    using Cache = TaggedCache<
+        Key,
+        Value,
+        /*IsKeyCache*/ false,
+        SharedWeakCachePointer<Value>,
+        std::shared_ptr<Value>,
+        HardenedHash<>,
+        std::equal_to<>,
+        CountingRecursiveMutex>;
+
+    // Buckets the sweep walks per lock hold.
+    static constexpr std::size_t kSweepChunkBuckets = 4096;
+
+    Cache cache{"counting", kTargetSize, kExpiration, clock, journal};
+
+    // Same partitioning and insertion order as the cache, so the same bucket counts.
+    HardenedPartitionedHashMap<Key, int, HardenedHash<>> mirror;
+
+    void
+    insert(Key key, Value const& value)
+    {
+        EXPECT_FALSE(cache.insert(key, value));
+        mirror.emplace(key, 0);
+    }
+};
+
+TEST_F(CountingMutexTaggedCacheTest, sweep_releases_the_lock_between_chunks_of_buckets)
+{
+    constexpr Key agedEntries = 300'000;
+    constexpr Key heldKey = 0;
+    constexpr Key freshKey = agedEntries;
+
+    for (Key key = 0; key < agedEntries; ++key)
+        insert(key, "aged");
+    auto const held = cache.fetch(heldKey);
+    ASSERT_NE(held, nullptr);
+
+    ++clock;
+    insert(freshKey, "fresh");
+
+    // One lock for the expiry time plus one per chunk of each partition.
+    std::size_t chunkLocks = 1;
+    for (auto const& partition : mirror.map())
+        chunkLocks += (partition.bucket_count() + kSweepChunkBuckets - 1) / kSweepChunkBuckets;
+    ASSERT_GT(chunkLocks, 1 + mirror.partitions());
+
+    CountingRecursiveMutex::locks = 0;
+    cache.sweep();
+    EXPECT_GE(CountingRecursiveMutex::locks.load(), chunkLocks);
+
+    // Only the fresh entry stays cached; the held entry is tracked as weak.
+    EXPECT_EQ(cache.getCacheSize(), 1);
+    EXPECT_EQ(cache.getTrackSize(), 2);
+    EXPECT_FALSE(cache.fetch(1));
+    EXPECT_EQ(*cache.fetch(freshKey), "fresh");
+    EXPECT_EQ(cache.fetch(heldKey).get(), held.get());
+}
+
+TEST_F(CountingMutexTaggedCacheTest, get_keys_locks_once_per_partition)
+{
+    constexpr Key entries = 1'000;
+    for (Key key = 0; key < entries; ++key)
+        insert(key, "value");
+
+    CountingRecursiveMutex::locks = 0;
+    auto keys = cache.getKeys();
+    EXPECT_GE(CountingRecursiveMutex::locks.load(), mirror.partitions());
+
+    std::ranges::sort(keys);
+    std::vector<Key> expected(entries);
+    std::ranges::iota(expected, Key{0});
+    EXPECT_EQ(keys, expected);
 }
 
 }  // namespace xrpl
