@@ -21,6 +21,13 @@ struct ConsensusParms
 {
     explicit ConsensusParms() = default;
 
+    /**
+     * [consensus] fast_rounds: the avalanche follows exchange rounds, a round on the ledger just
+     * accepted is open from that consensus, a relayed first-seen time counts toward the initial
+     * position, and ledgerMinConsensus may be waived. Off, each is as on develop.
+     */
+    bool fastRounds = false;
+
     //-------------------------------------------------------------------------
     // Validation and proposal durations are relative to NetClock times, so use
     // second resolution
@@ -94,8 +101,8 @@ struct ConsensusParms
     std::chrono::milliseconds const ledgerMinClose = std::chrono::seconds{2};
 
     /**
-     * Minimum time a ledger stays open unless more than half of the previous
-     * proposers already closed it. A ledger built on the one this node last
+     * With fastRounds, minimum time a ledger stays open unless more than half
+     * of the previous proposers already closed it. A ledger built on the one this node last
      * accepted is open from when that ledger reached consensus, so the build
      * counts toward this and ledgerMinClose; such a ledger closes only once
      * more than half of the previous proposers have built the one before it,
@@ -129,8 +136,8 @@ struct ConsensusParms
     std::chrono::milliseconds const eventCheckInterval = std::chrono::milliseconds{50};
 
     /**
-     * How long before close the network must have first seen an open
-     * transaction for it to join a node's initial position. Every node
+     * With fastRounds, how long before close the network must have first seen
+     * an open transaction for it to join a node's initial position. Every node
      * measures from the first-seen time relayed with the transaction, so
      * nodes that close together propose the same transactions. It covers
      * relaying a transaction to every validator and applying it to their open
@@ -160,6 +167,20 @@ struct ConsensusParms
      * over this number.
      */
     std::size_t const avExpectedRounds = 4;
+
+    /**
+     * The minimum amount of time to consider the previous round
+     * to have taken.
+     *
+     * The minimum amount of time to consider the previous round
+     * to have taken. This ensures that there is an opportunity
+     * for a round at each avalanche threshold even if the
+     * previous consensus was very fast. This should be at least
+     * twice the interval between proposals (0.7s) divided by
+     * the interval between mid and late consensus ([85-50]/100).
+     * Used with fastRounds off.
+     */
+    std::chrono::milliseconds const avMinConsensusTime = std::chrono::seconds{5};
 
     /**
      * Longest an avalanche round lasts. A round ends early when the median

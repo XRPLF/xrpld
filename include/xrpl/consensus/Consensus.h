@@ -147,12 +147,13 @@ checkConsensus(
  *
  *   1. A call to `startRound` places the node in the `Open` phase.  In this
  *      phase, the node is waiting for transactions to include in its open
- *      ledger. A round on the ledger this node just built counts as open from
- *      when the previous round reached consensus, so its open phase overlaps
- *      the build. Such a round closes only once more than half of the previous
- *      proposers have built the previous ledger (validated it, or closed the
- *      ledger after it), or once it has been open ledgerMaxConsensus, so a node
- *      that builds faster than the others does not close ahead of them.
+ *      ledger. With ConsensusParms::fastRounds, a round on the ledger this
+ *      node just built counts as open from when the previous round reached
+ *      consensus, so its open phase overlaps the build. Such a round closes
+ *      only once more than half of the previous proposers have built the
+ *      previous ledger (validated it, or closed the ledger after it), or once
+ *      it has been open ledgerMaxConsensus, so a node that builds faster than
+ *      the others does not close ahead of them.
  *   2. Successive calls to `timerEntry` check if the node can close the ledger.
  *      Once the node `Close`s the open ledger, it transitions to the
  *      `Establish` phase.  In this phase, the node shares/receives peer
@@ -591,10 +592,15 @@ private:
     void
     updateOurPositions(bool newRound, std::unique_ptr<std::stringstream> const& clog);
 
-    // Start a new avalanche round if the median proposal sequence rose or
-    // avRoundTimeout passed; returns whether one started.
+    // Advance the avalanche by the round's elapsed time (fastRounds off).
+    void
+    advanceAvalancheByTime(
+        std::chrono::milliseconds roundTime,
+        std::unique_ptr<std::stringstream> const& clog);
+
+    // Advance the avalanche by exchange rounds (fastRounds on); returns whether a round started.
     bool
-    startAvalancheRound();
+    advanceAvalancheByRounds(std::unique_ptr<std::stringstream> const& clog);
 
     // The median proposal sequence of the current peer positions and ours.
     [[nodiscard]] std::uint32_t
@@ -615,7 +621,7 @@ private:
     [[nodiscard]] bool
     prevProposersPresent() const;
 
-    // Whether establish may end before ledgerMinConsensus.
+    // Whether establish may end before ledgerMinConsensus; never without fastRounds.
     [[nodiscard]] bool
     minConsensusWaived() const;
 
@@ -794,10 +800,9 @@ Consensus<Adaptor>::startRound(
         }
     }
 
-    // A round on a ledger built on the one this node last accepted has been open since that round
-    // reached consensus, so its open phase runs while the ledger is built.
-    auto const carriedFrom = accepted_ && startMode != ConsensusMode::WrongLedger &&
-            prevLedger.parentID() == accepted_->second
+    // With fastRounds, a round on the ledger just accepted counts as open from that consensus.
+    auto const carriedFrom = adaptor_.parms().fastRounds && accepted_ &&
+            startMode != ConsensusMode::WrongLedger && prevLedger.parentID() == accepted_->second
         ? std::optional{accepted_->first}
         : std::nullopt;
     accepted_.reset();
@@ -847,7 +852,8 @@ Consensus<Adaptor>::startRoundInternal(
                << ',' << prevProposers_ << ". ";
     // A round behind most proposers closes without waiting; one open long enough checks at once.
     closeMayWait_ = currPeerPositions_.size() <= (prevProposers_ / 2);
-    if (!closeMayWait_ || openTime_.read() >= adaptor_.parms().ledgerMinOpen)
+    if (!closeMayWait_ ||
+        (adaptor_.parms().fastRounds && openTime_.read() >= adaptor_.parms().ledgerMinOpen))
     {
         CLOG(clog) << "consider closing the ledger immediately. ";
         timerEntry(now_, clog);
@@ -1522,6 +1528,10 @@ Consensus<Adaptor>::phaseEstablish(std::unique_ptr<std::stringstream> const& clo
     result_->roundTime.tick(clock_.now());
     result_->proposers = currPeerPositions_.size();
 
+    // Without fastRounds every check advances the avalanche, by elapsed time.
+    if (!parms.fastRounds)
+        advanceAvalancheByTime(result_->roundTime.read(), clog);
+
     // Give everyone a chance to take an initial position, unless every
     // previous proposer already has one (see minConsensusWaived)
     if (result_->roundTime.read() < parms.ledgerMinConsensus && !minConsensusWaived())
@@ -1533,15 +1543,8 @@ Consensus<Adaptor>::phaseEstablish(std::unique_ptr<std::stringstream> const& clo
         return;
     }
 
-    bool const newRound = startAvalancheRound();
-    if (newRound)
-    {
-        ++peerUnchangedCounter_;
-        ++establishCounter_;
-    }
-    convergePercent_ = avalanchePercent(avalancheRounds_, parms);
-    CLOG(clog) << "convergePercent_ " << convergePercent_ << " after " << avalancheRounds_
-               << " avalanche rounds" << (newRound ? ", new round" : "") << ". ";
+    // With fastRounds only a new position exchange round advances the avalanche.
+    bool const newRound = !parms.fastRounds || advanceAvalancheByRounds(clog);
 
     updateOurPositions(newRound, clog);
 
@@ -1658,18 +1661,43 @@ participantsNeeded(int participants, int percent)
 }
 
 template <class Adaptor>
+void
+Consensus<Adaptor>::advanceAvalancheByTime(
+    std::chrono::milliseconds roundTime,
+    std::unique_ptr<std::stringstream> const& clog)
+{
+    ConsensusParms const& parms = adaptor_.parms();
+    ++peerUnchangedCounter_;
+    ++establishCounter_;
+    convergePercent_ = static_cast<int>(
+        roundTime * 100 /
+        std::max<std::chrono::milliseconds>(prevRoundTime_, parms.avMinConsensusTime));
+    CLOG(clog) << "convergePercent_ " << convergePercent_
+               << " is based on round duration so far: " << roundTime.count() << "ms, "
+               << "previous round duration: " << prevRoundTime_.count() << "ms, "
+               << "avMIN_CONSENSUS_TIME: " << parms.avMinConsensusTime.count() << "ms. ";
+}
+
+template <class Adaptor>
 bool
-Consensus<Adaptor>::startAvalancheRound()
+Consensus<Adaptor>::advanceAvalancheByRounds(std::unique_ptr<std::stringstream> const& clog)
 {
     auto const now = clock_.now();
     auto const seq = medianProposeSeq();
-    if (avalancheRounds_ != 0 && seq <= avalancheRoundSeq_ &&
-        now - avalancheRoundStart_ < adaptor_.parms().avRoundTimeout)
-        return false;
-    ++avalancheRounds_;
-    avalancheRoundSeq_ = std::max(avalancheRoundSeq_, seq);
-    avalancheRoundStart_ = now;
-    return true;
+    bool const newRound = avalancheRounds_ == 0 || seq > avalancheRoundSeq_ ||
+        now - avalancheRoundStart_ >= adaptor_.parms().avRoundTimeout;
+    if (newRound)
+    {
+        ++avalancheRounds_;
+        avalancheRoundSeq_ = std::max(avalancheRoundSeq_, seq);
+        avalancheRoundStart_ = now;
+        ++peerUnchangedCounter_;
+        ++establishCounter_;
+    }
+    convergePercent_ = avalanchePercent(avalancheRounds_, adaptor_.parms());
+    CLOG(clog) << "convergePercent_ " << convergePercent_ << " after " << avalancheRounds_
+               << " avalanche rounds" << (newRound ? ", new round" : "") << ". ";
+    return newRound;
 }
 
 template <class Adaptor>
@@ -2093,6 +2121,9 @@ template <class Adaptor>
 bool
 Consensus<Adaptor>::minConsensusWaived() const
 {
+    // Without fastRounds ledgerMinConsensus always applies.
+    if (!adaptor_.parms().fastRounds)
+        return false;
     if (prevProposersPresent())
         return true;
     if (mode_.get() == ConsensusMode::Proposing)

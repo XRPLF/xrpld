@@ -227,6 +227,14 @@ spreadHeartbeats(csf::PeerGroup& peers, ConsensusParms const& parms)
         peers[i]->timerPhase = parms.ledgerGRANULARITY * i / peers.size();
 }
 
+// Turns [consensus] fast_rounds on for every peer.
+void
+fastRounds(csf::PeerGroup const& peers)
+{
+    for (csf::Peer* p : peers)
+        p->consensusParms.fastRounds = true;
+}
+
 // Cuts the last peer off when it accepts `cutAt` and reconnects it when
 // the first peer accepts the next ledger.
 struct MissOneRound
@@ -411,6 +419,7 @@ runRelayJitter(
 
     Sim sim;
     PeerGroup peers = sim.createGroup(7);
+    fastRounds(peers);
     peers.trustAndConnect(peers, 20ms);
     for (Peer* p : peers)
     {
@@ -487,7 +496,8 @@ runRelayJitter(
 TEST(ConsensusTimingTest, close_reasons)
 {
     using namespace std::chrono_literals;
-    ConsensusParms const p{};
+    ConsensusParms p{};
+    p.fastRounds = true;
     beast::Journal const j{beast::Journal::getNullSink()};
     auto const close = [&](bool anyTx,
                            std::size_t prevProposers,
@@ -542,6 +552,7 @@ TEST(ConsensusTimingTest, perf_line_fields)
     ConsensusParms const parms{};
     Sim sim;
     PeerGroup peers = sim.createGroup(5);
+    fastRounds(peers);
     peers.trustAndConnect(peers, round<milliseconds>(0.2 * parms.ledgerGRANULARITY));
 
     for (Peer* p : peers)
@@ -629,6 +640,7 @@ TEST(ConsensusTimingTest, lan_round_time)
 
     Sim sim;
     PeerGroup peers = sim.createGroup(7);
+    fastRounds(peers);
     peers.trustAndConnect(peers, 20ms);
     RoundLog log;
     sim.collectors.add(log);
@@ -661,6 +673,7 @@ TEST(ConsensusTimingTest, heartbeat_phase_offsets)
     ConsensusParms const parms{};
     Sim sim;
     PeerGroup peers = sim.createGroup(7);
+    fastRounds(peers);
     peers.trustAndConnect(peers, 20ms);
     spreadHeartbeats(peers, parms);
     RoundLog log;
@@ -692,6 +705,7 @@ TEST(ConsensusTimingTest, slow_validator)
     PeerGroup fast = sim.createGroup(6);
     PeerGroup slow = sim.createGroup(1);
     PeerGroup network = fast + slow;
+    fastRounds(network);
     network.trust(network);
     fast.connect(fast, 20ms);
     slow.connect(fast, 300ms);
@@ -725,6 +739,7 @@ TEST(ConsensusTimingTest, missed_round_proposals)
     PeerGroup others = sim.createGroup(6);
     PeerGroup loner = sim.createGroup(1);
     PeerGroup network = others + loner;
+    fastRounds(network);
     network.trustAndConnect(network, 20ms);
     spreadHeartbeats(network, parms);
     RoundLog log;
@@ -762,6 +777,7 @@ TEST(ConsensusTimingTest, partition_heals)
     PeerGroup five = sim.createGroup(5);
     PeerGroup two = sim.createGroup(2);
     PeerGroup network = five + two;
+    fastRounds(network);
     network.trustAndConnect(network, 20ms);
     spreadHeartbeats(network, parms);
     RoundLog log;
@@ -796,6 +812,7 @@ TEST(ConsensusTimingTest, all_present_skips_floor)
     ConsensusParms const parms{};
     Sim sim;
     PeerGroup peers = sim.createGroup(7);
+    fastRounds(peers);
     peers.trustAndConnect(peers, 20ms);
     RoundLog log;
     sim.collectors.add(log);
@@ -834,6 +851,7 @@ TEST(ConsensusTimingTest, missing_proposer_keeps_floor)
     PeerGroup others = sim.createGroup(6);
     PeerGroup gone = sim.createGroup(1);
     PeerGroup network = others + gone;
+    fastRounds(network);
     network.trustAndConnect(network, 20ms);
     RoundLog log;
     sim.collectors.add(log);
@@ -878,6 +896,7 @@ TEST(ConsensusTimingTest, behind_observer_catches_up)
     PeerGroup const majorityA = sim.createGroup(3);
     PeerGroup const majorityB = sim.createGroup(5);
     PeerGroup majority = majorityA + majorityB;
+    fastRounds(minority + majority);
     minority.trustAndConnect(minority + majorityA, 50ms);
     majority.trustAndConnect(majority, 50ms);
 
@@ -911,6 +930,7 @@ lateStartersJoin(csf::SimDuration lateBy)
     PeerGroup early = sim.createGroup(5);
     PeerGroup late = sim.createGroup(2);
     PeerGroup network = early + late;
+    fastRounds(network);
     network.trustAndConnect(network, 20ms);
     RoundLog log;
     sim.collectors.add(log);
@@ -996,6 +1016,7 @@ TEST(ConsensusTimingTest, dispute_resolves_by_round)
     PeerGroup holders = sim.createGroup(4);
     PeerGroup island = sim.createGroup(3);
     PeerGroup network = holders + island;
+    fastRounds(network);
     holders.trust(network);
     island.trust(island);
     network.connect(network, 20ms);
@@ -1042,6 +1063,7 @@ TEST(ConsensusTimingTest, sub_second_cadence_validates_every_ledger)
 
     Sim sim;
     PeerGroup peers = sim.createGroup(7);
+    fastRounds(peers);
     for (Peer* p : peers)
         p->consensusParms.ledgerMinOpen = 100ms;
     peers.trustAndConnect(peers, 20ms);
@@ -1317,6 +1339,7 @@ TEST(ConsensusTimingTest, open_phase_overlaps_slow_accept)
     ConsensusParms const parms{};
     Sim sim;
     PeerGroup peers = sim.createGroup(7);
+    fastRounds(peers);
     peers.trustAndConnect(peers, 20ms);
     for (Peer* p : peers)
         p->delays.ledgerAccept = accept;
@@ -1437,6 +1460,7 @@ TEST(ConsensusTimingTest, carried_round_waits_for_builds_up_to_max_consensus)
     PeerGroup const fast = sim.createGroup(3);
     PeerGroup slow = sim.createGroup(4);
     PeerGroup peers = fast + slow;
+    fastRounds(peers);
     peers.trustAndConnect(peers, 20ms);
     RoundLog log;
     SlowAcceptOnce slowOnce{.slow = slow, .at = 5, .accept = 20s};
@@ -1464,6 +1488,211 @@ TEST(ConsensusTimingTest, carried_round_waits_for_builds_up_to_max_consensus)
         EXPECT_GE(open, parms.ledgerMaxConsensus) << *it;
         EXPECT_LT(open, parms.ledgerMaxConsensus + parms.ledgerGRANULARITY) << *it;
     }
+}
+
+// With fast_rounds off the avalanche level follows the round's elapsed time over the previous
+// round's, at least avMinConsensusTime, as on develop: the holders of a transaction the other three
+// lack drop it only once the clock reaches 65 percent, at half of avMinConsensusTime.
+TEST(ConsensusTimingTest, fast_rounds_off_avalanche_follows_time)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    ConsensusParms const parms{};
+    Sim sim;
+    PeerGroup holders = sim.createGroup(4);
+    PeerGroup island = sim.createGroup(3);
+    PeerGroup network = holders + island;
+    holders.trust(network);
+    island.trust(island);
+    network.connect(network, 20ms);
+
+    sim.run(3);
+    for (Peer* p : holders)
+        p->openTxs.insert(Tx{42});
+    sim.run(1);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    for (Peer const* p : holders)
+    {
+        ASSERT_GE(p->consensusLines.size(), 2u);
+        auto const fields = parseConsensusLine(p->consensusLines.back());
+        auto const prev = parseConsensusLine(p->consensusLines[p->consensusLines.size() - 2]);
+        SCOPED_TRACE(p->consensusLines.back());
+        auto const establish = asInt(fields, "establish_ms");
+        auto const expected =
+            std::max<std::int64_t>(asInt(prev, "establish_ms"), parms.avMinConsensusTime.count());
+        EXPECT_EQ(asInt(fields, "avalanche_rounds"), 0);
+        EXPECT_EQ(asInt(fields, "converge_pct"), establish * 100 / expected);
+        EXPECT_GE(establish, parms.avMinConsensusTime.count() / 2);
+        EXPECT_FALSE(p->lastClosedLedger.txs().contains(Tx{42}));
+    }
+}
+
+// With fast_rounds off every round waits for ledgerMinConsensus, as on develop, even when every
+// previous proposer already has a position.
+TEST(ConsensusTimingTest, fast_rounds_off_keeps_min_consensus_floor)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    ConsensusParms const parms{};
+    Sim sim;
+    PeerGroup peers = sim.createGroup(7);
+    peers.trustAndConnect(peers, 20ms);
+    RoundLog log;
+    sim.collectors.add(log);
+
+    auto selector =
+        makeSelector(peers.begin(), peers.end(), std::vector<double>(peers.size(), 1.), sim.rng);
+    auto const load = submitLoad(sim, selector, sim.scheduler.now() + 30s);
+    sim.run(30s);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    EXPECT_TRUE(log.identicalValidatedLedgers());
+    for (Peer const* p : peers)
+    {
+        EXPECT_TRUE(log.everyRoundValidated(p->id, 5)) << p->id;
+        for (std::size_t i = 1; i < p->consensusLines.size(); ++i)
+        {
+            SCOPED_TRACE(p->consensusLines[i]);
+            EXPECT_GE(
+                asInt(parseConsensusLine(p->consensusLines[i]), "establish_ms"),
+                parms.ledgerMinConsensus.count());
+        }
+    }
+}
+
+// With fast_rounds off a round's open phase starts when the round does, after the build, as on
+// develop: seven validators that take 3 s to build each ledger keep each ledger open for less than
+// the build, and a ledger takes the build and an establish phase of at least ledgerMinConsensus.
+TEST(ConsensusTimingTest, fast_rounds_off_open_phase_follows_build)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    auto const accept = 3000ms;
+    ConsensusParms const parms{};
+    Sim sim;
+    PeerGroup peers = sim.createGroup(7);
+    peers.trustAndConnect(peers, 20ms);
+    for (Peer* p : peers)
+        p->delays.ledgerAccept = accept;
+    RoundLog log;
+    sim.collectors.add(log);
+
+    auto selector =
+        makeSelector(peers.begin(), peers.end(), std::vector<double>(peers.size(), 1.), sim.rng);
+    auto const load = submitLoad(sim, selector, sim.scheduler.now() + 120s);
+    sim.run(120s);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    EXPECT_TRUE(log.identicalValidatedLedgers());
+    for (Peer const* p : peers)
+        EXPECT_TRUE(log.everyRoundValidated(p->id, 10)) << p->id;
+    for (auto const open : fieldValues(peers, "open_ms", 3))
+        EXPECT_LT(open, accept.count());
+    EXPECT_GE(log.meanValidatedInterval(peers[0]->id, 2), accept + parms.ledgerMinConsensus);
+}
+
+// With fast_rounds off a round on the ledger just built does not wait for the previous proposers to
+// build it, as on develop: three validators that build ledger 6 while four take 20 s keep ledger 7
+// open for less than ledgerMaxConsensus.
+TEST(ConsensusTimingTest, fast_rounds_off_round_does_not_wait_for_builds)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    ConsensusParms const parms{};
+    Sim sim;
+    PeerGroup const fast = sim.createGroup(3);
+    PeerGroup slow = sim.createGroup(4);
+    PeerGroup peers = fast + slow;
+    peers.trustAndConnect(peers, 20ms);
+    SlowAcceptOnce slowOnce{.slow = slow, .at = 5, .accept = 20s};
+    sim.collectors.add(slowOnce);
+
+    auto selector =
+        makeSelector(peers.begin(), peers.end(), std::vector<double>(peers.size(), 1.), sim.rng);
+    auto const load = submitLoad(sim, selector, sim.scheduler.now() + 60s);
+    sim.run(60s);
+
+    EXPECT_EQ(sim.branches(), 1u);
+    for (Peer const* p : fast)
+    {
+        auto const it = std::ranges::find_if(p->consensusLines, [](std::string const& line) {
+            return asInt(parseConsensusLine(line), "seq") == 7;
+        });
+        ASSERT_NE(it, p->consensusLines.end()) << p->id;
+        EXPECT_LT(asInt(parseConsensusLine(*it), "open_ms"), parms.ledgerMaxConsensus.count())
+            << *it;
+    }
+}
+
+namespace {
+
+// Whether `p`'s initial position, built now, holds `tx`.
+bool
+initialPositionHolds(csf::Peer& p, csf::Tx const& tx)
+{
+    auto const result = p.onClose(p.lastClosedLedger, p.now(), ConsensusMode::Proposing);
+    return result.txns.exists(tx.id());
+}
+
+// A transaction the network first saw 400 ms before it reaches the peer.
+struct RelayedFirstSeen
+{
+    // How far before arrival the peer records it first seen
+    csf::SimDuration seenBeforeArrival{};
+    // Whether the initial position holds it at arrival, and 300 ms later
+    bool atArrival = false;
+    bool after300ms = false;
+
+    bool
+    operator==(RelayedFirstSeen const&) const = default;
+};
+
+RelayedFirstSeen
+relayedFirstSeen(bool fastRounds)
+{
+    using namespace csf;
+    using namespace std::chrono_literals;
+
+    Sim sim;
+    PeerGroup const peers = sim.createGroup(1);
+    Peer& p = *peers[0];
+    p.consensusParms.fastRounds = fastRounds;
+    sim.scheduler.stepFor(1s);
+    Tx tx{7};
+    auto const arrival = sim.scheduler.now();
+    tx.setFirstSeen(arrival - 400ms);
+    EXPECT_TRUE(p.handle(tx));
+    RelayedFirstSeen out;
+    out.seenBeforeArrival = arrival - p.txSeen.at(tx.id());
+    out.atArrival = initialPositionHolds(p, tx);
+    sim.scheduler.stepFor(300ms);
+    out.after300ms = initialPositionHolds(p, tx);
+    return out;
+}
+
+}  // namespace
+
+// With fast_rounds off a relayed first-seen time is ignored, and the initial position holds every
+// open transaction, as on develop.
+TEST(ConsensusTimingTest, fast_rounds_off_position_ignores_relayed_first_seen)
+{
+    EXPECT_EQ(
+        relayedFirstSeen(false),
+        (RelayedFirstSeen{.seenBeforeArrival{}, .atArrival = true, .after300ms = true}));
+}
+
+// With fast_rounds on a transaction joins once the relayed first-seen time is txMinAgeAtClose old.
+TEST(ConsensusTimingTest, fast_rounds_on_position_counts_from_relayed_first_seen)
+{
+    using namespace std::chrono_literals;
+    EXPECT_EQ(
+        relayedFirstSeen(true),
+        (RelayedFirstSeen{.seenBeforeArrival = 400ms, .atArrival = false, .after300ms = true}));
 }
 
 }  // namespace xrpl::test

@@ -881,6 +881,19 @@ Config::loadFromString(std::string const& fileContents)
         txBatchCertifyAcks = static_cast<std::size_t>(certifyAcks);
     }
 
+    if (exists(Sections::kConsensus))
+    {
+        // Signed, so a negative value is rejected instead of wrapping.
+        auto const fastRounds =
+            section(Sections::kConsensus).valueOr<std::int64_t>(Keys::kFastRounds, 0);
+        if (fastRounds != 0 && fastRounds != 1)
+        {
+            Throw<std::runtime_error>(
+                std::format("Invalid {}, fast_rounds must be 0 or 1", Sections::kConsensus));
+        }
+        consensusFastRounds = fastRounds == 1;
+    }
+
     if (exists(Sections::kParallelApply))
     {
         // Signed, so a negative value is rejected instead of wrapping.

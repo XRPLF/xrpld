@@ -132,6 +132,7 @@ RCLConsensus::Adaptor::Adaptor(
     , nUnlVote_(validatorKeys_.nodeID, j_)
 {
     XRPL_ASSERT(valCookie_, "xrpl::RCLConsensus::Adaptor::Adaptor : nonzero cookie");
+    parms_.fastRounds = app.config().consensusFastRounds;
 
     JLOG(j_.info()) << "Consensus engine started (cookie: " + std::to_string(valCookie_) + ")";
 
@@ -328,6 +329,12 @@ RCLConsensus::Adaptor::getPrevLedger(
     return netLgr;
 }
 
+std::chrono::milliseconds
+initialPositionMinAge(ConsensusParms const& parms, bool standalone)
+{
+    return parms.fastRounds && !standalone ? parms.txMinAgeAtClose : std::chrono::milliseconds{0};
+}
+
 std::size_t
 addInitialPositionTxs(
     OpenView const& view,
@@ -481,8 +488,7 @@ RCLConsensus::Adaptor::onClose(
     }
     else
     {
-        auto const minAge =
-            app_.config().standalone() ? std::chrono::milliseconds{0} : parms_.txMinAgeAtClose;
+        auto const minAge = initialPositionMinAge(parms_, app_.config().standalone());
         youngDeferred = addInitialPositionTxs(*initialLedger, *initialSet, closeWall, minAge);
         positionFallback = initialLedger->txCount() - youngDeferred;
     }

@@ -1791,6 +1791,34 @@ r.ripple.com:51235
     }
 
     void
+    testConsensusFastRounds()
+    {
+        testcase("consensus: fast_rounds");
+
+        auto const fastRounds = [](std::string const& text) -> std::optional<bool> {
+            try
+            {
+                Config c;
+                c.loadFromString(text);
+                return c.consensusFastRounds;
+            }
+            catch (std::exception const&)
+            {
+                return {};
+            }
+        };
+
+        BEAST_EXPECT(fastRounds("") == false);
+        BEAST_EXPECT(fastRounds("[consensus]\n") == false);
+        BEAST_EXPECT(fastRounds("[consensus]\nfast_rounds=0") == false);
+        BEAST_EXPECT(fastRounds("[consensus]\nfast_rounds=1") == true);
+
+        BEAST_EXPECT(!fastRounds("[consensus]\nfast_rounds=2"));
+        BEAST_EXPECT(!fastRounds("[consensus]\nfast_rounds=-1"));
+        BEAST_EXPECT(!fastRounds("[consensus]\nfast_rounds=yes"));
+    }
+
+    void
     testToFees()
     {
         testcase("toFees");
@@ -1835,6 +1863,7 @@ r.ripple.com:51235
         testNetworkID();
         testToFees();
         testParallelApply();
+        testConsensusFastRounds();
     }
 };
 

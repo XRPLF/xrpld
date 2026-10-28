@@ -642,9 +642,8 @@ struct Peer
     Result
     onClose(Ledger const& prevLedger, NetClock::time_point closeTime, ConsensusMode mode)
     {
-        // A transaction joins the position once first seen txMinAge before
-        // close; one placed in openTxs directly has no first-seen time and
-        // joins at once.
+        // With fastRounds a transaction joins the position once first seen txMinAge before close;
+        // one placed in openTxs directly has no first-seen time and joins at once.
         TxSetType position;
         TxSetType young;
         auto const batched =
@@ -653,7 +652,8 @@ struct Peer
         {
             auto const seen = txSeen.find(tx.id());
             if (batchMode ? !batched.contains(tx)
-                          : (seen != txSeen.end() && scheduler.now() - seen->second < txMinAge))
+                          : (consensusParms.fastRounds && seen != txSeen.end() &&
+                             scheduler.now() - seen->second < txMinAge))
             {
                 young.insert(young.end(), tx);
             }
@@ -1015,10 +1015,11 @@ struct Peer
         // only relay if it was new to our open ledger
         if (!openTxs.insert(tx).second)
             return false;
-        // A relayed first-seen time counts back at most txMinAge from arrival
+        // With fastRounds a relayed first-seen time counts, at most txMinAge before arrival
         auto const arrived = scheduler.now();
-        auto const seen =
-            tx.firstSeen() ? std::clamp(*tx.firstSeen(), arrived - txMinAge, arrived) : arrived;
+        auto const seen = consensusParms.fastRounds && tx.firstSeen()
+            ? std::clamp(*tx.firstSeen(), arrived - txMinAge, arrived)
+            : arrived;
         txSeen.emplace(tx.id(), seen);
         return true;
     }
@@ -1032,8 +1033,8 @@ struct Peer
 
         // Will only relay if current
         bool const relay = addTrustedValidation(v);
-        // A close may be waiting for the previous ledger's builds, as NetworkOPs::recvValidation
-        if (consensus.phase() == ConsensusPhase::Open)
+        // With fastRounds a close may wait for the previous ledger's builds
+        if (consensusParms.fastRounds && consensus.phase() == ConsensusPhase::Open)
             scheduleCheck();
         return relay;
     }

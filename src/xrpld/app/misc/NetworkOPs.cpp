@@ -3228,8 +3228,9 @@ NetworkOPsImp::recvValidation(std::shared_ptr<STValidation> const& val, std::str
     }
     lock.unlock();
 
-    // A close may be waiting for the previous ledger's builds
-    if (val->isTrusted() && consensus_.phase() == ConsensusPhase::Open)
+    // With fastRounds, a close may be waiting for the previous ledger's builds
+    if (consensus_.parms().fastRounds && val->isTrusted() &&
+        consensus_.phase() == ConsensusPhase::Open)
         scheduleConsensusCheck();
 
     pubValidation(val);

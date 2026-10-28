@@ -7,20 +7,25 @@
 #include <test/jtx/seq.h>
 #include <test/overlay/CapturePeer.h>
 
+#include <xrpld/app/consensus/RCLConsensus.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/Transaction.h>
+#include <xrpld/core/Config.h>
 #include <xrpld/overlay/detail/Handshake.h>
 
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/config/Constants.h>
+#include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/resource/Fees.h>
 #include <xrpl/server/NetworkOPs.h>
+#include <xrpl/shamap/SHAMap.h>
+#include <xrpl/shamap/SHAMapMissingNode.h>
 
 #include <xrpl.pb.h>
 
@@ -58,13 +63,20 @@ class TMTransaction_test : public beast::unit_test::Suite
         BEAST_EXPECT(peer->feeCharge() == resource::kFeeInvalidData);
     }
 
+    // A transaction relayed 400 ms after the network first saw it, aged 300 ms after it arrives:
+    // only the relayed time passes txMinAgeAtClose.
     void
-    testRelayedFirstSeenRecorded()
+    testRelayedFirstSeen(bool fastRounds)
     {
-        testcase("A relayed first-seen time is recorded in the open ledger");
+        testcase(
+            fastRounds ? "fast_rounds on: a relayed first-seen time is recorded"
+                       : "fast_rounds off: local arrival is recorded as first seen");
         using namespace std::chrono_literals;
 
-        Env env{*this, envconfig()};
+        Env env{*this, envconfig([fastRounds](std::unique_ptr<Config> cfg) {
+                    cfg->consensusFastRounds = fastRounds;
+                    return cfg;
+                })};
         Account const alice{"alice"};
         Account const bob{"bob"};
         env.fund(XRP(10'000), alice, bob);
@@ -72,9 +84,11 @@ class TMTransaction_test : public beast::unit_test::Suite
 
         auto const peer = makeCapturePeer(env);
         auto const stx = env.jt(pay(alice, bob, XRP(1))).stx;
+        auto const id = stx->getTransactionID();
         Serializer s;
         stx->add(s);
-        auto const relayed = txSeenFromMs(txSeenMs(std::chrono::system_clock::now() - 200ms));
+        auto const before = std::chrono::system_clock::now();
+        auto const relayed = txSeenFromMs(txSeenMs(before - 400ms));
         auto const msg = std::make_shared<protocol::TMTransaction>();
         msg->set_status(protocol::tsNEW);
         msg->set_rawtransaction(s.data(), s.size());
@@ -82,7 +96,21 @@ class TMTransaction_test : public beast::unit_test::Suite
 
         peer->onMessage(msg);
         env.app().getJobQueue().rendezvous();
-        BEAST_EXPECT(env.current()->txSeen(stx->getTransactionID()) == relayed);
+        auto const seen = env.current()->txSeen(id);
+        if (fastRounds)
+        {
+            BEAST_EXPECT(seen == relayed);
+        }
+        else
+        {
+            BEAST_EXPECT(seen && *seen >= before);
+        }
+
+        auto set = std::make_shared<SHAMap>(SHAMapType::TRANSACTION, env.app().getNodeFamily());
+        set->setUnbacked();
+        (void)addInitialPositionTxs(
+            *env.current(), *set, before + 300ms, ConsensusParms{}.txMinAgeAtClose);
+        BEAST_EXPECT(set->hasItem(id) == fastRounds);
     }
 
     // A well-formed payment wrapped in a Transaction first seen at `seen`.
@@ -316,7 +344,8 @@ class TMTransaction_test : public beast::unit_test::Suite
     run() override
     {
         testFailureDeserializingTransactionIsCharged();
-        testRelayedFirstSeenRecorded();
+        testRelayedFirstSeen(false);
+        testRelayedFirstSeen(true);
         testNetworkOPsRelayCarriesFirstSeen();
         testRelayLocalAfterBatch();
         testQueuedRelayedOnDequeue();
