@@ -12,7 +12,6 @@
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/config/BasicConfig.h>
 #include <xrpl/config/Constants.h>
-#include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/ApplyViewImpl.h>
@@ -33,6 +32,7 @@
 #include <xrpl/protocol/Units.h>
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/protocol/jss.h>
+#include <xrpl/resource/Consumer.h>
 #include <xrpl/tx/Transactor.h>
 #include <xrpl/tx/apply.h>
 #include <xrpl/tx/applySteps.h>
@@ -1110,6 +1110,9 @@ TxQ::TxQAccount::remove(SeqProxy seqProx)
 TxQ::TxQ(Setup const& setup, beast::Journal j)
     : setup_(setup), j_(j), feeMetrics_(setup, j), maxSize_(std::nullopt)
 {
+    // Each client's bucket holds one second of the rate.
+    if (setup_.clientSubmitRate != 0)
+        clientSubmits_.emplace(setup_.clientSubmitRate, setup_.clientSubmitRate, kMaxSubmitClients);
 }
 
 TxQ::~TxQ()
@@ -2228,52 +2231,25 @@ TxQ::doRPC(Application& app) const
     return ret;
 }
 
-namespace {
-
-// Nodes sharing the admission rate: the configured count, else the validators.
-std::size_t
-admissionDivisor(std::uint32_t nodes, std::size_t validators)
-{
-    return nodes != 0 ? nodes : std::max<std::size_t>(validators, 1);
-}
-
-}  // namespace
-
-double
-TxQ::admissionShare(std::uint32_t rate, std::uint32_t nodes, std::size_t validators)
-{
-    return static_cast<double>(rate) / static_cast<double>(admissionDivisor(nodes, validators));
-}
-
 bool
-TxQ::admissionEnabled() const
+TxQ::admitClientSubmit(
+    resource::Consumer const& client,
+    bool unlimited,
+    OpenView const& view,
+    STTx const& tx,
+    std::chrono::steady_clock::time_point now)
 {
-    return setup_.admissionRate != 0;
-}
-
-bool
-TxQ::admit(std::size_t validators, std::chrono::steady_clock::time_point now)
-{
-    if (!admissionEnabled())
+    if (!clientSubmits_ || unlimited || client.isUnlimited())
         return true;
-
-    auto const divisor = admissionDivisor(setup_.admissionNodes, validators);
-    auto const share = admissionShare(setup_.admissionRate, setup_.admissionNodes, validators);
-    // One second of the share, and at least one token so a share under one
-    // per second still admits.
-    auto const burst = std::max(share, 1.0);
-
-    std::scoped_lock const lock(admissionMutex_);
-    if (!admission_)
+    // An XRP fee level that gets into the open ledger now takes no token; preflight rejects others.
+    if (tx[sfFee].native())
     {
-        admission_.emplace(share, burst, now);
+        if (auto const paid = getFeeLevelPaid(view, tx);
+            paid && *paid >= getMetrics(view).openLedgerFeeLevel)
+            return true;
     }
-    else if (divisor != admissionDivisor_)
-    {
-        admission_->setRate(share, burst, now);
-    }
-    admissionDivisor_ = divisor;
-    return admission_->consume(now);
+    std::scoped_lock const lock(clientSubmitMutex_);
+    return clientSubmits_->consume(client.toString(), now);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -2332,21 +2308,7 @@ setupTxQ(Config const& config)
 
     set(setup.maximumTxnPerAccount, Keys::kMaximumTxnPerAccount, section);
     set(setup.minimumLastLedgerBuffer, Keys::kMinimumLastLedgerBuffer, section);
-    set(setup.admissionRate, Keys::kAdmissionRate, section);
-    set(setup.admissionNodes, Keys::kAdmissionNodes, section);
-    if (setup.admissionRate != 0)
-    {
-        // Fees escalate past R x C transactions (C = ledgerMinClose): one ledger of admitted load.
-        auto const intervalMs = ConsensusParms{}.ledgerMinClose.count();
-        auto const perLedger = std::min<std::uint64_t>(
-            std::uint64_t{setup.admissionRate} * intervalMs / 1000,
-            std::numeric_limits<std::uint32_t>::max());
-        auto const cap = static_cast<std::uint32_t>(perLedger);
-        setup.minimumTxnInLedger = std::min(setup.minimumTxnInLedger, cap);
-        setup.minimumTxnInLedgerSA = std::min(setup.minimumTxnInLedgerSA, cap);
-        setup.targetTxnInLedger = std::min(setup.targetTxnInLedger, cap);
-        setup.maximumTxnInLedger = std::min(setup.maximumTxnInLedger.value_or(cap), cap);
-    }
+    set(setup.clientSubmitRate, Keys::kClientSubmitRate, section);
 
     setup.standAlone = config.standalone();
     return setup;

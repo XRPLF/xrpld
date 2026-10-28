@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <string>
 
 using namespace xrpl;
 using namespace std::chrono_literals;
@@ -72,28 +73,55 @@ TEST(TokenBucket, earlier_time_does_not_refill)
     EXPECT_TRUE(bucket.consume(kT0 + 150ms));
 }
 
-TEST(TokenBucket, set_rate_applies_from_now)
-{
-    TokenBucket bucket(10.0, 5.0, kT0);
-    EXPECT_EQ(drain(bucket, kT0, 5), 5);
-    bucket.setRate(1.0, 1.0, kT0);
-    EXPECT_DOUBLE_EQ(bucket.rate(), 1.0);
-    EXPECT_DOUBLE_EQ(bucket.burst(), 1.0);
-    EXPECT_FALSE(bucket.consume(kT0 + 500ms));
-    EXPECT_TRUE(bucket.consume(kT0 + 1'100ms));
-    EXPECT_FALSE(bucket.consume(kT0 + 1'100ms));
-}
-
-TEST(TokenBucket, set_rate_clamps_tokens_to_the_new_burst)
-{
-    TokenBucket bucket(10.0, 5.0, kT0);
-    bucket.setRate(10.0, 2.0, kT0);
-    EXPECT_EQ(drain(bucket, kT0, 100), 2);
-}
-
 TEST(TokenBucket, zero_rate_never_refills)
 {
     TokenBucket bucket(0.0, 1.0, kT0);
     EXPECT_TRUE(bucket.consume(kT0));
     EXPECT_FALSE(bucket.consume(kT0 + 1'000s));
+}
+
+TEST(TokenBuckets, each_key_has_its_own_bucket)
+{
+    TokenBuckets buckets(2.0, 2.0, 100);
+    EXPECT_TRUE(buckets.consume("a", kT0));
+    EXPECT_TRUE(buckets.consume("a", kT0));
+    EXPECT_FALSE(buckets.consume("a", kT0));
+    EXPECT_TRUE(buckets.consume("b", kT0));
+    EXPECT_TRUE(buckets.consume("b", kT0));
+    EXPECT_FALSE(buckets.consume("b", kT0));
+    EXPECT_TRUE(buckets.consume("a", kT0 + 500ms));
+    EXPECT_EQ(buckets.size(), 2u);
+}
+
+TEST(TokenBuckets, a_key_idle_until_full_is_dropped)
+{
+    // An empty bucket refills to its burst of 2 in one second at 2 per second.
+    TokenBuckets buckets(2.0, 2.0, 100);
+    EXPECT_TRUE(buckets.consume("a", kT0));
+    EXPECT_TRUE(buckets.consume("b", kT0 + 500ms));
+    EXPECT_EQ(buckets.size(), 2u);
+    EXPECT_TRUE(buckets.consume("b", kT0 + 999ms));
+    EXPECT_EQ(buckets.size(), 2u);
+    EXPECT_TRUE(buckets.consume("c", kT0 + 1s));
+    EXPECT_EQ(buckets.size(), 2u);
+    EXPECT_TRUE(buckets.consume("c", kT0 + 5s));
+    EXPECT_EQ(buckets.size(), 1u);
+}
+
+TEST(TokenBuckets, the_count_is_capped_by_replacing_the_least_recently_used)
+{
+    TokenBuckets buckets(1.0, 1.0, 3);
+    for (int i = 0; i < 1'000; ++i)
+    {
+        EXPECT_TRUE(buckets.consume("k" + std::to_string(i), kT0));
+        EXPECT_LE(buckets.size(), 3u);
+    }
+    EXPECT_FALSE(buckets.consume("k999", kT0));
+
+    // Using k997 keeps it; the new key replaces k998, which then starts full.
+    EXPECT_FALSE(buckets.consume("k997", kT0));
+    EXPECT_TRUE(buckets.consume("new", kT0));
+    EXPECT_FALSE(buckets.consume("k997", kT0));
+    EXPECT_TRUE(buckets.consume("k998", kT0));
+    EXPECT_EQ(buckets.size(), 3u);
 }

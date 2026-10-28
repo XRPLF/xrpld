@@ -452,14 +452,6 @@ private:
     bool
     preProcessTransaction(std::shared_ptr<Transaction>& transaction);
 
-    /**
-     * Validators sharing the admission rate: for a validator, the trusted
-     * validators that signed the parent of the last validated ledger,
-     * recounted once per validated ledger; 0 for any other node.
-     */
-    std::size_t
-    admissionValidators();
-
     void
     doTransactionSyncBatch(
         std::unique_lock<std::mutex>& lock,
@@ -1073,10 +1065,6 @@ private:
     std::optional<PublicKey> const validatorMasterPK_;
 
     std::atomic<ConsensusPhase> lastConsensusPhase_{ConsensusPhase::Open};
-
-    // Validated ledger sequence admissionValidators_ was counted at.
-    std::atomic<LedgerIndex> admissionSeq_{0};
-    std::atomic<std::size_t> admissionValidators_{0};
 
     LedgerMaster& ledgerMaster_;
 
@@ -1722,44 +1710,19 @@ NetworkOPsImp::drainTransactionBatch()
     }
 }
 
-std::size_t
-NetworkOPsImp::admissionValidators()
-{
-    if (!validatorPK_)
-        return 0;
-    if (auto const validated = ledgerMaster_.getValidatedLedger())
-    {
-        auto const seq = validated->header().seq;
-        if (admissionSeq_.exchange(seq, std::memory_order_relaxed) != seq)
-        {
-            auto const signers = registry_.get().getValidations().numTrustedForLedger(
-                validated->header().parentHash);
-            // A missing count keeps the previous one.
-            if (signers != 0)
-                admissionValidators_.store(signers, std::memory_order_relaxed);
-        }
-    }
-    return admissionValidators_.load(std::memory_order_relaxed);
-}
-
 void
 NetworkOPsImp::doTransactionSync(
     std::shared_ptr<Transaction> transaction,
     bool bUnlimited,
     FailHard failType)
 {
-    auto& txQ = registry_.get().getTxQ();
-    auto const validators = txQ.admissionEnabled() ? admissionValidators() : 0;
-
     // A validator taking batches answers from one check and batches the submit instead of
     // applying it to its open ledger; fail-hard submits keep the open-ledger path.
     if (auto& batches = registry_.get().getOverlay().txBatches();
         failType != FailHard::Yes && batches.validatorPath())
     {
         transaction->clearSubmitResult();
-        auto result = batches.checkSubmit(transaction->getSTransaction());
-        if (result == terQUEUED && !txQ.admit(validators, std::chrono::steady_clock::now()))
-            result = telCAN_NOT_QUEUE;
+        auto const result = batches.checkSubmit(transaction->getSTransaction());
         transaction->setResult(result);
         if (result != terQUEUED)
         {
@@ -1776,17 +1739,6 @@ NetworkOPsImp::doTransactionSync(
 
     if (!transaction->getApplying())
     {
-        // A client submit above this node's admission share is refused before
-        // the open ledger: not applied, held, kept or relayed.
-        if (!txQ.admit(validators, std::chrono::steady_clock::now()))
-        {
-            transaction->clearSubmitResult();
-            transaction->setResult(telCAN_NOT_QUEUE);
-            transaction->setStatus(TransStatus::INVALID);
-            JLOG(journal_.debug())
-                << "Transaction " << transaction->getID() << " refused: above the admission rate";
-            return;
-        }
         transactions_.emplace_back(transaction, bUnlimited, true, failType);
         transaction->setApplying();
     }
@@ -2130,9 +2082,9 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 e.transaction->setKept();
             }
 
-            // A queued transaction is relayed by OpenLedger::relay once TxQ::accept applies it.
             if ((e.applied ||
-                 ((mode_ != OperatingMode::FULL) && (e.failType != FailHard::Yes) && e.local)) &&
+                 ((mode_ != OperatingMode::FULL) && (e.failType != FailHard::Yes) && e.local) ||
+                 (e.result == terQUEUED)) &&
                 !enforceFailHard)
             {
                 AddElapsed const timed(relayTime);

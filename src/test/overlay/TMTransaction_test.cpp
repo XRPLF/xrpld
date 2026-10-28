@@ -193,10 +193,9 @@ class TMTransaction_test : public beast::unit_test::Suite
     }
 
     void
-    testQueuedRelayedOnDequeue()
+    testQueuedRelayedDeferred()
     {
-        testcase(
-            "A queued local submit is relayed once, when a close moves it into the open ledger");
+        testcase("A queued local submit is relayed deferred when it is queued, and only then");
         using namespace std::chrono_literals;
 
         // Four funding payments fill the three-transaction open ledger, so the next is queued.
@@ -217,22 +216,23 @@ class TMTransaction_test : public beast::unit_test::Suite
         env.app().getOPs().processTransaction(tx, false, true, NetworkOPs::FailHard::No);
         BEAST_EXPECT(tx->getResult() == terQUEUED);
         BEAST_EXPECT(tx->getSubmitResult().queued);
-        BEAST_EXPECT(!tx->getSubmitResult().broadcast);
+        BEAST_EXPECT(tx->getSubmitResult().broadcast);
         env.app().getJobQueue().rendezvous();
-        BEAST_EXPECT(relaysOf(*peer, id).empty());
-
-        // The close empties the open ledger, so TxQ::accept applies the queued transaction.
-        env.close();
-        env.app().getJobQueue().rendezvous();
-        BEAST_EXPECT(env.current()->txExists(id));
-        BEAST_EXPECT(env.current()->txSeen(id) == t0);
         auto const relays = relaysOf(*peer, id);
         if (BEAST_EXPECT(relays.size() == 1))
         {
             BEAST_EXPECT(relays.front().firstseen() == txSeenMs(t0));
-            BEAST_EXPECT(!relays.front().deferred());
+            BEAST_EXPECT(relays.front().deferred());
         }
         BEAST_EXPECT(sentOffThisThread(*peer));
+
+        // TxQ::accept applies it with its first-seen time, and the HashRouter keeps it from
+        // being relayed again.
+        env.close();
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(env.current()->txExists(id));
+        BEAST_EXPECT(env.current()->txSeen(id) == t0);
+        BEAST_EXPECT(relaysOf(*peer, id).size() == 1);
 
         env.close();
         env.app().getJobQueue().rendezvous();
@@ -319,7 +319,7 @@ class TMTransaction_test : public beast::unit_test::Suite
         testRelayedFirstSeenRecorded();
         testNetworkOPsRelayCarriesFirstSeen();
         testRelayLocalAfterBatch();
-        testQueuedRelayedOnDequeue();
+        testQueuedRelayedDeferred();
         testRelayInSequenceOrder();
         testRequestedTransactionCarriesFirstSeen();
     }

@@ -17,6 +17,7 @@
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/Units.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/resource/Consumer.h>
 #include <xrpl/tx/applySteps.h>
 
 #include <boost/circular_buffer.hpp>
@@ -175,19 +176,10 @@ public:
          */
         std::uint32_t minimumLastLedgerBuffer = 2;
         /**
-         * Transactions per second the network admits from clients (R),
-         * shared among the nodes that take client submits. 0 turns
-         * admission off. When set, `setupTxQ` caps `minimumTxnInLedger`,
-         * `minimumTxnInLedgerSA`, `targetTxnInLedger` and `maximumTxnInLedger`
-         * at R x C, C being `ConsensusParms::ledgerMinClose`.
+         * Transactions per second this node accepts from one client, each
+         * client keyed by its `resource::Consumer`. 0 turns the limit off.
          */
-        std::uint32_t admissionRate = 0;
-        /**
-         * Number of nodes sharing `admissionRate` with this one. 0 means the
-         * trusted validators that signed the parent of the last validated
-         * ledger when this node validates, and 1 otherwise.
-         */
-        std::uint32_t admissionNodes = 0;
+        std::uint32_t clientSubmitRate = 0;
         /**
          * Use standalone mode behavior.
          */
@@ -337,35 +329,33 @@ public:
     virtual ~TxQ();
 
     /**
-     * Transactions per second one node admits from clients.
-     *
-     * @param rate The network's admission rate R; 0 is off.
-     * @param nodes Nodes sharing R; 0 defers to `validators`.
-     * @param validators Validators sharing R when `nodes` is 0; 0 counts as 1.
-     * @return R divided by the number of nodes sharing it.
+     * Most clients holding a `clientSubmitRate` bucket at once.
      */
-    static double
-    admissionShare(std::uint32_t rate, std::uint32_t nodes, std::size_t validators);
-
-    /**
-     * Whether `admissionRate` is configured.
-     */
-    [[nodiscard]] bool
-    admissionEnabled() const;
+    static constexpr std::size_t kMaxSubmitClients = 10'000;
 
     /**
      * Admit or refuse one transaction a client submitted to this node.
      *
-     * A token bucket refilled at this node's share of `admissionRate` and
-     * holding one second of it (at least one token) decides.
+     * Each client has a token bucket refilled at `clientSubmitRate` per second
+     * and holding one second of it. A transaction whose fee level reaches the
+     * open ledger's current fee level takes no token, and admin and unlimited
+     * clients are never limited.
      *
-     * @param validators Validators sharing the rate when `admissionNodes` is 0.
+     * @param client The client that submitted `tx`.
+     * @param unlimited Whether the client's role is unlimited, as an admin's is.
+     * @param view The open ledger `tx` is submitted to.
+     * @param tx The transaction.
      * @param now The time of the submit.
-     * @return true when admitted or admission is off; false when the client
+     * @return true when admitted or the limit is off; false when the client
      *     should get `telCAN_NOT_QUEUE`.
      */
     bool
-    admit(std::size_t validators, std::chrono::steady_clock::time_point now);
+    admitClientSubmit(
+        resource::Consumer const& client,
+        bool unlimited,
+        OpenView const& view,
+        STTx const& tx,
+        std::chrono::steady_clock::time_point now);
 
     /**
      * Add a new transaction to the open ledger, hold it in the queue,
@@ -1030,12 +1020,11 @@ private:
     std::mutex mutable mutex_;
 
     /**
-     * The client-submit token bucket, created by the first `admit`, and the
-     * divisor its rate was set from; both guarded by admissionMutex_.
+     * One token bucket per client, present when `clientSubmitRate` is set;
+     * guarded by clientSubmitMutex_.
      */
-    std::optional<TokenBucket> admission_;
-    std::size_t admissionDivisor_ = 0;
-    std::mutex admissionMutex_;
+    std::optional<TokenBuckets> clientSubmits_;
+    std::mutex clientSubmitMutex_;
 
 private:
     /**

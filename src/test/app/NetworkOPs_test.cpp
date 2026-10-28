@@ -18,9 +18,13 @@
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/Transaction.h>
 #include <xrpld/app/misc/TxQ.h>
+#include <xrpld/rpc/Context.h>
+#include <xrpld/rpc/Role.h>
+#include <xrpld/rpc/handlers/Handlers.h>
 
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/strHex.h>
+#include <xrpl/beast/net/IPEndpoint.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
@@ -29,11 +33,16 @@
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/ReadView.h>
+#include <xrpl/protocol/ApiVersion.h>
 #include <xrpl/protocol/Fees.h>
 #include <xrpl/protocol/Keylet.h>
 #include <xrpl/protocol/LedgerHeader.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/jss.h>
+#include <xrpl/resource/Charge.h>
+#include <xrpl/resource/Consumer.h>
+#include <xrpl/resource/Fees.h>
+#include <xrpl/resource/ResourceManager.h>
 #include <xrpl/server/NetworkOPs.h>
 
 #include <atomic>
@@ -41,7 +50,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
-#include <iterator>
 #include <latch>
 #include <memory>
 #include <mutex>
@@ -49,7 +57,6 @@
 #include <string>
 #include <thread>
 #include <utility>
-#include <vector>
 
 namespace xrpl::test {
 
@@ -175,9 +182,7 @@ public:
         testHeldTransactionPopped();
         testProposedTransactionWithoutSubscribers();
         testCurrentLedgerStateOnlyForLocal();
-        testAdmissionLimitsClientSubmits();
-        testAdmissionOffChangesNothing();
-        testAdmissionBoundsOpenLedger();
+        testClientSubmitRate();
     }
 
     void
@@ -512,205 +517,86 @@ public:
     }
 
     void
-    testAdmissionLimitsClientSubmits()
+    testClientSubmitRate()
     {
-        // With admission on, client submits above this node's share get
-        // telCAN_NOT_QUEUE and are neither applied, held nor relayed, while
-        // transactions relayed from peers are applied without limit.
-        testcase("Admission limits client submits, not relayed transactions");
+        // client_submit_rate limits each submitting client on its own: a
+        // flooding client is refused while another client's submits are
+        // accepted, a fee at the open ledger's level still gets in, and admin
+        // submits are never refused.
+        testcase("Client submit rate limits each client on its own");
 
         using namespace jtx;
-        // A share of 1 / 1000 tx/s: the bucket's one starting token, then no
-        // refill within the test.
+        // One token a second per client, and an open ledger that escalates
+        // past three transactions so a base fee no longer gets in.
         Env env{*this, envconfig([](std::unique_ptr<Config> cfg) {
                     auto& section = cfg->section(Sections::kTransactionQueue);
-                    section.set(Keys::kAdmissionRate, "1");
-                    section.set(Keys::kAdmissionNodes, "1000");
+                    section.set(Keys::kClientSubmitRate, "1");
+                    section.set(Keys::kMinimumTxnInLedgerStandalone, "3");
                     return cfg;
                 })};
         Account const alice{"alice"};
         Account const bob{"bob"};
-        env.memoize(alice);
-        env.memoize(bob);
+        Account const carol{"carol"};
+        Account const dave{"dave"};
+        env.fund(XRP(10'000), noripple(alice, bob, carol, dave));
+        env.close();
 
-        auto relay = [&env](JTx const& jt) {
-            std::string reason;
-            auto transaction = std::make_shared<Transaction>(jt.stx, reason, env.app());
-            env.app().getOPs().processTransaction(
-                transaction, false, false, NetworkOPs::FailHard::No);
-            env.app().getJobQueue().rendezvous();
-            return transaction->getResult();
+        // (c) Admin submits fill the open ledger past its target and are never refused.
+        auto const carolSeq = env.seq(carol);
+        for (std::uint32_t i = 0; i < 6; ++i)
+        {
+            auto const jt = env.jt(noop(carol), Seq(carolSeq + i));
+            auto const result =
+                env.rpc("submit", strHex(jt.stx->getSerializer().slice()))[jss::result];
+            BEAST_EXPECT(result[jss::engine_result] != "telCAN_NOT_QUEUE");
+        }
+        BEAST_EXPECT(
+            env.app().getTxQ().getMetrics(*env.current()).openLedgerFeeLevel > TxQ::kBaseLevel);
+
+        auto& resources = env.app().getResourceManager();
+        auto flooder = resources.newInboundEndpoint(beast::ip::Endpoint::fromString("192.0.2.1"));
+        auto other = resources.newInboundEndpoint(beast::ip::Endpoint::fromString("192.0.2.2"));
+        auto submit = [&env](resource::Consumer& client, JTx const& jt) {
+            resource::Charge loadType = resource::kFeeReferenceRpc;
+            rpc::JsonContext context{
+                {
+                    .j = env.journal,
+                    .app = env.app(),
+                    .loadType = loadType,
+                    .netOps = env.app().getOPs(),
+                    .ledgerMaster = env.app().getLedgerMaster(),
+                    .consumer = client,
+                    .role = Role::USER,
+                    .coro = {},
+                    .infoSub = {},
+                    .apiVersion = rpc::kApiVersionIfUnspecified,
+                },
+                json::Value{json::ValueType::Object}};
+            context.params[jss::tx_blob] = strHex(jt.stx->getSerializer().slice());
+            return doSubmit(context);
         };
 
-        // Relayed transactions fund both accounts without using the bucket.
-        BEAST_EXPECT(relay(env.jt(pay(env.master, alice, XRP(10'000)))) == tesSUCCESS);
-        BEAST_EXPECT(relay(env.jt(pay(env.master, bob, XRP(10'000)))) == tesSUCCESS);
-        env.close();
-        env.require(Balance(alice, XRP(10'000)));
-
-        // The first client submit takes the one token.
-        env(noop(alice));
-
-        // The next is refused before it reaches the open ledger.
-        auto const seq = env.seq(alice);
-        auto const refused = env.jt(pay(alice, bob, XRP(1)));
-        auto const result =
-            env.rpc("submit", strHex(refused.stx->getSerializer().slice()))[jss::result];
+        // (a) The flooder's second base-fee submit is refused; the other client's are accepted.
+        auto const aliceSeq = env.seq(alice);
+        BEAST_EXPECT(
+            submit(flooder, env.jt(noop(alice), Seq(aliceSeq)))[jss::engine_result] == "terQUEUED");
+        auto const refused = env.jt(noop(alice), Seq(aliceSeq + 1));
+        auto const result = submit(flooder, refused);
         BEAST_EXPECT(result[jss::engine_result] == "telCAN_NOT_QUEUE");
-        BEAST_EXPECT(result[jss::applied] == false);
-        BEAST_EXPECT(result[jss::queued] == false);
-        BEAST_EXPECT(result[jss::kept] == false);
+        BEAST_EXPECT(result[jss::accepted] == false);
         BEAST_EXPECT(result[jss::broadcast] == false);
-        BEAST_EXPECT(env.seq(alice) == seq);
         BEAST_EXPECT(!env.current()->txExists(refused.stx->getTransactionID()));
+        BEAST_EXPECT(
+            submit(other, env.jt(noop(bob), Seq(env.seq(bob))))[jss::engine_result] == "terQUEUED");
 
-        // Sign-and-submit is a client submit too.
-        env.signAndSubmit(env.jt(noop(bob), Ter(telCAN_NOT_QUEUE)));
-        BEAST_EXPECT(env.ter() == telCAN_NOT_QUEUE);
-
-        // A relayed transaction still applies with the bucket empty.
-        auto const relayed = env.jt(noop(alice), Fee(11));
-        BEAST_EXPECT(relay(relayed) == tesSUCCESS);
-        BEAST_EXPECT(env.seq(alice) == seq + 1);
-
-        // The refused transaction is not held: later ledgers never include it.
-        env.close();
-        BEAST_EXPECT(env.closed()->txExists(relayed.stx->getTransactionID()));
-        env.close();
-        auto const closed = env.closed();
-        auto& ledgerMaster = env.app().getLedgerMaster();
-        for (auto s = closed->seq() - 1; s <= closed->seq(); ++s)
-        {
-            auto const ledger = ledgerMaster.getLedgerBySeq(s);
-            if (BEAST_EXPECT(ledger))
-                BEAST_EXPECT(!ledger->txExists(refused.stx->getTransactionID()));
-        }
-        env.require(Balance(bob, XRP(10'000)));
-    }
-
-    void
-    testAdmissionOffChangesNothing()
-    {
-        // admission_rate absent or 0 admits every client submit.
-        testcase("Admission off changes nothing");
-
-        using namespace jtx;
-        auto check = [this](std::unique_ptr<Config> cfg) {
-            Env env{*this, std::move(cfg)};
-            Account const alice{"alice"};
-            Account const bob{"bob"};
-            env.fund(XRP(10'000), alice, bob);
-            env.close();
-            auto const seq = env.seq(alice);
-            for (int i = 0; i < 50; ++i)
-                env(pay(alice, bob, XRP(1)));
-            env.signAndSubmit(env.jt(noop(bob)));
-            BEAST_EXPECT(env.ter() == tesSUCCESS);
-            env.close();
-            BEAST_EXPECT(env.seq(alice) == seq + 50);
-            auto const closed = env.closed();
-            BEAST_EXPECT(std::distance(closed->txs.begin(), closed->txs.end()) == 51);
-            BEAST_EXPECT(!env.app().getTxQ().admissionEnabled());
-        };
-
-        check(envconfig());
-        check(envconfig([](std::unique_ptr<Config> cfg) {
-            cfg->section(Sections::kTransactionQueue).set(Keys::kAdmissionRate, "0");
-            return cfg;
-        }));
-    }
-
-    void
-    testAdmissionBoundsOpenLedger()
-    {
-        // With admission on, the open ledger escalates its fee past R x C
-        // transactions, so relayed and admitted client submits beyond it are
-        // queued for later ledgers; with admission off they all apply at once.
-        testcase("Admission bounds the open ledger at R x C");
-
-        using namespace jtx;
-        struct Outcome
-        {
-            std::vector<TER> relayed;
-            std::vector<std::string> submitted;
-            std::size_t openTxs = 0;
-            std::size_t nextOpenTxs = 0;
-        };
-
-        auto run = [this](std::unique_ptr<Config> cfg) {
-            Env env{*this, std::move(cfg)};
-            Account const alice{"alice"};
-            Account const bob{"bob"};
-            env.memoize(alice);
-            env.memoize(bob);
-
-            auto relay = [&env](JTx const& jt) {
-                std::string reason;
-                auto transaction = std::make_shared<Transaction>(jt.stx, reason, env.app());
-                env.app().getOPs().processTransaction(
-                    transaction, false, false, NetworkOPs::FailHard::No);
-                env.app().getJobQueue().rendezvous();
-                return transaction->getResult();
-            };
-
-            BEAST_EXPECT(relay(env.jt(pay(env.master, alice, XRP(10'000)))) == tesSUCCESS);
-            BEAST_EXPECT(relay(env.jt(pay(env.master, bob, XRP(10'000)))) == tesSUCCESS);
-            env.close();
-
-            Outcome out;
-            auto const aliceSeq = env.seq(alice);
-            for (std::uint32_t i = 0; i < 22; ++i)
-                out.relayed.push_back(relay(env.jt(noop(alice), Seq(aliceSeq + i))));
-
-            // Three client submits fit this node's admission share of 5.
-            auto const bobSeq = env.seq(bob);
-            for (std::uint32_t i = 0; i < 3; ++i)
-            {
-                auto const jt = env.jt(noop(bob), Seq(bobSeq + i));
-                auto const result =
-                    env.rpc("submit", strHex(jt.stx->getSerializer().slice()))[jss::result];
-                out.submitted.push_back(result[jss::engine_result].asString());
-            }
-            out.openTxs = env.current()->txCount();
-
-            env.close();
-            out.nextOpenTxs = env.current()->txCount();
-
-            // Nothing is dropped: queued transactions apply in the next ledger.
-            env.close();
-            BEAST_EXPECT(env.seq(alice) == aliceSeq + 22);
-            BEAST_EXPECT(env.seq(bob) == bobSeq + 3);
-            return out;
-        };
-
-        {
-            // R = 10 tx/s over 2 nodes and C = 2 s: 20 transactions per ledger
-            // at the base fee, one more before escalation, the rest queued.
-            auto const out = run(envconfig([](std::unique_ptr<Config> cfg) {
-                auto& section = cfg->section(Sections::kTransactionQueue);
-                section.set(Keys::kAdmissionRate, "10");
-                section.set(Keys::kAdmissionNodes, "2");
-                return cfg;
-            }));
-            for (std::size_t i = 0; i < 21; ++i)
-                BEAST_EXPECT(out.relayed[i] == tesSUCCESS);
-            BEAST_EXPECT(out.relayed[21] == terQUEUED);
-            for (auto const& ter : out.submitted)
-                BEAST_EXPECT(ter == "terQUEUED");
-            BEAST_EXPECT(out.openTxs == 21);
-            BEAST_EXPECT(out.nextOpenTxs == 4);
-        }
-
-        {
-            // Admission off: every transaction applies to the open ledger.
-            auto const out = run(envconfig());
-            for (auto const ter : out.relayed)
-                BEAST_EXPECT(ter == tesSUCCESS);
-            for (auto const& ter : out.submitted)
-                BEAST_EXPECT(ter == "tesSUCCESS");
-            BEAST_EXPECT(out.openTxs == 25);
-            BEAST_EXPECT(out.nextOpenTxs == 0);
-        }
+        // (b) Over its rate, the flooder's submit at the open ledger's fee level is applied.
+        auto const metrics = env.app().getTxQ().getMetrics(*env.current());
+        auto const fee = toDrops(metrics.openLedgerFeeLevel, env.current()->fees().base) + 1;
+        BEAST_EXPECT(
+            submit(flooder, env.jt(noop(dave), Fee(fee)))[jss::engine_result] == "tesSUCCESS");
+        BEAST_EXPECT(
+            submit(flooder, env.jt(noop(alice), Seq(aliceSeq + 1)))[jss::engine_result] ==
+            "telCAN_NOT_QUEUE");
     }
 };
 

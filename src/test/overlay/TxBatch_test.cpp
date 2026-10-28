@@ -1413,45 +1413,6 @@ class TxBatch_test : public beast::unit_test::Suite
     }
 
     void
-    testValidatorAdmission()
-    {
-        testcase("A validator's batched client submits stay under its admission share");
-        auto cfg = batchConfig(true, {});
-        // A share of 1 / 1000 tx/s: the bucket's one starting token, then no refill in the test.
-        auto& section = cfg->section(Sections::kTransactionQueue);
-        section.set(Keys::kAdmissionRate, "1");
-        section.set(Keys::kAdmissionNodes, "1000");
-        Env env{*this, std::move(cfg)};
-        Account const alice{"alice"};
-        Account const bob{"bob"};
-        env.memoize(alice);
-        env.memoize(bob);
-        // Relayed funding is not a client submit, so it uses no token.
-        for (auto const& to : {alice, bob})
-        {
-            std::string reason;
-            auto tx = std::make_shared<Transaction>(
-                env.jt(pay(env.master, to, XRP(10'000))).stx, reason, env.app());
-            env.app().getOPs().processTransaction(tx, false, false, NetworkOPs::FailHard::No);
-        }
-        env.app().getJobQueue().rendezvous();
-        env.close();
-        auto const peer = makeBatchPeer(env);
-
-        auto const first = env.jt(pay(alice, bob, XRP(1))).stx;
-        auto const second = env.jt(pay(alice, bob, XRP(1)), Seq(env.seq(alice) + 1)).stx;
-        BEAST_EXPECT(submit(env, *first)[jss::engine_result] == "terQUEUED");
-        auto const refused = submit(env, *second);
-        BEAST_EXPECT(refused[jss::engine_result] == "telCAN_NOT_QUEUE");
-        BEAST_EXPECT(refused[jss::accepted] == false);
-        env.app().getOverlay().txBatches().tick();
-        env.app().getJobQueue().rendezvous();
-        auto const sent = sentOf<protocol::TMTxBatch>(*peer, protocol::mtTX_BATCH);
-        if (BEAST_EXPECT(sent.size() == 1))
-            BEAST_EXPECT(sent.front().transactions_size() == 1);
-    }
-
-    void
     testIdenticalBuild()
     {
         testcase("The agreed set builds the same ledger on a validator and a hub");
@@ -1536,7 +1497,6 @@ public:
         testValidatorFailHardSubmit();
         testResubmitAfterExpiry();
         testConcurrentResubmit();
-        testValidatorAdmission();
         testIdenticalBuild();
     }
 };
