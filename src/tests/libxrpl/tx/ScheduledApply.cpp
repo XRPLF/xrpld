@@ -8,6 +8,7 @@
 // itself, so the comparison is real: if the scheduler ever placed two
 // conflicting transactions in different groups, the roots would diverge here.
 
+#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/hash/uhash.h>
 #include <xrpl/beast/xor_shift_engine.h>
@@ -29,8 +30,11 @@
 #include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/STTx.h>
+#include <xrpl/protocol/Serializer.h>
+#include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/TxFormats.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/protocol_autogen/transactions/Batch.h>
 #include <xrpl/protocol_autogen/transactions/DelegateSet.h>
 #include <xrpl/protocol_autogen/transactions/OfferCreate.h>
 #include <xrpl/protocol_autogen/transactions/Payment.h>
@@ -74,6 +78,21 @@ payment(Account const& from, Account const& to, STAmount const& amount, std::uin
         .setFee(XRPAmount{10})
         .build(from.pk(), from.sk())
         .getSTTx();
+}
+
+// An inner payment of a Batch: tfInnerBatchTxn, no fee and no signature.
+STObject
+innerPayment(Account const& from, Account const& to, STAmount const& amount, std::uint32_t seq)
+{
+    STObject obj = transactions::PaymentBuilder{from, to, amount}
+                       .setSequence(seq)
+                       .setFee(XRPAmount{0})
+                       .setFlags(tfInnerBatchTxn)
+                       .getSTObject();
+    obj.setFieldVL(sfSigningPubKey, Slice{});
+    Serializer s;
+    obj.add(s);
+    return STObject(SerialIter{s.slice()}, sfRawTransaction);
 }
 
 // Build a fresh ledger from `closed`, apply `txns` in the given exact order in a
@@ -525,6 +544,64 @@ TEST(ScheduledApply, transaction_tree_matches_serial)
         {
             auto const [stx, meta] = scheduled->txRead(tx->getTransactionID());
             auto const [serialTx, serialMeta] = serial->txRead(tx->getTransactionID());
+            ASSERT_TRUE(meta && serialMeta);
+            EXPECT_EQ(
+                meta->getFieldU32(sfTransactionIndex), serialMeta->getFieldU32(sfTransactionIndex));
+        }
+    }
+}
+
+// A Batch's inner transactions take the TransactionIndex values after the Batch, so a pass with
+// a Batch applies serially and every index and the transaction tree equal a serial pass.
+TEST(ScheduledApply, batch_inner_indices_match_serial)
+{
+    TxTest env{allFeatures() | featureBatchV1_1};
+    ASSERT_TRUE(env.isEnabled(featureBatchV1_1));
+    Account const a("a"), b("b"), c("c"), d("d"), e("e"), f("f");
+    for (auto const* acct : {&a, &b, &c, &d, &e, &f})
+        env.createAccount(*acct, XRP(10000));
+    env.close();
+
+    auto const& closed = *env.getClosedLedgerPtr();
+    auto const seqC = env.getAccountRoot(c.id()).getSequence();
+    STArray raw(sfRawTransactions, 2);
+    raw.push_back(innerPayment(c, d, XRP(2), seqC + 1));
+    raw.push_back(innerPayment(c, e, XRP(3), seqC + 2));
+    auto const batch = transactions::BatchBuilder{c, raw, seqC, XRPAmount{40}}
+                           .setFlags(tfAllOrNothing)
+                           .build(c.pk(), c.sk())
+                           .getSTTx();
+    std::vector<std::shared_ptr<STTx const>> const txns{
+        payment(a, b, XRP(1), env.getAccountRoot(a.id()).getSequence()),
+        batch,
+        payment(e, f, XRP(1), env.getAccountRoot(e.id()).getSequence()),
+    };
+
+    // Every transaction the ledger holds: the three in the input and the Batch's two inner ones.
+    std::vector<uint256> ids;
+    ids.reserve(txns.size() + batch->getBatchTransactions().size());
+    for (auto const& tx : txns)
+        ids.push_back(tx->getTransactionID());
+    for (auto const& inner : batch->getBatchTransactions())
+        ids.push_back(inner->getTransactionID());
+    ASSERT_EQ(ids.size(), 5u);
+
+    auto const [serial, serialOutcomes] = serialPass(env, closed, txns, true);
+    ASSERT_EQ(std::ranges::count(serialOutcomes, ApplyTransactionResult::Success), 3);
+    for (auto const& id : ids)
+        ASSERT_TRUE(serial->txExists(id));
+
+    for (unsigned const workers : {1u, 4u})
+    {
+        auto const [scheduled, res] = scheduledPass(env, closed, txns, true, workers);
+        EXPECT_TRUE(res.fullySerial);
+        EXPECT_EQ(res.outcomes, serialOutcomes);
+        EXPECT_EQ(scheduled->header().accountHash, serial->header().accountHash);
+        EXPECT_EQ(scheduled->header().txHash, serial->header().txHash);
+        for (auto const& id : ids)
+        {
+            auto const [stx, meta] = scheduled->txRead(id);
+            auto const [serialTx, serialMeta] = serial->txRead(id);
             ASSERT_TRUE(meta && serialMeta);
             EXPECT_EQ(
                 meta->getFieldU32(sfTransactionIndex), serialMeta->getFieldU32(sfTransactionIndex));

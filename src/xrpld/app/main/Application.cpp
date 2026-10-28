@@ -1228,6 +1228,18 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
                           << trustedManifestCount(config_->maxTrustedCount)
                           << (config_->maxTrustedCount ? " (configured)" : " (default)");
 
+    // Logs whether parallel apply is on and its worker count.
+    if (config_->parallelApplyEnabled)
+    {
+        JLOG(journal_.warn()) << "Parallel apply: on, " << config_->parallelApplyWorkers
+                              << " workers";
+    }
+    else
+    {
+        JLOG(journal_.warn()) << "Parallel apply: off; the ledger flush uses "
+                              << config_->parallelApplyWorkers << " workers";
+    }
+
     if (numberOfThreads(*config_) < 2)
     {
         JLOG(journal_.warn()) << "Limited to a single I/O service thread by "

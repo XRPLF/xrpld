@@ -1788,6 +1788,30 @@ r.ripple.com:51235
         BEAST_EXPECT(!workers("[parallel_apply]\nworkers=-1"));
         BEAST_EXPECT(!workers("[parallel_apply]\nworkers=1025"));
         BEAST_EXPECT(!workers("[parallel_apply]\nworkers=many"));
+
+        auto const enabled = [](std::string const& text) -> std::optional<bool> {
+            try
+            {
+                Config c;
+                c.loadFromString(text);
+                return c.parallelApplyEnabled;
+            }
+            catch (std::exception const&)
+            {
+                return {};
+            }
+        };
+
+        // Off unless enable=1.
+        BEAST_EXPECT(enabled("") == false);
+        BEAST_EXPECT(enabled("[parallel_apply]\n") == false);
+        BEAST_EXPECT(enabled("[parallel_apply]\nworkers=4") == false);
+        BEAST_EXPECT(enabled("[parallel_apply]\nenable=0") == false);
+        BEAST_EXPECT(enabled("[parallel_apply]\nenable=1") == true);
+        BEAST_EXPECT(enabled("[parallel_apply]\nenable=1\nworkers=1") == true);
+
+        BEAST_EXPECT(!enabled("[parallel_apply]\nenable=2"));
+        BEAST_EXPECT(!enabled("[parallel_apply]\nenable=yes"));
     }
 
     void
