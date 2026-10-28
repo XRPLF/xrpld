@@ -188,7 +188,8 @@ struct ScheduledApplyResult
  * the last wave. If two groups of a wave wrote the same ledger entry (an access
  * set that missed an entry, such as a directory page), the group results are
  * discarded and the whole input is applied serially instead; `fullySerial` is
- * then true.
+ * then true. An input holding a Batch is applied serially from the start, since
+ * its inner transactions take the TransactionIndex values after it.
  *
  * Every applied transaction's metadata carries the TransactionIndex a serial
  * pass over a fresh view of `closed` would give it: its rank, in input order,
@@ -255,14 +256,5 @@ applyScheduled(
     std::vector<std::shared_ptr<STTx const>> const& txns,
     beast::Journal j,
     unsigned workers = 1);
-
-/**
- * Whether parallel apply is on for an XRPL_PARALLEL_APPLY value.
- *
- * @param value the variable's value, or nullptr when it is unset.
- * @return true unless the value is "0".
- */
-bool
-parallelApplyEnabledFrom(char const* value);
 
 }  // namespace xrpl

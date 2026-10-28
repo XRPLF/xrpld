@@ -883,9 +883,11 @@ Config::loadFromString(std::string const& fileContents)
 
     if (exists(Sections::kParallelApply))
     {
+        auto const& sec = section(Sections::kParallelApply);
+        // Off unless enable=1; a value other than 0 or 1 throws.
+        parallelApplyEnabled = sec.valueOr(Keys::kEnable, false);
         // Signed, so a negative value is rejected instead of wrapping.
-        auto const n = section(Sections::kParallelApply)
-                           .valueOr<std::int64_t>(Keys::kWorkers, parallelApplyWorkers);
+        auto const n = sec.valueOr<std::int64_t>(Keys::kWorkers, parallelApplyWorkers);
         if (n < 1 || std::cmp_greater(n, kParallelApplyMaxWorkers))
         {
             Throw<std::runtime_error>(std::format(

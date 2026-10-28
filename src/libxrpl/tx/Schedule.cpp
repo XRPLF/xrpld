@@ -23,6 +23,7 @@
 #include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/Serializer.h>
+#include <xrpl/protocol/TxFormats.h>
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/tx/AccessSet.h>
 #include <xrpl/tx/apply.h>
@@ -40,7 +41,6 @@
 #include <optional>
 #include <ranges>
 #include <span>
-#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -603,6 +603,14 @@ applySchedule(
         return res;
     };
 
+    // Applies an input holding a Batch serially; groups cannot index its inner transactions.
+    if (std::ranges::any_of(
+            serialOrder, [](auto const& tx) { return tx->getTxnType() == ttBATCH; }))
+    {
+        JLOG(j.debug()) << "applySchedule: the input holds a Batch; applying serially";
+        return applySerially();
+    }
+
     res.groupCount = sched.groups.size();
     auto const firstIndex = static_cast<std::uint32_t>(OpenView(&closed).txCount());
 
@@ -697,12 +705,6 @@ applyScheduled(
     unsigned workers)
 {
     return applySchedule(registry, closed, to, scheduleApply(txns, closed), false, j, workers);
-}
-
-bool
-parallelApplyEnabledFrom(char const* value)
-{
-    return value == nullptr || std::string_view{value} != "0";
 }
 
 }  // namespace xrpl

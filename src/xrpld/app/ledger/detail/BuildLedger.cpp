@@ -34,7 +34,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -45,14 +44,6 @@
 namespace xrpl {
 
 namespace {
-
-// Parallel apply, gated by the XRPL_PARALLEL_APPLY environment variable.
-bool
-parallelApplyEnabled()
-{
-    static bool const kEnabled = parallelApplyEnabledFrom(std::getenv("XRPL_PARALLEL_APPLY"));
-    return kEnabled;
-}
 
 // Destroys `held` on a JtReleaseViews job rather than on the calling thread; at once when the
 // job queue takes no more jobs.
@@ -87,10 +78,8 @@ buildLedgerImpl(
     ApplyTxs&& applyTxs)
 {
     auto built = std::make_shared<Ledger>(*parent, closeTime);
-    // A consensus build writes and hashes the root's subtrees on the parallel-apply workers; a
-    // replay writes them serially.
-    auto const workers =
-        deferNodeWrites && parallelApplyEnabled() ? app.config().parallelApplyWorkers : 1u;
+    // Writes and hashes a consensus build's root subtrees on the workers, enabled or not.
+    auto const workers = deferNodeWrites ? app.config().parallelApplyWorkers : 1u;
 
     if (built->isFlagLedger())
     {
@@ -339,7 +328,7 @@ applyTransactions(
                         << txns.size() << " transactions)";
         int changes = 0;
 
-        if (pass == 0 && parallelApplyEnabled())
+        if (pass == 0 && app.config().parallelApplyEnabled)
             scheduled = applyFirstPassScheduled(app, built, txns, failed, view, j, times);
         bool const scheduledPass = pass == 0 && scheduled;
         if (scheduledPass)
@@ -415,7 +404,8 @@ applyTransactions(
                        << " groups=" << (scheduled ? scheduled->groups : 0)
                        << " largest=" << (scheduled ? scheduled->largest : 0)
                        << " waves=" << (scheduled ? scheduled->waves : 0) << " workers="
-                       << (parallelApplyEnabled() ? app.config().parallelApplyWorkers : 0)
+                       << (app.config().parallelApplyEnabled ? app.config().parallelApplyWorkers
+                                                             : 0)
                        << " pass0_us=" << pass0Us
                        << " schedule_us=" << (times != nullptr ? times->scheduleUs : 0)
                        << " fill_us=" << (times != nullptr ? times->fillUs : 0)

@@ -267,6 +267,9 @@ public:
 
     // Thread pool configuration (0 = choose for me)
     int workers = 0;  // jobqueue thread count. default: upto 6
+    // Applies a consensus ledger's first pass through the access-set scheduler ([parallel_apply]
+    // enable)
+    bool parallelApplyEnabled = false;
     // Threads for the parallel first apply pass and the ledger flush ([parallel_apply] workers)
     unsigned parallelApplyWorkers = defaultParallelApplyWorkers();
     int ioWorkers = 0;        // io svc thread count. default: 2

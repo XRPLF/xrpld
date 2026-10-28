@@ -8,7 +8,10 @@
 #include <xrpld/app/ledger/LedgerReplay.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/main/Application.h>
+#include <xrpld/core/Config.h>
 
+#include <xrpl/basics/Blob.h>
+#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/core/Job.h>
@@ -20,13 +23,17 @@
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STAmount.h>
 #include <xrpl/protocol/STArray.h>
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/STTx.h>
+#include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/TxFormats.h>
+#include <xrpl/protocol/XRPAmount.h>
 
 #include <cstddef>
+#include <exception>
 #include <future>
 #include <iterator>
 #include <memory>
@@ -51,10 +58,20 @@ class BuildLedger_test : public beast::unit_test::Suite
         std::shared_ptr<Ledger const> const& parent,
         std::vector<std::shared_ptr<STTx const>> const& txs)
     {
+        std::set<TxID> failed;
+        return build(env, parent, txs, failed);
+    }
+
+    static std::shared_ptr<Ledger>
+    build(
+        jtx::Env& env,
+        std::shared_ptr<Ledger const> const& parent,
+        std::vector<std::shared_ptr<STTx const>> const& txs,
+        std::set<TxID>& failed)
+    {
         CanonicalTXSet set{parent->header().hash};
         for (auto const& tx : txs)
             set.insert(tx);
-        std::set<TxID> failed;
         auto const res = parent->header().closeTimeResolution;
         return buildLedger(
             parent,
@@ -152,6 +169,7 @@ class BuildLedger_test : public beast::unit_test::Suite
         testcase("a pseudo-transaction among the payments keeps the scheduled pass");
         using namespace jtx;
         Env env{*this};
+        env.app().config().parallelApplyEnabled = true;
         std::vector<Account> accounts;
         accounts.reserve(kAccounts);
         for (int i = 0; i < kAccounts; ++i)
@@ -205,6 +223,75 @@ class BuildLedger_test : public beast::unit_test::Suite
         BEAST_EXPECT(times.mergeUs > 0);
     }
 
+    // A payment from `from` whose Signers array holds a Memo where a Signer belongs, read back
+    // from its wire form as a peer's transaction is.
+    static std::shared_ptr<STTx const>
+    malformedSigners(jtx::Env& env, jtx::Account const& from, jtx::Account const& to)
+    {
+        STArray signers(sfSigners, 1);
+        signers.push_back(STObject::makeInnerObject(sfMemo));
+        signers.back().setFieldVL(sfMemoData, Blob{1});
+        STTx const tx(ttPAYMENT, [&](STObject& obj) {
+            obj.setAccountID(sfAccount, from.id());
+            obj.setAccountID(sfDestination, to.id());
+            obj.setFieldAmount(sfAmount, STAmount{XRPAmount{1'000'000}});
+            obj.setFieldAmount(sfFee, STAmount{env.current()->fees().base});
+            obj.setFieldU32(sfSequence, env.seq(from));
+            obj.setFieldVL(sfSigningPubKey, Slice{});
+            obj.setFieldArray(sfSigners, signers);
+        });
+        Serializer s;
+        tx.add(s);
+        SerialIter sit{s.slice()};
+        return std::make_shared<STTx const>(sit);
+    }
+
+    void
+    testMalformedSignersFallsBack()
+    {
+        testcase("a malformed Signers array is applied serially, not thrown out of the build");
+        using namespace jtx;
+        Env env{*this};
+        std::vector<Account> accounts;
+        accounts.reserve(kAccounts);
+        for (int i = 0; i < kAccounts; ++i)
+            accounts.emplace_back("acct" + std::to_string(i));
+        for (auto const& a : accounts)
+            env.fund(XRP(10'000), a);
+        env.close();
+        for (int i = 0; i + 2 < kAccounts; ++i)
+            env(pay(accounts[i], accounts[i + 1], XRP(1 + i)));
+        std::shared_ptr<Ledger const> const parent = env.app().getLedgerMaster().getClosedLedger();
+        std::vector<std::shared_ptr<STTx const>> txs;
+        for (auto const& [tx, meta] : env.app().getOpenLedger().current()->txs)
+            txs.push_back(tx);
+        auto const bad = malformedSigners(env, accounts.back(), accounts.front());
+        txs.push_back(bad);
+        env.app().getJobQueue().rendezvous();
+
+        env.app().config().parallelApplyEnabled = false;
+        std::set<TxID> serialFailed;
+        auto const serial = build(env, parent, txs, serialFailed);
+
+        env.app().config().parallelApplyEnabled = true;
+        std::set<TxID> failed;
+        std::shared_ptr<Ledger> parallel;
+        try
+        {
+            parallel = build(env, parent, txs, failed);
+        }
+        catch (std::exception const& e)
+        {
+            fail(std::string("buildLedger threw: ") + e.what());
+            return;
+        }
+
+        BEAST_EXPECT(!parallel->txExists(bad->getTransactionID()));
+        BEAST_EXPECT(std::distance(parallel->txs.begin(), parallel->txs.end()) == kAccounts - 2);
+        BEAST_EXPECT(failed == serialFailed);
+        BEAST_EXPECT(parallel->header().hash == serial->header().hash);
+    }
+
 public:
     void
     run() override
@@ -212,6 +299,7 @@ public:
         testReadsOpenLedgerEntriesFromCache();
         testReleasesViewsOnJob();
         testPseudoTransactionKeepsScheduledPass();
+        testMalformedSignersFallsBack();
     }
 };
 

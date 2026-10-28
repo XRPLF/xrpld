@@ -13,6 +13,8 @@
 
 #include <xrpl/tx/AccessSet.h>
 
+#include <xrpl/basics/Blob.h>
+#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/protocol/Indexes.h>
@@ -499,6 +501,35 @@ TEST(AccessSet, multi_signed_transaction_declares_signers)
             {keylet::account(alice.id()),
              keylet::account(signer1.id()),
              keylet::account(signer2.id())}));
+}
+
+TEST(AccessSet, malformed_signers_is_global)
+{
+    // A Signers element that is not a Signer has no Account; the footprint cannot be read, so
+    // the transaction is serialized against everything instead of throwing.
+    TxTest env;
+    Account const alice("alice");
+    Account const bob("bob");
+    env.createAccount(alice, XRP(10000));
+    env.createAccount(bob, XRP(10000));
+    env.close();
+
+    auto const stx = edited(
+        sttxOf(
+            transactions::PaymentBuilder{alice, bob, XRP(1)},
+            alice,
+            env.getAccountRoot(alice.id()).getSequence()),
+        [&](STObject& obj) {
+            STArray signers(1);
+            signers.push_back(STObject::makeInnerObject(sfMemo));
+            signers.back().setFieldVL(sfMemoData, Blob{1});
+            obj.setFieldVL(sfSigningPubKey, Slice{});
+            obj.setFieldArray(sfSigners, signers);
+        });
+
+    AccessSet acc;
+    EXPECT_NO_THROW(acc = xrpl::accessSetOf(*stx, env.getClosedLedger()));
+    EXPECT_TRUE(acc.touchesGlobal);
 }
 
 TEST(AccessSet, ticket_sequenced_declares_ticket_and_proposal)

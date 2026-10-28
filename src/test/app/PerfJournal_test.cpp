@@ -30,7 +30,6 @@
 #include <xrpl/protocol/SecretKey.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TER.h>
-#include <xrpl/tx/Schedule.h>
 
 #include <boost/algorithm/string/predicate.hpp>
 
@@ -38,8 +37,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -466,11 +465,15 @@ class PerfJournal_test : public beast::unit_test::Suite
     }
 
     void
-    testClose()
+    testClose(bool parallel)
     {
-        testcase("build, accept and advance on close");
+        testcase(
+            std::string("build, accept and advance on close, parallel apply ") +
+            (parallel ? "on" : "off"));
         using namespace jtx;
-        auto env = makeEnv();
+        auto cfg = envconfig();
+        cfg->parallelApplyEnabled = parallel;
+        auto env = makeEnv(std::move(cfg));
         Account const a{"a"}, b{"b"}, c{"c"}, d{"d"}, e{"e"}, f{"f"};
         env->fund(XRP(10'000), a, b, c, d, e, f);
         env->close();
@@ -486,7 +489,6 @@ class PerfJournal_test : public beast::unit_test::Suite
         env->app().getNodeStore().waitDeferredWrites();
 
         auto const seq = std::to_string(env->closed()->seq());
-        bool const parallel = parallelApplyEnabledFrom(std::getenv("XRPL_PARALLEL_APPLY"));
 
         auto const builds = events("build");
         if (BEAST_EXPECT(builds.size() == 1))
@@ -906,7 +908,8 @@ public:
         testSubmitPopsHeld();
         testSubmitResults();
         testRelayedDeferred();
-        testClose();
+        testClose(false);
+        testClose(true);
         testCloseTimes();
         testPeerTx();
         testTxBatches();

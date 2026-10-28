@@ -548,9 +548,9 @@ accessSetOf(STTx const& tx, ReadView const& base)
             addReferencedAccounts(acc, base);
         return acc;
     }
-    catch (UnknownTxnType const&)
+    catch (...)
     {
-        // Unknown type — fail safe to global so a scheduler serializes it.
+        // A footprint that cannot be read (unknown type, malformed field) serializes the tx.
         return AccessSet::global();
     }
 }
