@@ -18,6 +18,8 @@
 #include <xrpl/protocol/SystemParameters.h>
 #include <xrpl/protocol/jss.h>
 
+#include <boost/lexical_cast.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -25,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <format>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -36,6 +39,39 @@
 
 namespace xrpl::node_store {
 
+namespace {
+
+// About two ledgers of deferred objects at 10k tx/s.
+constexpr std::size_t kDefaultMaxDeferredObjects = 600'000;
+// The lowest [node_db] max_deferred_objects; the limit is never unbounded.
+constexpr std::size_t kMinMaxDeferredObjects = 10'000;
+
+// [node_db] max_deferred_objects raised to the floor; a malformed or negative value throws.
+std::size_t
+readMaxDeferredObjects(Section const& config)
+{
+    auto const invalid = [] {
+        Throw<std::runtime_error>(
+            std::format("Invalid {}, must be a whole number", Keys::kMaxDeferredObjects));
+    };
+    // Signed, so a negative value is rejected instead of wrapping.
+    std::int64_t n = 0;
+    try
+    {
+        n = config.valueOr<std::int64_t>(
+            Keys::kMaxDeferredObjects, static_cast<std::int64_t>(kDefaultMaxDeferredObjects));
+    }
+    catch (boost::bad_lexical_cast const&)
+    {
+        invalid();
+    }
+    if (n < 0)
+        invalid();
+    return std::max(static_cast<std::size_t>(n), kMinMaxDeferredObjects);
+}
+
+}  // namespace
+
 Database::Database(
     Scheduler& scheduler,
     int readThreads,
@@ -45,6 +81,7 @@ Database::Database(
     , scheduler_(scheduler)
     , earliestLedgerSeq_(get<std::uint32_t>(config, Keys::kEarliestSeq, kXrpLedgerEarliestSeq))
     , requestBundle_(get<int>(config, Keys::kRqBundle, 4))
+    , maxDeferredObjects_(readMaxDeferredObjects(config))
     , readThreads_(std::max(1, readThreads))
 {
     XRPL_ASSERT(readThreads, "xrpl::node_store::Database::Database : nonzero threads input");
@@ -322,6 +359,8 @@ Database::writeBatch(DeferredBatch& batch)
                 deferred_.erase(it);
         }
         deferredSize_.store(deferred_.size(), std::memory_order_release);
+        // Wake waitDeferredBelowLimit() callers now that the count fell.
+        deferredCondVar_.notify_all();
     }
     if (batch.done)
         batch.done(batch.objects.size(), elapsed);
@@ -370,7 +409,23 @@ Database::runDeferredWriter()
         deferredQueue_.pop_front();
         deferredWriting_ = true;
         lock.unlock();
-        writeBatch(batch);
+        // An exception still ends the process; log which ledger's batch failed first.
+        try
+        {
+            writeBatch(batch);
+        }
+        catch (std::exception const& e)
+        {
+            JLOG(j_.fatal()) << "NodeStore deferred write of ledger " << batch.ledgerSeq
+                             << " failed: " << e.what();
+            throw;
+        }
+        catch (...)
+        {
+            JLOG(j_.fatal()) << "NodeStore deferred write of ledger " << batch.ledgerSeq
+                             << " failed: unknown exception";
+            throw;
+        }
         lock.lock();
         deferredWriting_ = false;
     }
@@ -393,6 +448,34 @@ std::size_t
 Database::deferredCount() const
 {
     return deferredSize_.load(std::memory_order_acquire);
+}
+
+std::chrono::microseconds
+Database::waitDeferredBelowLimit()
+{
+    auto const belowLimit = [this] {
+        return deferred_.size() <= maxDeferredObjects_ || deferredStopping_;
+    };
+    std::unique_lock lock(deferredMutex_);
+    if (belowLimit())
+        return std::chrono::microseconds{0};
+    deferredWaits_.fetch_add(1, std::memory_order_relaxed);
+    auto const start = std::chrono::steady_clock::now();
+    deferredCondVar_.wait(lock, belowLimit);
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start);
+}
+
+std::uint64_t
+Database::deferredWaits() const
+{
+    return deferredWaits_.load(std::memory_order_relaxed);
+}
+
+std::size_t
+Database::maxDeferredObjects() const
+{
+    return maxDeferredObjects_;
 }
 
 std::shared_ptr<NodeObject>

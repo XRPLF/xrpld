@@ -1,6 +1,7 @@
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
 #include <test/jtx/amount.h>
+#include <test/jtx/envconfig.h>
 #include <test/jtx/fee.h>
 #include <test/jtx/pay.h>
 #include <test/jtx/seq.h>
@@ -8,11 +9,13 @@
 #include <xrpld/app/ledger/BuildLedger.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/ledger/LedgerReplay.h>
+#include <xrpld/core/Config.h>
 
 #include <xrpl/basics/Blob.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/xor_shift_engine.h>
+#include <xrpl/config/Constants.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
@@ -27,6 +30,7 @@
 #include <xrpl/shamap/SHAMap.h>
 #include <xrpl/shamap/SHAMapTreeNode.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -37,6 +41,8 @@
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace xrpl::test {
@@ -98,7 +104,12 @@ class BuildLedgerFlush_test : public beast::unit_test::Suite
         jtx::Env env;
         std::vector<jtx::Account> accounts;
 
-        explicit Fixture(beast::unit_test::Suite& suite) : env(suite)
+        explicit Fixture(beast::unit_test::Suite& suite) : Fixture(suite, jtx::envconfig())
+        {
+        }
+
+        Fixture(beast::unit_test::Suite& suite, std::unique_ptr<Config> config)
+            : env(suite, std::move(config))
         {
             using namespace jtx;
             for (int i = 0; i < kAccounts; ++i)
@@ -140,7 +151,11 @@ class BuildLedgerFlush_test : public beast::unit_test::Suite
     }
 
     static std::shared_ptr<Ledger>
-    build(Fixture& fx, std::shared_ptr<Ledger const> const& parent, CanonicalTXSet& set)
+    build(
+        Fixture& fx,
+        std::shared_ptr<Ledger const> const& parent,
+        CanonicalTXSet& set,
+        BuildLedgerTimes* times = nullptr)
     {
         std::set<TxID> failed;
         auto const res = parent->header().closeTimeResolution;
@@ -152,7 +167,8 @@ class BuildLedgerFlush_test : public beast::unit_test::Suite
             fx.env.app(),
             set,
             failed,
-            fx.env.journal);
+            fx.env.journal,
+            times);
     }
 
     // Visit every node of both maps of `ledger`.
@@ -295,6 +311,57 @@ class BuildLedgerFlush_test : public beast::unit_test::Suite
         BEAST_EXPECT(found == nodes);
     }
 
+    void
+    testBuildWaitsAboveLimit()
+    {
+        testcase("a build waits while more than max_deferred_objects are unwritten");
+        std::size_t const limit = 10'000;
+        Fixture fx(*this, jtx::envconfig([&](std::unique_ptr<Config> cfg) {
+            cfg->section(Sections::kNodeDatabase)
+                .set(Keys::kMaxDeferredObjects, std::to_string(limit));
+            return cfg;
+        }));
+        auto& db = fx.env.app().getNodeStore();
+        BEAST_EXPECT(db.maxDeferredObjects() == limit);
+        beast::XorShiftEngine rng{11};
+        std::shared_ptr<Ledger const> const parent =
+            fx.env.app().getLedgerMaster().getClosedLedger();
+        auto set = randomTxs(fx, *parent, rng);
+
+        // With the writer held, one object above the limit stays unwritten.
+        WriterHold hold(db);
+        node_store::Batch above;
+        for (std::size_t i = 0; i <= limit; ++i)
+        {
+            above.push_back(
+                NodeObject::createObject(NodeObjectType::Unknown, Blob{1, 2, 3}, UInt256{i + 2}));
+        }
+        db.storeDeferred(std::move(above), 2);
+        BEAST_EXPECT(db.deferredCount() == limit + 1);
+
+        BuildLedgerTimes times;
+        std::atomic<bool> built{false};
+        std::thread builder([&] {
+            build(fx, parent, set, &times);
+            built = true;
+        });
+
+        // The build waits until the writer is released.
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (db.deferredWaits() == 0 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        BEAST_EXPECT(db.deferredWaits() == 1);
+        BEAST_EXPECT(!built.load());
+
+        hold.release();
+        builder.join();
+        BEAST_EXPECT(built.load());
+        BEAST_EXPECT(times.deferWaitUs > 0);
+        BEAST_EXPECT(db.deferredWaits() == 1);
+        db.waitDeferredWrites();
+        BEAST_EXPECT(db.deferredCount() == 0);
+    }
+
 public:
     void
     run() override
@@ -302,6 +369,7 @@ public:
         testHashesMatchReplay();
         testFetchableBeforeWrite();
         testConsensusWritesAfterAccept();
+        testBuildWaitsAboveLimit();
     }
 };
 

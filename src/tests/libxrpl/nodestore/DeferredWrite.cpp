@@ -25,9 +25,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -204,7 +206,331 @@ public:
     }
 };
 
+// Holds a SlowBackend's writes until the test releases them, or makes them throw.
+struct WriteGate
+{
+    std::mutex m;
+    std::condition_variable cv;
+    std::size_t entered = 0;
+    bool released = false;
+    bool throws = false;
+    std::map<uint256, std::shared_ptr<NodeObject>> objects;
+
+    // Wait until `count` writes have reached the backend; false on timeout.
+    bool
+    waitEntered(std::size_t count)
+    {
+        std::unique_lock lock(m);
+        return cv.wait_for(lock, std::chrono::seconds(30), [&] { return entered >= count; });
+    }
+
+    void
+    release()
+    {
+        std::scoped_lock const lock(m);
+        released = true;
+        cv.notify_all();
+    }
+};
+
+// Releases a WriteGate when it goes out of scope, so a failed check never leaves the writer held.
+class ReleaseOnExit
+{
+    WriteGate& gate_;
+
+public:
+    explicit ReleaseOnExit(WriteGate& gate) : gate_(gate)
+    {
+    }
+
+    ReleaseOnExit(ReleaseOnExit const&) = delete;
+    ReleaseOnExit&
+    operator=(ReleaseOnExit const&) = delete;
+
+    ~ReleaseOnExit()
+    {
+        gate_.release();
+    }
+};
+
+// A backend in memory whose writes block until its WriteGate is released.
+class SlowBackend : public Backend
+{
+    WriteGate& gate_;
+    bool open_ = false;
+
+    void
+    write(Batch const& batch)
+    {
+        std::unique_lock lock(gate_.m);
+        ++gate_.entered;
+        gate_.cv.notify_all();
+        if (gate_.throws)
+            throw std::runtime_error("slow backend write failed");
+        gate_.cv.wait(lock, [&] { return gate_.released; });
+        for (auto const& object : batch)
+            gate_.objects.emplace(object->getHash(), object);
+    }
+
+public:
+    explicit SlowBackend(WriteGate& gate) : gate_(gate)
+    {
+    }
+
+    std::string
+    getName() override
+    {
+        return "slow";
+    }
+
+    void
+    open(bool) override
+    {
+        open_ = true;
+    }
+
+    bool
+    isOpen() override
+    {
+        return open_;
+    }
+
+    void
+    close() override
+    {
+        open_ = false;
+    }
+
+    Status
+    fetch(uint256 const& hash, std::shared_ptr<NodeObject>* pObject) override
+    {
+        std::scoped_lock const lock(gate_.m);
+        auto const it = gate_.objects.find(hash);
+        if (it == gate_.objects.end())
+        {
+            pObject->reset();
+            return Status::NotFound;
+        }
+        *pObject = it->second;
+        return Status::Ok;
+    }
+
+    void
+    store(std::shared_ptr<NodeObject> const& object) override
+    {
+        write(Batch{object});
+    }
+
+    void
+    storeBatch(Batch const& batch) override
+    {
+        write(batch);
+    }
+
+    void
+    sync() override
+    {
+    }
+
+    void
+    forEach(std::function<void(std::shared_ptr<NodeObject>)>) override
+    {
+    }
+
+    int
+    getWriteLoad() override
+    {
+        return 0;
+    }
+
+    void
+    setDeletePath() override
+    {
+    }
+
+    [[nodiscard]] int
+    fdRequired() const override
+    {
+        return 0;
+    }
+};
+
+// Registers SlowBackend as NodeStore type "slow" for its lifetime.
+class SlowFactory : public Factory
+{
+public:
+    WriteGate gate;
+
+    SlowFactory()
+    {
+        Manager::instance().insert(*this);
+    }
+
+    SlowFactory(SlowFactory const&) = delete;
+    SlowFactory&
+    operator=(SlowFactory const&) = delete;
+
+    ~SlowFactory() override
+    {
+        Manager::instance().erase(*this);
+    }
+
+    [[nodiscard]] std::string
+    getName() const override
+    {
+        return "slow";
+    }
+
+    std::unique_ptr<Backend>
+    createInstance(std::size_t, Section const&, std::size_t, Scheduler&, beast::Journal) override
+    {
+        return std::make_unique<SlowBackend>(gate);
+    }
+};
+
+// A database on the "slow" backend with the given [node_db] max_deferred_objects, if any.
+std::unique_ptr<Database>
+makeSlowDatabase(Scheduler& scheduler, std::string const& maxDeferred, beast::Journal journal)
+{
+    Section params;
+    params.set("type", "slow");
+    params.set("path", "slow");
+    if (!maxDeferred.empty())
+        params.set("max_deferred_objects", maxDeferred);
+    return Manager::instance().makeDatabase(megabytes(4), scheduler, 1, params, journal);
+}
+
+// Spin until `pred` holds; false once 10 seconds pass without it.
+template <class Pred>
+bool
+spinUntil(Pred const& pred)
+{
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!pred())
+    {
+        if (std::chrono::steady_clock::now() > deadline)
+            return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+// Writes each journal line to stderr, where a death test reads it.
+class StderrSink : public beast::Journal::Sink
+{
+public:
+    StderrSink() : Sink(beast::Severity::Fatal, false)
+    {
+    }
+
+    void
+    write(beast::Severity level, std::string const& text) override
+    {
+        if (level >= threshold())
+            writeAlways(level, text);
+    }
+
+    void
+    writeAlways(beast::Severity, std::string const& text) override
+    {
+        std::cerr << text << std::endl;
+    }
+};
+
 }  // namespace
+
+// [node_db] max_deferred_objects defaults to 600,000 and is never below 10,000.
+TEST(DeferredWriteLimit, setting_default_and_floor)
+{
+    SlowFactory const factory;
+    DummyScheduler scheduler;
+    beast::Journal const journal{TestSink::instance()};
+    EXPECT_EQ(makeSlowDatabase(scheduler, "", journal)->maxDeferredObjects(), 600'000u);
+    EXPECT_EQ(makeSlowDatabase(scheduler, "0", journal)->maxDeferredObjects(), 10'000u);
+    EXPECT_EQ(makeSlowDatabase(scheduler, "9999", journal)->maxDeferredObjects(), 10'000u);
+    EXPECT_EQ(makeSlowDatabase(scheduler, "20000", journal)->maxDeferredObjects(), 20'000u);
+}
+
+// A malformed or negative [node_db] max_deferred_objects refuses to open the database.
+TEST(DeferredWriteLimit, malformed_setting_throws)
+{
+    SlowFactory const factory;
+    DummyScheduler scheduler;
+    beast::Journal const journal{TestSink::instance()};
+    for (std::string const value : {"-1", "abc", "10k", "1.5"})
+    {
+        EXPECT_THROW((void)makeSlowDatabase(scheduler, value, journal), std::runtime_error)
+            << value;
+    }
+}
+
+// With deferredCount() above the limit, the build's wait blocks until the writer drains a batch,
+// so deferredCount() stays within the limit plus one batch; releasing the backend ends the wait.
+TEST(DeferredWriteLimit, wait_blocks_until_writer_drains)
+{
+    SlowFactory factory;
+    DummyScheduler scheduler;
+    std::size_t const limit = 10'000;
+    auto db =
+        makeSlowDatabase(scheduler, std::to_string(limit), beast::Journal{TestSink::instance()});
+    ReleaseOnExit const releaseOnExit{factory.gate};
+
+    std::size_t const batchSize = 6'000;
+    auto const first = createPredictableBatch(batchSize, kSeedValue + 20);
+    auto const second = createPredictableBatch(batchSize, kSeedValue + 21);
+    auto const third = createPredictableBatch(batchSize, kSeedValue + 22);
+
+    // At or below the limit the wait returns at once.
+    EXPECT_EQ(db->waitDeferredBelowLimit(), std::chrono::microseconds{0});
+    db->storeDeferred(Batch{first}, 7);
+    ASSERT_TRUE(factory.gate.waitEntered(1));
+    EXPECT_EQ(db->waitDeferredBelowLimit(), std::chrono::microseconds{0});
+    db->storeDeferred(Batch{second}, 8);
+    EXPECT_EQ(db->deferredCount(), 2 * batchSize);
+    EXPECT_EQ(db->deferredWaits(), 0u);
+
+    // A build of the third ledger: wait below the limit, then defer.
+    std::size_t storedAtReturn = 0;
+    std::size_t countAfterDefer = 0;
+    std::thread builder([&] {
+        (void)db->waitDeferredBelowLimit();
+        storedAtReturn = db->getStoreCount();
+        db->storeDeferred(Batch{third}, 9);
+        countAfterDefer = db->deferredCount();
+    });
+
+    // The builder waits while the backend holds the first batch.
+    EXPECT_TRUE(spinUntil([&] { return db->deferredWaits() == 1; }));
+    EXPECT_EQ(db->getStoreCount(), 0u);
+    EXPECT_LE(db->deferredCount(), limit + batchSize);
+
+    factory.gate.release();
+    builder.join();
+    EXPECT_GE(storedAtReturn, first.size());
+    EXPECT_LE(countAfterDefer, limit + batchSize);
+    EXPECT_EQ(db->deferredWaits(), 1u);
+
+    db->waitDeferredWrites();
+    EXPECT_EQ(db->deferredCount(), 0u);
+    EXPECT_EQ(db->getStoreCount(), first.size() + second.size() + third.size());
+}
+
+// A backend write that throws on the writer thread logs the batch's ledger and ends the process.
+TEST(DeferredWriteDeathTest, writer_exception_logs_ledger)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            SlowFactory factory;
+            factory.gate.throws = true;
+            DummyScheduler scheduler;
+            StderrSink sink;
+            auto db = makeSlowDatabase(scheduler, "", beast::Journal{sink});
+            db->storeDeferred(createPredictableBatch(kNumObjects, kSeedValue + 23), 7);
+            db->waitDeferredWrites();
+        },
+        "deferred write of ledger 7 failed");
+}
 
 // The writer hands each deferred batch to the backend's storeBatch() in parts of at most
 // kBatchWriteLimitSize objects, never object by object.

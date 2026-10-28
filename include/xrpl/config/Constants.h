@@ -126,6 +126,7 @@ struct Keys
     static constexpr auto kLedgersInQueue = "ledgers_in_queue";
     static constexpr auto kLimit = "limit";
     static constexpr auto kLogInterval = "log_interval";
+    static constexpr auto kMaxDeferredObjects = "max_deferred_objects";
     static constexpr auto kMaxDivergedTime = "max_diverged_time";
     static constexpr auto kMaxLedgerCountsToStore = "max_ledger_counts_to_store";
     static constexpr auto kMaxTrustedCount = "max_trusted_count";

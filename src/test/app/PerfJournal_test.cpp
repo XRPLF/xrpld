@@ -530,28 +530,31 @@ class PerfJournal_test : public beast::unit_test::Suite
         if (BEAST_EXPECT(accepts.size() == 1))
         {
             auto const& fl = accepts.front();
-            BEAST_EXPECT(hasCounts(
-                fl,
-                {"seq",
-                 "txs",
-                 "canonical_us",
-                 "build_us",
-                 "accum_apply_us",
-                 "flush_us",
-                 "txq_us",
-                 "notify_us",
-                 "censorship_us",
-                 "validate_us",
-                 "consensusbuilt_us",
-                 "disputes_us",
-                 "round_ms",
-                 "lock_us",
-                 "openledger_us",
-                 "feechange_us",
-                 "switchlcl_us",
-                 "total_us"}));
+            BEAST_EXPECT(hasCounts(fl, {"seq",
+                                        "txs",
+                                        "canonical_us",
+                                        "build_us",
+                                        "accum_apply_us",
+                                        "flush_us",
+                                        "deferwait_us",
+                                        "deferwaits",
+                                        "txq_us",
+                                        "notify_us",
+                                        "censorship_us",
+                                        "validate_us",
+                                        "consensusbuilt_us",
+                                        "disputes_us",
+                                        "round_ms",
+                                        "lock_us",
+                                        "openledger_us",
+                                        "feechange_us",
+                                        "switchlcl_us",
+                                        "total_us"}));
             BEAST_EXPECT(fl.at("seq") == seq);
             BEAST_EXPECT(fl.at("txs") == "3");
+            // Three transactions stay far below max_deferred_objects, so the build never waits.
+            BEAST_EXPECT(fl.at("deferwait_us") == "0");
+            BEAST_EXPECT(fl.at("deferwaits") == "0");
             expectCpuFits(fl, "cpu_us", "total_us");
             // The three steps run inside the build, so together they fit in build_us.
             if (hasCounts(fl, {"accum_apply_us", "flush_us", "txq_us", "build_us"}))

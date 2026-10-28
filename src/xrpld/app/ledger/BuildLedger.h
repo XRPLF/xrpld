@@ -71,6 +71,11 @@ struct BuildLedgerTimes
      */
     std::int64_t flushUs = 0;
     /**
+     * Microseconds of flushUs waiting for the NodeStore writer to bring the
+     * deferred objects down to [node_db] max_deferred_objects.
+     */
+    std::int64_t deferWaitUs = 0;
+    /**
      * Microseconds in Ledger::unshare.
      */
     std::int64_t unshareUs = 0;

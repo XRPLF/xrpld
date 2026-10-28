@@ -152,6 +152,27 @@ public:
     deferredCount() const;
 
     /**
+     * Block until deferredCount() is at or below maxDeferredObjects(), or the
+     * writer is stopping.
+     *
+     * @return The time spent waiting, zero when no wait was needed.
+     */
+    std::chrono::microseconds
+    waitDeferredBelowLimit();
+
+    /**
+     * Calls to waitDeferredBelowLimit() that had to wait.
+     */
+    [[nodiscard]] std::uint64_t
+    deferredWaits() const;
+
+    /**
+     * The [node_db] max_deferred_objects limit on deferredCount().
+     */
+    [[nodiscard]] std::size_t
+    maxDeferredObjects() const;
+
+    /**
      * Check if two ledgers are in the same database
      *
      * If these two sequence numbers map to the same database,
@@ -367,6 +388,9 @@ private:
     // batches the writer thread still has to write, oldest first.
     mutable std::mutex deferredMutex_;
     std::condition_variable deferredCondVar_;
+    // The [node_db] max_deferred_objects limit and the waits it has caused.
+    std::size_t const maxDeferredObjects_;
+    std::atomic<std::uint64_t> deferredWaits_{0};
     HashMap<UInt256, std::shared_ptr<NodeObject>> deferred_;
     std::deque<DeferredBatch> deferredQueue_;
     std::atomic<std::size_t> deferredSize_{0};

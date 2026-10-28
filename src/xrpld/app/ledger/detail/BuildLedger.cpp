@@ -126,6 +126,10 @@ buildLedgerImpl(
             asf = built->stateMap().flushDirty(NodeObjectType::AccountNode, nodes, workers);
             tmf = built->txMap().flushDirty(NodeObjectType::TransactionNode, nodes, workers);
             auto const seq = built->header().seq;
+            // Hold the build while the writer is more than max_deferred_objects behind.
+            auto const waited = app.getNodeStore().waitDeferredBelowLimit();
+            if (times)
+                times->deferWaitUs = waited.count();
             app.getNodeStore().storeDeferred(
                 std::move(nodes),
                 seq,

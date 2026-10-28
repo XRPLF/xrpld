@@ -944,6 +944,8 @@ RCLConsensus::Adaptor::doAccept(
                         << " accumfree_us=" << buildTimes.accumFreeUs
                         << " skiplist_us=" << buildTimes.skipListUs
                         << " flush_us=" << buildTimes.flushUs
+                        << " deferwait_us=" << buildTimes.deferWaitUs
+                        << " deferwaits=" << app_.getNodeStore().deferredWaits()
                         << " unshare_us=" << buildTimes.unshareUs
                         << " accepted_us=" << buildTimes.acceptedUs
                         << " storeledger_us=" << buildTimes.storeLedgerUs << " txq_us=" << txqUs
