@@ -236,6 +236,7 @@ inline void
 TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash, KeyEqual, Mutex>::
     sweep()
 {
+    ScanGuard const scan(scans_);
     ClockType::time_point const now(clock_.now());
     ClockType::time_point whenExpire;
 
@@ -278,52 +279,11 @@ TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash,
             // Re-read each chunk so a rehash resumes at the same index on the new count.
             bucketCount = partition.bucket_count();
             auto const last = std::min(bucket + kSweepChunkBuckets, bucketCount);
-            int cacheRemovals = 0;
             expired.clear();
-
-            for (; bucket < last; ++bucket)
-            {
-                for (auto it = partition.begin(bucket); it != partition.end(bucket); ++it)
-                {
-                    auto& entry = it->second;
-                    if constexpr (IsKeyCache)
-                    {
-                        if (entry.lastAccess > now)
-                        {
-                            entry.lastAccess = now;
-                        }
-                        else if (entry.lastAccess <= whenExpire)
-                        {
-                            expired.push_back(it->first);
-                        }
-                    }
-                    else if (entry.isWeak())
-                    {
-                        if (entry.isExpired())
-                        {
-                            swept.push_back(std::move(entry.ptr));
-                            expired.push_back(it->first);
-                        }
-                    }
-                    else if (entry.lastAccess <= whenExpire)
-                    {
-                        ++cacheRemovals;
-                        if (entry.ptr.useCount() == 1)
-                        {
-                            swept.push_back(std::move(entry.ptr));
-                            expired.push_back(it->first);
-                        }
-                        else
-                        {
-                            entry.ptr.convertToWeak();
-                        }
-                    }
-                }
-            }
-
+            cacheCount_ -= sweepBuckets(partition, bucket, last, whenExpire, now, swept, expired);
             for (auto const& key : expired)
                 partition.erase(key);
-            cacheCount_ -= cacheRemovals;
+            bucket = std::max(bucket, last);
 
             lockHeld += std::chrono::steady_clock::now() - start;
             ++chunks;
@@ -334,6 +294,80 @@ TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash,
         << name_ << " TaggedCache sweep lock duration "
         << std::chrono::duration_cast<std::chrono::milliseconds>(lockHeld).count() << "ms over "
         << chunks << " chunks";
+}
+
+template <
+    class Key,
+    class T,
+    bool IsKeyCache,
+    class SharedWeakUnionPointer,
+    class SharedPointerType,
+    class Hash,
+    class KeyEqual,
+    class Mutex>
+inline int
+TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash, KeyEqual, Mutex>::
+    sweepBuckets(
+        CacheType::MapType& partition,
+        std::size_t first,
+        std::size_t last,
+        ClockType::time_point const& whenExpire,
+        [[maybe_unused]] ClockType::time_point const& now,
+        [[maybe_unused]] SweptPointersVector& swept,
+        std::vector<key_type>& expired)
+{
+    if constexpr (IsKeyCache)
+    {
+        for (std::size_t bucket = first; bucket < last; ++bucket)
+        {
+            for (auto it = partition.begin(bucket); it != partition.end(bucket); ++it)
+            {
+                auto& entry = it->second;
+                if (entry.lastAccess > now)
+                {
+                    entry.lastAccess = now;
+                }
+                else if (entry.lastAccess <= whenExpire)
+                {
+                    expired.push_back(it->first);
+                }
+            }
+        }
+        return 0;
+    }
+    else
+    {
+        int cacheRemovals = 0;
+        for (std::size_t bucket = first; bucket < last; ++bucket)
+        {
+            for (auto it = partition.begin(bucket); it != partition.end(bucket); ++it)
+            {
+                auto& entry = it->second;
+                if (entry.isWeak())
+                {
+                    if (entry.isExpired())
+                    {
+                        swept.push_back(std::move(entry.ptr));
+                        expired.push_back(it->first);
+                    }
+                }
+                else if (entry.lastAccess <= whenExpire)
+                {
+                    ++cacheRemovals;
+                    if (entry.ptr.useCount() == 1)
+                    {
+                        swept.push_back(std::move(entry.ptr));
+                        expired.push_back(it->first);
+                    }
+                    else
+                    {
+                        entry.ptr.convertToWeak();
+                    }
+                }
+            }
+        }
+        return cacheRemovals;
+    }
 }
 
 template <
@@ -576,6 +610,37 @@ template <
     class Hash,
     class KeyEqual,
     class Mutex>
+template <class Callback>
+inline bool
+TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash, KeyEqual, Mutex>::
+    tryCanonicalizeReplaceClientBatch(Callback&& f)
+{
+    // During a scan, gives up rather than wait for the scan's chunk to finish.
+    if (scans_.load() > 0)
+    {
+        if (!mutex_.try_lock())
+            return false;
+    }
+    else
+    {
+        mutex_.lock();
+    }
+    std::scoped_lock<MutexType> const lock(std::adopt_lock, mutex_);
+    std::forward<Callback>(f)([&](key_type const& key, SharedPointerType& data) {
+        return canonicalizeImpl(lock, key, data, detail::ReplaceClient{});
+    });
+    return true;
+}
+
+template <
+    class Key,
+    class T,
+    bool IsKeyCache,
+    class SharedWeakUnionPointer,
+    class SharedPointerType,
+    class Hash,
+    class KeyEqual,
+    class Mutex>
 inline SharedPointerType
 TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash, KeyEqual, Mutex>::
     fetch(key_type const& key)
@@ -678,6 +743,7 @@ inline auto
 TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash, KeyEqual, Mutex>::
     getKeys() const -> std::vector<key_type>
 {
+    ScanGuard const scan(scans_);
     std::vector<key_type> v;
 
     // Caps the reserve retries; past the cap one reservation is made under the lock.

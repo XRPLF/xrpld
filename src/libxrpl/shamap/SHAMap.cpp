@@ -1025,16 +1025,23 @@ SHAMap::canonicalizeBatch(std::vector<UncanonicalNode>& nodes) const
 {
     XRPL_ASSERT(backed_, "xrpl::SHAMap::canonicalizeBatch : is backed");
     SHAMapTreeNodePtr last;
-    f_.getTreeNodeCache()->canonicalizeReplaceClientBatch([&](auto const& canonicalize) {
+    bool const canonicalized =
+        f_.getTreeNodeCache()->tryCanonicalizeReplaceClientBatch([&](auto const& canonicalize) {
+            for (auto& n : nodes)
+            {
+                n.node->unshare();
+                auto const* const flushedNode = n.node.get();
+                canonicalize(n.node->getHash().asUInt256(), n.node);
+                if (n.parent != nullptr && n.node.get() != flushedNode)
+                    n.parent->shareChild(n.branch, n.node);
+            }
+        });
+    // While the cache is being scanned, each node stays uncached under its parent.
+    if (!canonicalized)
+    {
         for (auto& n : nodes)
-        {
             n.node->unshare();
-            auto const* const flushedNode = n.node.get();
-            canonicalize(n.node->getHash().asUInt256(), n.node);
-            if (n.parent != nullptr && n.node.get() != flushedNode)
-                n.parent->shareChild(n.branch, n.node);
-        }
-    });
+    }
     if (!nodes.empty())
         last = std::move(nodes.back().node);
     nodes.clear();

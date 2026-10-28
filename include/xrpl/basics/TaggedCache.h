@@ -11,6 +11,7 @@
 #include <xrpl/beast/insight/NullCollector.h>
 #include <xrpl/beast/utility/Journal.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -242,6 +243,20 @@ public:
     void
     canonicalizeReplaceClientBatch(Callback&& f);
 
+    /**
+     * canonicalizeReplaceClientBatch(f), except that while sweep() or
+     * getKeys() is walking the cache it only tries the lock, and returns at
+     * once without calling `f` if the lock is held.
+     *
+     * @param f A callable taking the canonicalize callable,
+     *          (key_type const&, SharedPointerType&) -> bool.
+     *
+     * @return `true` if `f` ran; `false` if the lock was held during a scan.
+     */
+    template <class Callback>
+    bool
+    tryCanonicalizeReplaceClientBatch(Callback&& f);
+
     SharedPointerType
     fetch(key_type const& key);
 
@@ -415,6 +430,39 @@ private:
     // Most buckets of one partition that sweep() walks per hold of mutex_.
     static constexpr std::size_t kSweepChunkBuckets = 4096;
 
+    // Sweeps buckets [first, last) into `expired`; returns the strong entries dropped or made weak.
+    int
+    sweepBuckets(
+        CacheType::MapType& partition,
+        std::size_t first,
+        std::size_t last,
+        ClockType::time_point const& whenExpire,
+        ClockType::time_point const& now,
+        SweptPointersVector& swept,
+        std::vector<key_type>& expired);
+
+    // Counts one scan in scans_ for its lifetime.
+    class ScanGuard
+    {
+    public:
+        explicit ScanGuard(std::atomic<int>& scans) : scans_(scans)
+        {
+            ++scans_;
+        }
+
+        ~ScanGuard()
+        {
+            --scans_;
+        }
+
+        ScanGuard(ScanGuard const&) = delete;
+        ScanGuard&
+        operator=(ScanGuard const&) = delete;
+
+    private:
+        std::atomic<int>& scans_;
+    };
+
     beast::Journal journal_;
     ClockType& clock_;
     Stats stats_;
@@ -432,6 +480,8 @@ private:
 
     // Number of items cached
     int cacheCount_{0};
+    // Number of sweep() and getKeys() calls walking the cache.
+    mutable std::atomic<int> scans_{0};
     CacheType cache_;  // Hold strong reference to recent objects
     std::uint64_t hits_{0};
     std::uint64_t misses_{0};

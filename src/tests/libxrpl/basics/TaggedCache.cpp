@@ -18,10 +18,14 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <future>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -579,6 +583,177 @@ TEST_F(CountingMutexTaggedCacheTest, get_keys_locks_once_per_partition)
     std::vector<Key> expected(entries);
     std::ranges::iota(expected, Key{0});
     EXPECT_EQ(keys, expected);
+}
+
+namespace {
+
+// A recursive mutex whose lock() can pause, per thread, while holding the lock.
+class PausingRecursiveMutex : public std::recursive_mutex
+{
+public:
+    // This thread's lock() calls so far.
+    static inline thread_local int locks = 0;
+    // This thread's lock() call that pauses, counting from 1; 0 means none.
+    static inline thread_local int pauseAt = 0;
+    // Counted down by this thread's first lock() call, before it waits for the lock.
+    static inline thread_local std::latch* entered = nullptr;
+    static inline thread_local std::latch* paused = nullptr;
+    static inline thread_local std::latch* resume = nullptr;
+
+    void
+    lock()
+    {
+        if (locks == 0 && entered != nullptr)
+            entered->count_down();
+        std::recursive_mutex::lock();
+        ++locks;
+        if (locks == pauseAt)
+        {
+            paused->count_down();
+            resume->wait();
+        }
+    }
+};
+
+}  // namespace
+
+struct PausingMutexTaggedCacheTest : public TaggedCacheTestBase
+{
+    using Value = std::string;
+    using Cache = TaggedCache<
+        Key,
+        Value,
+        /*IsKeyCache*/ false,
+        SharedWeakCachePointer<Value>,
+        std::shared_ptr<Value>,
+        HardenedHash<>,
+        std::equal_to<>,
+        PausingRecursiveMutex>;
+
+    static constexpr Key kEntries = 100;
+    static constexpr Key kNewKey = kEntries;
+    static constexpr std::chrono::seconds kBound{2};
+
+    Cache cache{"pausing", kTargetSize, kExpiration, clock, journal};
+
+    PausingMutexTaggedCacheTest()
+    {
+        for (Key key = 0; key < kEntries; ++key)
+            EXPECT_FALSE(cache.insert(key, "value"));
+    }
+
+    // Runs `work` on a new thread whose `pauseAt`th lock() holds the lock until `resume`.
+    template <class Work>
+    static std::thread
+    startPaused(int pauseAt, std::latch& paused, std::latch& resume, Work work)
+    {
+        return std::thread([pauseAt, &paused, &resume, work] {
+            PausingRecursiveMutex::pauseAt = pauseAt;
+            PausingRecursiveMutex::paused = &paused;
+            PausingRecursiveMutex::resume = &resume;
+            work();
+        });
+    }
+
+    // Starts tryCanonicalizeReplaceClientBatch on another thread; it inserts kNewKey.
+    std::future<bool>
+    startBatch(std::atomic<bool>& ran)
+    {
+        return std::async(std::launch::async, [this, &ran] {
+            return cache.tryCanonicalizeReplaceClientBatch([&](auto const& canonicalize) {
+                ran = true;
+                auto data = std::make_shared<Value>("new");
+                canonicalize(kNewKey, data);
+            });
+        });
+    }
+
+    // Asserts the batch returned false within kBound without changing the cache.
+    void
+    expectSkipped(bool returned, std::future<bool>& result, std::atomic<bool> const& ran)
+    {
+        ASSERT_TRUE(returned);
+        EXPECT_FALSE(result.get());
+        EXPECT_FALSE(ran);
+        EXPECT_EQ(cache.size(), kEntries);
+        EXPECT_EQ(cache.getCacheSize(), kEntries);
+        EXPECT_FALSE(cache.fetch(kNewKey));
+    }
+};
+
+TEST_F(PausingMutexTaggedCacheTest, try_batch_returns_false_while_a_scan_holds_the_lock)
+{
+    std::latch paused{1};
+    std::latch resume{1};
+    // The sweep's first lock computes the expiry time; the second is its first chunk.
+    auto sweeper = startPaused(2, paused, resume, [this] { cache.sweep(); });
+    paused.wait();
+
+    std::atomic<bool> ran{false};
+    auto result = startBatch(ran);
+    bool const returned = result.wait_for(kBound) == std::future_status::ready;
+    resume.count_down();
+    sweeper.join();
+
+    expectSkipped(returned, result, ran);
+}
+
+TEST_F(PausingMutexTaggedCacheTest, try_batch_returns_false_after_an_overlapping_scan_ends)
+{
+    PausingRecursiveMutex::locks = 0;
+    std::ignore = cache.getKeys();
+    int const getKeysLocks = PausingRecursiveMutex::locks;
+
+    // The first scan holds the lock at its last lock() call.
+    std::latch firstPaused{1};
+    std::latch firstResume{1};
+    auto first = startPaused(
+        getKeysLocks, firstPaused, firstResume, [this] { std::ignore = cache.getKeys(); });
+    firstPaused.wait();
+
+    // The second scan starts and waits for the lock, then holds it at its first chunk.
+    std::latch secondEntered{1};
+    std::latch secondPaused{1};
+    std::latch secondResume{1};
+    auto second = startPaused(2, secondPaused, secondResume, [this, &secondEntered] {
+        PausingRecursiveMutex::entered = &secondEntered;
+        cache.sweep();
+    });
+    secondEntered.wait();
+
+    firstResume.count_down();
+    first.join();
+    secondPaused.wait();
+
+    std::atomic<bool> ran{false};
+    auto result = startBatch(ran);
+    bool const returned = result.wait_for(kBound) == std::future_status::ready;
+    secondResume.count_down();
+    second.join();
+
+    expectSkipped(returned, result, ran);
+}
+
+TEST_F(PausingMutexTaggedCacheTest, try_batch_waits_for_a_lock_held_outside_a_scan)
+{
+    std::latch paused{1};
+    std::latch resume{1};
+    auto holder = startPaused(1, paused, resume, [this] { cache.fetch(0); });
+    paused.wait();
+
+    std::atomic<bool> ran{false};
+    auto result = startBatch(ran);
+    bool const waited =
+        result.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
+    resume.count_down();
+    holder.join();
+
+    EXPECT_TRUE(waited);
+    ASSERT_EQ(result.wait_for(kBound), std::future_status::ready);
+    EXPECT_TRUE(result.get());
+    EXPECT_TRUE(ran);
+    EXPECT_EQ(cache.size(), kEntries + 1);
+    EXPECT_EQ(*cache.fetch(kNewKey), "new");
 }
 
 }  // namespace xrpl
