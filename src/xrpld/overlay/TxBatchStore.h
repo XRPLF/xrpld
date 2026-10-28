@@ -217,7 +217,8 @@ public:
     unheld(LedgerIndex closingSeq) const;
 
     /**
-     * @return true when `txId` is in a batch this node holds and no ledger has resolved it
+     * @return true when `txId` is in a certified batch this node holds and no ledger has
+     *         resolved it
      */
     [[nodiscard]] bool
     pending(uint256 const& txId) const;

@@ -20,7 +20,13 @@ namespace xrpl::detail {
 bool
 CachedViewImpl::exists(Keylet const& k) const
 {
-    return read(k) != nullptr;
+    // Key presence only, as Ledger::exists answers; a key in map_ is one the base holds.
+    {
+        std::scoped_lock const lock(mutex_);
+        if (map_.contains(k.key))
+            return true;
+    }
+    return base_.exists(k);
 }
 
 SLE::const_pointer

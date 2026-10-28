@@ -133,6 +133,8 @@ static constexpr char kFeatureTxrr[] = "txrr";
 static constexpr char kFeatureLedgerReplay[] = "ledgerreplay";
 // transaction batches with availability acknowledgements
 static constexpr char kFeatureTxBatch[] = "txbatch";
+// the transaction batch version, raised when TMBatchAck gained its required ledgerSeq
+static constexpr char kFeatureTxBatchVersion[] = "2";
 static constexpr char kDelimFeature[] = ";";
 static constexpr char kDelimValue[] = ",";
 

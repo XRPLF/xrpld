@@ -37,6 +37,7 @@
 #include <xrpl/rdb/DatabaseCon.h>
 #include <xrpl/rdb/RelationalDatabase.h>
 #include <xrpl/rdb/SociDB.h>
+#include <xrpl/shamap/SHAMapMissingNode.h>
 
 #include <boost/optional/optional.hpp>  // IWYU pragma: keep
 #include <boost/system/detail/error_code.hpp>
@@ -253,6 +254,15 @@ saveValidatedLedger(
         ledger->header().txHash == ledger->txMap().getHash().asUInt256(),
         "xrpl::detail::saveValidatedLedger : transaction hash match");
 
+    auto const failSave = [&] {
+        JLOG(j.warn()) << "An accepted ledger was missing nodes";
+        app.getLedgerMaster().failedSave(seq, ledger->header().hash);
+        // Clients can now trust the database for information about this
+        // ledger sequence.
+        app.getPendingSaves().finishWork(seq);
+        return false;
+    };
+
     // Only the transaction tables read the ledger's transactions.
     std::shared_ptr<AcceptedLedger> aLedger;
     if (app.config().useTxTables())
@@ -269,13 +279,23 @@ saveValidatedLedger(
         }
         catch (std::exception const&)
         {
-            JLOG(j.warn()) << "An accepted ledger was missing nodes";
-            app.getLedgerMaster().failedSave(seq, ledger->header().hash);
-            // Clients can now trust the database for information about this
-            // ledger sequence.
-            app.getPendingSaves().finishWork(seq);
-            return false;
+            return failSave();
         }
+    }
+    else
+    {
+        // Without the tables, a walk of the transaction map finds its missing nodes.
+        std::vector<SHAMapMissingNode> missing;
+        try
+        {
+            ledger->txMap().walkMap(missing, 1);
+        }
+        catch (SHAMapMissingNode const& e)
+        {
+            missing.push_back(e);
+        }
+        if (!missing.empty())
+            return failSave();
     }
 
     {

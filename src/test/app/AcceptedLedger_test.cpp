@@ -11,25 +11,36 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/core/Config.h>
 
+#include <xrpl/basics/Blob.h>
+#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/strHex.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/AcceptedLedgerTx.h>
+#include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/ReadView.h>
+#include <xrpl/nodestore/Database.h>
+#include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/protocol/Fees.h>
 #include <xrpl/protocol/Keylet.h>
 #include <xrpl/protocol/LedgerHeader.h>
 #include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/STBase.h>
 #include <xrpl/protocol/STLedgerEntry.h>
+#include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TER.h>
-#include <xrpl/protocol/TxFormats.h>
 #include <xrpl/protocol/jss.h>
 #include <xrpl/rdb/RelationalDatabase.h>
+#include <xrpl/shamap/Family.h>
+#include <xrpl/shamap/SHAMap.h>
+#include <xrpl/shamap/SHAMapItem.h>
+#include <xrpl/shamap/SHAMapMissingNode.h>
+#include <xrpl/shamap/SHAMapTreeNode.h>
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -161,17 +172,17 @@ class AcceptedLedger_test : public beast::unit_test::Suite
         Env env{*this};
         Account const gw{"gw"};
         Account const alice{"alice"};
-        auto const USD = gw["USD"];
+        auto const usd = gw["USD"];
 
         env.fund(XRP(10'000), gw, alice);
         env.close();
-        env(trust(alice, USD(1'000)));
-        env(pay(gw, alice, USD(100)));
+        env(trust(alice, usd(1'000)));
+        env(pay(gw, alice, usd(100)));
         env.close();
 
         // TakerGets is issued by gw, so the offer is not self funded and its
         // JSON carries owner_funds, which is read from the ledger state.
-        env(offer(alice, XRP(10), USD(10)));
+        env(offer(alice, XRP(10), usd(10)));
         env.close();
 
         auto const view = std::make_shared<CountingView>(env.closed());
@@ -244,6 +255,63 @@ class AcceptedLedger_test : public beast::unit_test::Suite
         }
     }
 
+    void
+    testSaveMissingTxNode()
+    {
+        testcase("save validated ledger, tx tables off, missing transaction node");
+
+        using namespace jtx;
+
+        Env env{*this, envconfig([](std::unique_ptr<Config> cfg) {
+                    cfg->setUseTxTables(false);
+                    return cfg;
+                })};
+        env.fund(XRP(10'000), Account{"alice"});
+        env.close();
+        env.app().getJobQueue().rendezvous();
+
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        auto& family = env.app().getNodeFamily();
+
+        // A transaction map whose root is in the node store and whose leaves are not.
+        SHAMap txs(SHAMapType::TRANSACTION, family);
+        for (std::uint8_t i = 1; i <= 2; ++i)
+        {
+            Blob const data(64, i);
+            BEAST_EXPECT(txs.addItem(
+                SHAMapNodeType::TnTransactionMd, makeShamapitem(uint256{i}, makeSlice(data))));
+        }
+        LedgerHeader info = parent->header();
+        info.seq += 100;
+        info.txHash = txs.getHash().asUInt256();
+        info.hash = calculateLedgerHash(info);
+        {
+            Serializer wire;
+            txs.serializeRoot(wire);
+            auto const root = SHAMapTreeNode::makeFromWire(wire.slice());
+            Serializer s;
+            root->serializeWithPrefix(s);
+            family.db().store(
+                NodeObjectType::TransactionNode, std::move(s.modData()), info.txHash, info.seq);
+        }
+
+        bool loaded = false;
+        auto const ledger = std::make_shared<Ledger>(
+            info,
+            loaded,
+            false,
+            parent->rules(),
+            parent->fees(),
+            family,
+            env.app().getJournal("Ledger"));
+        BEAST_EXPECT(loaded);
+        BEAST_EXPECT(ledger->txMap().getHash().asUInt256() == info.txHash);
+
+        auto& db = env.app().getRelationalDatabase();
+        BEAST_EXPECT(!db.saveValidatedLedger(ledger, true));
+        BEAST_EXPECT(db.getHashByIndex(info.seq) != info.hash);
+    }
+
 public:
     void
     run() override
@@ -251,6 +319,7 @@ public:
         testNoJsonAtConstruction();
         testSaveValidatedLedger(false);
         testSaveValidatedLedger(true);
+        testSaveMissingTxNode();
     }
 };
 
