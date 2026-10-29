@@ -304,7 +304,14 @@ bool
 TxBatchStore::pending(uint256 const& txId) const
 {
     std::scoped_lock const lock(mutex_);
-    return txBatches_.contains(txId) && !resolved_.contains(txId);
+    auto const digests = txBatches_.find(txId);
+    if (digests == txBatches_.end() || resolved_.contains(txId))
+        return false;
+    // Only a certified batch holds a transaction back.
+    return std::ranges::any_of(digests->second, [&](uint256 const& digest) {
+        auto const it = entries_.find(digest);
+        return it != entries_.end() && certifiedLocked(it->second);
+    });
 }
 
 void

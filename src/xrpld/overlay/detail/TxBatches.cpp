@@ -15,6 +15,7 @@
 #include <xrpld/overlay/TxBatchStore.h>
 
 #include <xrpl/basics/Buffer.h>
+#include <xrpl/basics/ByteUtilities.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
@@ -73,6 +74,12 @@ constexpr std::chrono::milliseconds kFetchRetry{250};
 
 // The most digests one TMGetTxBatches may ask for.
 constexpr int kMaxGetDigests = 64;
+
+// The most transaction bytes one TMGetTxBatches reply serves.
+constexpr std::size_t kMaxReplyBytes = megabytes(4);
+
+// A reply is charged kFeeModerateBurdenPeer once per this many bytes served after the first.
+constexpr std::size_t kReplyChargeBytes = megabytes(1);
 
 constexpr std::size_t kSignatureMin = 64;
 constexpr std::size_t kSignatureMax = 72;
@@ -222,6 +229,16 @@ TxBatches::onBatch(std::shared_ptr<Peer> const& peer, std::shared_ptr<protocol::
     }
     if (!app_.getHashRouter().addSuppressionPeer(digest, peer->id()))
         return m->fetched() ? resource::kFeeTrivialPeer : resource::kFeeUselessData;
+    // Rejects a batch sealed outside [validated + 1, open + 1]; a requested reply is not charged.
+    if (auto const sealed = m->ledgerseq();
+        sealed <= app_.getLedgerMaster().getValidLedgerIndex() ||
+        sealed > app_.getOpenLedger().current()->seq() + 1)
+    {
+        count(Stat::Rejected);
+        bool const requested = m->fetched() && store_.requested(digest);
+        store_.reject(digest, TxBatchStore::Clock::now());
+        return requested ? resource::kFeeTrivialPeer : resource::kFeeUselessData;
+    }
     if (store_.claim(*master, m->sequence(), digest) == TxBatchStore::Claim::Equivocation)
     {
         count(Stat::Rejected);
@@ -477,14 +494,24 @@ TxBatches::onGetBatches(std::shared_ptr<Peer> const& peer, protocol::TMGetTxBatc
             auto const peer = to.lock();
             if (!self || !peer)
                 return;
+            std::size_t served = 0;
             for (auto const& d : digests)
             {
-                if (auto const batch = self->store_.get(d))
-                {
-                    peer->send(
-                        std::make_shared<Message>(toWire(*batch, true), protocol::mtTX_BATCH));
-                }
+                auto const batch = self->store_.get(d);
+                if (!batch)
+                    continue;
+                auto wire = toWire(*batch, true);
+                std::size_t bytes = 0;
+                for (auto const& raw : wire.transactions())
+                    bytes += raw.size();
+                // A batch past kMaxReplyBytes ends the reply, unless it is the reply's first.
+                if (served != 0 && served + bytes > kMaxReplyBytes)
+                    break;
+                served += bytes;
+                peer->send(std::make_shared<Message>(wire, protocol::mtTX_BATCH));
             }
+            for (auto charged = kReplyChargeBytes; charged < served; charged += kReplyChargeBytes)
+                peer->charge(resource::kFeeModerateBurdenPeer, "tx batch reply bytes");
         });
     return resource::kFeeModerateBurdenPeer;
 }
@@ -602,14 +629,14 @@ TxBatches::seal()
     auto const now = TxBatchStore::Clock::now();
     store_.claim(k.master, batch->seq, batch->digest);
     store_.add(batch, now);
-    // They leave the queued set once the store holds them, so admit always sees one of the two.
+    if (store_.addAck(batch->digest, k.master, std::nullopt, now, batch->ledgerSeq))
+        count(Stat::Certified);
+    // IDs leave queued_ after the store holds the acknowledged batch, so admit sees one of the two.
     {
         std::scoped_lock const lock(sealMutex_);
         for (auto const& id : ids)
             queued_.erase(id);
     }
-    if (store_.addAck(batch->digest, k.master, std::nullopt, now, batch->ledgerSeq))
-        count(Stat::Certified);
     sendToFeaturePeers(std::make_shared<Message>(toWire(*batch, false), protocol::mtTX_BATCH));
 
     auto const n = batch->txs.size();

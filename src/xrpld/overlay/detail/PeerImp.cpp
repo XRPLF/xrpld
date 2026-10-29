@@ -177,7 +177,11 @@ PeerImp::PeerImp(
     , ledgerReplayEnabled_(
           peerFeatureEnabled(headers_, kFeatureLedgerReplay, app_.config().ledgerReplay))
     , ledgerReplayMsgHandler_(app, app.getLedgerReplayer())
-    , txBatchEnabled_(peerFeatureEnabled(headers_, kFeatureTxBatch, app_.config().txBatchEnable))
+    , txBatchEnabled_(peerFeatureEnabled(
+          headers_,
+          kFeatureTxBatch,
+          kFeatureTxBatchVersion,
+          app_.config().txBatchEnable))
 {
     JLOG(journal_.info())
         << "compression enabled " << (compressionEnabled_ == Compressed::On)

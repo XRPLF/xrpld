@@ -14,10 +14,13 @@
 #include <xrpld/core/Config.h>
 #include <xrpld/overlay/Compression.h>
 #include <xrpld/overlay/Overlay.h>
+#include <xrpld/overlay/Peer.h>
 #include <xrpld/overlay/TxBatchStore.h>
 #include <xrpld/overlay/TxBatches.h>
 #include <xrpld/overlay/detail/Handshake.h>
 
+#include <xrpl/basics/Blob.h>
+#include <xrpl/basics/ByteUtilities.h>
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/strHex.h>
@@ -33,8 +36,12 @@
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
+#include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STObject.h>
+#include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/SecretKey.h>
 #include <xrpl/protocol/Serializer.h>
+#include <xrpl/protocol/TxFormats.h>
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/jss.h>
 #include <xrpl/protocol/tokens.h>
@@ -1319,7 +1326,8 @@ class TxBatch_test : public beast::unit_test::Suite
     testResubmitAfterExpiry()
     {
         testcase("A validator batches a resubmit again once its batch expired outside a ledger");
-        Env env{*this, batchConfig(true, {})};
+        // This node's acknowledgement certifies its batch, so the batch holds the resubmit back.
+        Env env{*this, batchConfig(true, {}, kTxBatchMaxTxs, 1)};
         auto const txs = payments(env, 1);
         auto const peer = makeBatchPeer(env);
         auto& batches = env.app().getOverlay().txBatches();
@@ -1359,7 +1367,8 @@ class TxBatch_test : public beast::unit_test::Suite
     testConcurrentResubmit()
     {
         testcase("A resubmit racing a seal is batched once");
-        Env env{*this, batchConfig(true, {}, kTxBatchMaxTxs)};
+        // This node's acknowledgement certifies its batch, so the batch holds a resubmit back.
+        Env env{*this, batchConfig(true, {}, kTxBatchMaxTxs, 1)};
         constexpr std::size_t kRounds = 400;
         constexpr std::size_t kPerRound = 25;
         constexpr std::size_t kResubmitThreads = 3;
@@ -1464,6 +1473,163 @@ class TxBatch_test : public beast::unit_test::Suite
         BEAST_EXPECT(v->header().hash == h->header().hash);
     }
 
+    void
+    testUncertifiedNotPending()
+    {
+        testcase("An uncertified batch does not stop its transaction being batched");
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        Env env{*this, batchConfig(true, {author.pk}, kTxBatchMaxTxs, 3)};
+        auto const txs = payments(env, 1);
+        auto const peer = makeBatchPeer(env);
+        auto& batches = env.app().getOverlay().txBatches();
+        auto const id = txs[0]->getTransactionID();
+        auto const m = makeWireBatch(author, 1, env.current()->seq(), {serialized(*txs[0])});
+        auto const digest = digestOf(*m);
+
+        peer->onMessage(m);
+        env.app().getJobQueue().rendezvous();
+        // The author's and this node's acknowledgements are two of the three needed.
+        BEAST_EXPECT(batches.store().held(digest));
+        BEAST_EXPECT(!batches.store().certified(digest));
+        BEAST_EXPECT(!batches.store().pending(id));
+
+        batches.admit(txs[0]);
+        batches.tick();
+        env.app().getJobQueue().rendezvous();
+        bool carried = false;
+        for (auto const& b : sentOf<protocol::TMTxBatch>(*peer, protocol::mtTX_BATCH))
+        {
+            if (PublicKey{makeSlice(b.authorkey())} != env.app().getValidationPublicKey())
+                continue;
+            carried = carried || std::ranges::any_of(b.transactions(), [&](auto const& raw) {
+                          return raw == serialized(*txs[0]);
+                      });
+        }
+        BEAST_EXPECT(carried);
+
+        // Certified, the author's batch holds the transaction.
+        BEAST_EXPECT(
+            batches.store().addAck(digest, v2.pk, peer->id(), Clock::now(), m->ledgerseq()));
+        BEAST_EXPECT(batches.store().pending(id));
+    }
+
+    void
+    testLedgerSeqWindow()
+    {
+        testcase("A batch sealed outside validated + 1 to open + 1 is rejected and charged");
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        Env env{*this, batchConfig(true, {author.pk, v2.pk})};
+        auto const txs = payments(env, 4);
+        auto& store = env.app().getOverlay().txBatches().store();
+        auto const open = env.current()->seq();
+        auto const valid = env.app().getLedgerMaster().getValidLedgerIndex();
+
+        struct Case
+        {
+            LedgerIndex ledgerSeq;
+            bool held;
+        };
+        std::vector<Case> const cases{
+            {.ledgerSeq = open + 10, .held = false},
+            {.ledgerSeq = valid, .held = false},
+            {.ledgerSeq = open + 1, .held = true},
+        };
+        std::uint64_t seq = 1;
+        for (auto const& c : cases)
+        {
+            auto const peer = makeBatchPeer(env);
+            auto const m = makeWireBatch(author, seq, c.ledgerSeq, {serialized(*txs[seq - 1])});
+            ++seq;
+            peer->onMessage(m);
+            env.app().getJobQueue().rendezvous();
+            BEAST_EXPECTS(store.held(digestOf(*m)) == c.held, std::to_string(c.ledgerSeq));
+            BEAST_EXPECT(
+                peer->feeCharge() ==
+                (c.held ? resource::kFeeTrivialPeer : resource::kFeeUselessData));
+            BEAST_EXPECT(
+                sentOf<protocol::TMBatchAck>(*peer, protocol::mtBATCH_ACK).size() ==
+                (c.held ? 1u : 0u));
+        }
+
+        // A reply to this node's request is rejected without charging the peer that answered.
+        auto const responder = makeBatchPeer(env);
+        auto const m = makeWireBatch(author, seq, open + 10, {serialized(*txs[seq - 1])});
+        auto const digest = digestOf(*m);
+        responder->onMessage(makeAck(author, digest, m->ledgerseq()));
+        responder->onMessage(makeAck(v2, digest, m->ledgerseq()));
+        BEAST_EXPECT(store.requested(digest));
+        m->set_fetched(true);
+        responder->onMessage(m);
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(!store.held(digest));
+        BEAST_EXPECT(!charged(*responder, resource::kFeeUselessData));
+    }
+
+    void
+    testServeFetchCap()
+    {
+        testcase("A batch request is answered with at most 4 MB of transactions, charged by size");
+        auto const author = makeKeys();
+        Env env{*this, batchConfig(false, {author.pk})};
+        auto& store = env.app().getOverlay().txBatches().store();
+        // One 600 kB transaction per batch: six fit in 4 MB, the seventh does not.
+        auto const big = std::make_shared<STTx const>(ttACCOUNT_SET, [](STObject& obj) {
+            obj.setAccountID(sfAccount, AccountID{1});
+            obj.setFieldVL(sfDomain, Blob(600'000, 'a'));
+        });
+        auto const txBytes = serialized(*big).size();
+        constexpr std::size_t kBatches = 8;
+        auto req = std::make_shared<protocol::TMGetTxBatches>();
+        for (std::uint64_t i = 1; i <= kBatches; ++i)
+        {
+            auto const batch = makeStoreBatch(author, i, env.current()->seq(), {big});
+            BEAST_EXPECT(store.add(batch, Clock::now()) == TxBatchStore::Added::New);
+            req->add_digests(batch->digest.data(), batch->digest.size());
+        }
+
+        auto const asker = makeBatchPeer(env);
+        asker->onMessage(req);
+        env.app().getJobQueue().rendezvous();
+        auto const replies = sentOf<protocol::TMTxBatch>(*asker, protocol::mtTX_BATCH);
+        std::size_t served = 0;
+        for (auto const& r : replies)
+        {
+            for (auto const& raw : r.transactions())
+                served += raw.size();
+        }
+        BEAST_EXPECTS(replies.size() == 6, std::to_string(replies.size()));
+        BEAST_EXPECT(served == 6 * txBytes);
+        BEAST_EXPECT(served <= megabytes(4));
+        // The request's charge covers one megabyte; each further megabyte or part is charged.
+        auto const charges = asker->charges();
+        BEAST_EXPECTS(
+            std::ranges::count(charges, resource::kFeeModerateBurdenPeer) == 3,
+            std::to_string(charges.size()));
+    }
+
+    void
+    testFeatureVersion()
+    {
+        testcase("Transaction batches negotiate as txbatch=2 only");
+        Env env{*this, batchConfig(false, {})};
+        BEAST_EXPECT(makeFeaturesRequestHeader(false, false, false, false, true) == "txbatch=2;");
+
+        HttpRequestType v1;
+        v1.insert("X-Protocol-Ctl", "txbatch=1");
+        BEAST_EXPECT(makeFeaturesResponseHeader(v1, false, false, false, false, true).empty());
+        auto const old = makeCapturePeer(env, std::nullopt, v1);
+        BEAST_EXPECT(!old->supportsFeature(ProtocolFeature::TxBatch));
+
+        HttpRequestType v2;
+        v2.insert("X-Protocol-Ctl", "txbatch=2");
+        BEAST_EXPECT(
+            makeFeaturesResponseHeader(v2, false, false, false, false, true) == "txbatch=2;");
+        BEAST_EXPECT(
+            makeCapturePeer(env, std::nullopt, v2)->supportsFeature(ProtocolFeature::TxBatch));
+    }
+
 public:
     void
     run() override
@@ -1498,6 +1664,10 @@ public:
         testResubmitAfterExpiry();
         testConcurrentResubmit();
         testIdenticalBuild();
+        testUncertifiedNotPending();
+        testLedgerSeqWindow();
+        testServeFetchCap();
+        testFeatureVersion();
     }
 };
 

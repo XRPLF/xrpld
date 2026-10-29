@@ -97,7 +97,7 @@ makeFeaturesRequestHeader(
     if (vpReduceRelayEnabled)
         str << kFeatureVprr << "=1" << kDelimFeature;
     if (txBatchEnabled)
-        str << kFeatureTxBatch << "=1" << kDelimFeature;
+        str << kFeatureTxBatch << "=" << kFeatureTxBatchVersion << kDelimFeature;
     return str.str();
 }
 
@@ -119,8 +119,8 @@ makeFeaturesResponseHeader(
         str << kFeatureTxrr << "=1" << kDelimFeature;
     if (vpReduceRelayEnabled && featureEnabled(headers, kFeatureVprr))
         str << kFeatureVprr << "=1" << kDelimFeature;
-    if (txBatchEnabled && featureEnabled(headers, kFeatureTxBatch))
-        str << kFeatureTxBatch << "=1" << kDelimFeature;
+    if (txBatchEnabled && isFeatureValue(headers, kFeatureTxBatch, kFeatureTxBatchVersion))
+        str << kFeatureTxBatch << "=" << kFeatureTxBatchVersion << kDelimFeature;
     return str.str();
 }
 

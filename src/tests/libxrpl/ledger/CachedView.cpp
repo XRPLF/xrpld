@@ -1,4 +1,4 @@
-// CachedView's batched read against its single-entry read.
+// CachedView's batched read against its single-entry read, and its exists against the Ledger's.
 
 #include <xrpl/ledger/CachedView.h>
 
@@ -7,6 +7,7 @@
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Keylet.h>
+#include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STLedgerEntry.h>
 
@@ -47,6 +48,31 @@ TEST(CachedView, read_batch_matches_read)
     EXPECT_EQ(later.read(keylet::account(b.id())).get(), out[1].get());
     EXPECT_EQ(view.read(keylet::account(b.id())).get(), out[1].get());
     EXPECT_FALSE(view.read(keylet::account(absent.id())));
+}
+
+TEST(CachedView, exists_matches_ledger)
+{
+    TxTest env;
+    Account const a("a"), absent("absent");
+    env.createAccount(a, XRP(10000));
+    env.close();
+
+    auto const ledger = env.getClosedLedgerPtr();
+    auto& cache = env.getServiceRegistry().getCachedSLEs();
+    // An AccountRoot key named with another entry type, and a key the ledger does not hold.
+    Keylet const otherType{ltPERMISSIONED_DOMAIN, keylet::account(a.id()).key};
+    Keylet const missing{ltPERMISSIONED_DOMAIN, keylet::account(absent.id()).key};
+    ASSERT_TRUE(ledger->exists(otherType));
+    ASSERT_FALSE(ledger->exists(missing));
+
+    CachedLedger const fresh(ledger, cache);
+    EXPECT_EQ(fresh.exists(otherType), ledger->exists(otherType));
+    EXPECT_EQ(fresh.exists(missing), ledger->exists(missing));
+
+    // The same answer once the key's digest is in the view's map.
+    CachedLedger const read(ledger, cache);
+    ASSERT_TRUE(read.read(keylet::account(a.id())));
+    EXPECT_EQ(read.exists(otherType), ledger->exists(otherType));
 }
 
 }  // namespace xrpl::test
