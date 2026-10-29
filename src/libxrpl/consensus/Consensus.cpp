@@ -47,9 +47,9 @@ shouldCloseLedger(
         return ConsensusOpenEnd::PeersClosedOrValidated;
     }
 
-    // Close times and validation sign times have one second resolution and
-    // must increase from one ledger to the next
-    if (openTime < parms.ledgerMinOpen)
+    // With fastRounds, close times and validation sign times have one second resolution and must
+    // increase from one ledger to the next
+    if (parms.fastRounds && openTime < parms.ledgerMinOpen)
     {
         CLOG(clog) << "not closing because under ledgerMinOpen. ";
         return std::nullopt;

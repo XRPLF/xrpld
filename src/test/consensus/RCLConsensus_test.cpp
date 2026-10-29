@@ -281,9 +281,24 @@ class RCLConsensus_test : public beast::unit_test::Suite
 
 public:
     void
+    testInitialPositionMinAge()
+    {
+        testcase("only fast_rounds on a networked server holds young transactions back");
+        using namespace std::chrono_literals;
+        ConsensusParms const off{};
+        ConsensusParms on{};
+        on.fastRounds = true;
+        BEAST_EXPECT(initialPositionMinAge(off, false) == 0ms);
+        BEAST_EXPECT(initialPositionMinAge(off, true) == 0ms);
+        BEAST_EXPECT(initialPositionMinAge(on, false) == on.txMinAgeAtClose);
+        BEAST_EXPECT(initialPositionMinAge(on, true) == 0ms);
+    }
+
+    void
     run() override
     {
         testInitialPositionByAge();
+        testInitialPositionMinAge();
         testInitialPositionFromBatches();
         testConsensusTxsFromBatches();
     }

@@ -9,6 +9,7 @@ struct Sections
     static constexpr auto kBetaRpcApi = "beta_rpc_api";
     static constexpr auto kClusterNodes = "cluster_nodes";
     static constexpr auto kCompression = "compression";
+    static constexpr auto kConsensus = "consensus";
     static constexpr auto kCrawl = "crawl";
     static constexpr auto kDatabasePath = "database_path";
     static constexpr auto kDebugLogfile = "debug_logfile";
@@ -111,6 +112,7 @@ struct Keys
     static constexpr auto kEarliestSeq = "earliest_seq";
     static constexpr auto kEnable = "enable";
     static constexpr auto kFastLoad = "fast_load";
+    static constexpr auto kFastRounds = "fast_rounds";
     static constexpr auto kFileSizeMb = "file_size_mb";
     static constexpr auto kFileSizeMult = "file_size_mult";
     static constexpr auto kFilterBits = "filter_bits";

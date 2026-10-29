@@ -1425,12 +1425,13 @@ PeerImp::handleTransaction(
         }
         else
         {
-            // A relayed first-seen time counts back at most as far as the age that makes
-            // a transaction part of an initial position.
+            // With fast_rounds a relayed first-seen time counts, at most txMinAgeAtClose back.
             static auto const kMaxBack = ConsensusParms{}.txMinAgeAtClose;
             auto const firstSeen = firstSeenFromRelay(
                 std::chrono::system_clock::now(),
-                m->has_firstseen() ? std::optional{txSeenFromMs(m->firstseen())} : std::nullopt,
+                app_.config().consensusFastRounds && m->has_firstseen()
+                    ? std::optional{txSeenFromMs(m->firstseen())}
+                    : std::nullopt,
                 kMaxBack);
             auto const queuedAt = PeerTxStats::Clock::now();
             bool const deferred = m->has_deferred() && m->deferred();

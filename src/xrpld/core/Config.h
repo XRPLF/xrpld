@@ -323,6 +323,9 @@ public:
     // Validator acknowledgements that certify a batch; 0 takes n - q + 1 from the UNL
     std::size_t txBatchCertifyAcks = 0;
 
+    // [consensus] fast_rounds: the consensus timing changes of ConsensusParms::fastRounds
+    bool consensusFastRounds = false;
+
     // These override the command line client settings
     std::optional<beast::ip::Endpoint> rpcIp;
 

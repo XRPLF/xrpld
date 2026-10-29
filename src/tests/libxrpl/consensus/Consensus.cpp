@@ -219,6 +219,17 @@ TEST(ConsensusTest, should_close_ledger)
     EXPECT_TRUE(!shouldCloseLedger(true, 10, 0, 0, 10s, 10s, 3s, 10s, p));
 
     EXPECT_TRUE(shouldCloseLedger(true, 10, 0, 0, 10s, 10s, 10s, 10s, p));
+
+    // Without fastRounds no open-time floor holds back a close
+    EXPECT_TRUE(shouldCloseLedger(true, 10, 0, 6, 10s, 10s, 500ms, 10s, p));
+    EXPECT_TRUE(shouldCloseLedger(true, 10, 0, 0, -10s, 10s, 500ms, 1s, p));
+
+    // With fastRounds a ledger stays open ledgerMinOpen unless more than half closed
+    ConsensusParms fast{};
+    fast.fastRounds = true;
+    EXPECT_FALSE(shouldCloseLedger(true, 10, 0, 6, 10s, 10s, 500ms, 10s, fast));
+    EXPECT_FALSE(shouldCloseLedger(true, 10, 0, 0, -10s, 10s, 500ms, 1s, fast));
+    EXPECT_TRUE(shouldCloseLedger(true, 10, 6, 0, 10s, 10s, 500ms, 10s, fast));
 }
 
 TEST(ConsensusTest, check_consensus)

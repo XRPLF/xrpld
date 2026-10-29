@@ -49,6 +49,17 @@ class TxBatchStore;
 class ValidatorKeys;
 
 /**
+ * How long before close the network must have first seen an open transaction for it to join the
+ * initial position.
+ *
+ * @param parms the consensus parameters
+ * @param standalone whether this server runs standalone
+ * @return txMinAgeAtClose with fastRounds on a networked server, otherwise zero
+ */
+std::chrono::milliseconds
+initialPositionMinAge(ConsensusParms const& parms, bool standalone);
+
+/**
  * Add to `set` each transaction of the open view `view` that the network first saw at least
  * `minAge` before `closeTime`; younger ones stay in the open ledger for a later position.
  *
