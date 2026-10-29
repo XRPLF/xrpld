@@ -89,8 +89,6 @@ struct Keys
     static constexpr auto kAdmin = "admin";
     static constexpr auto kAdminPassword = "admin_password";
     static constexpr auto kAdminUser = "admin_user";
-    static constexpr auto kAdmissionNodes = "admission_nodes";
-    static constexpr auto kAdmissionRate = "admission_rate";
     static constexpr auto kAdvisoryDelete = "advisory_delete";
     static constexpr auto kAgeThresholdSeconds = "age_threshold_seconds";
     static constexpr auto kBackOff = "backOff";
@@ -106,6 +104,7 @@ struct Keys
     static constexpr auto kCertifyAcks = "certify_acks";
     static constexpr auto kClientMaxWindowBits = "client_max_window_bits";
     static constexpr auto kClientNoContextTakeover = "client_no_context_takeover";
+    static constexpr auto kClientSubmitRate = "client_submit_rate";
     static constexpr auto kCompressLevel = "compress_level";
     static constexpr auto kCounts = "counts";
     static constexpr auto kDeleteBatch = "delete_batch";

@@ -62,7 +62,7 @@ doSubmit(rpc::JsonContext& context)
             context.role,
             context.ledgerMaster.getValidatedLedgerAge(),
             context.app,
-            rpc::getProcessTxnFn(context.netOps));
+            rpc::getProcessTxnFn(context.app, context.consumer));
 
         ret[jss::deprecated] =
             "Signing support in the 'submit' command has been "
@@ -129,7 +129,8 @@ doSubmit(rpc::JsonContext& context)
         if (!failType)
             return failType.error();
 
-        context.netOps.processTransaction(transaction, isUnlimited(context.role), true, *failType);
+        rpc::getProcessTxnFn(context.app, context.consumer)(
+            transaction, isUnlimited(context.role), true, *failType);
     }
     catch (std::exception& e)
     {

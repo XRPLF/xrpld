@@ -48,6 +48,7 @@
 #include <xrpl/protocol/Units.h>
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/protocol/jss.h>
+#include <xrpl/resource/Consumer.h>
 #include <xrpl/server/LoadFeeTrack.h>
 #include <xrpl/tx/apply.h>  // Validity::Valid
 #include <xrpl/tx/applySteps.h>
@@ -1036,6 +1037,30 @@ transactionSign(
         return txn.first;
 
     return transactionFormatResultImpl(txn.second, apiVersion);
+}
+
+ProcessTransactionFn
+getProcessTxnFn(Application& app, resource::Consumer const& client)
+{
+    return [&app, client](
+               std::shared_ptr<Transaction>& transaction,
+               bool bUnlimited,
+               bool bLocal,
+               NetworkOPs::FailHard failType) {
+        // A submit over the client's rate is refused before it reaches the open ledger.
+        if (!app.getTxQ().admitClientSubmit(
+                client,
+                bUnlimited,
+                *app.getOpenLedger().current(),
+                *transaction->getSTransaction(),
+                std::chrono::steady_clock::now()))
+        {
+            transaction->setResult(telCAN_NOT_QUEUE);
+            transaction->setStatus(TransStatus::INVALID);
+            return;
+        }
+        app.getOPs().processTransaction(transaction, bUnlimited, bLocal, failType);
+    };
 }
 
 /**

@@ -29,7 +29,12 @@
 
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/TxQ.h>
+#include <xrpld/rpc/Context.h>
+#include <xrpld/rpc/Role.h>
+#include <xrpld/rpc/handlers/Handlers.h>
 
+#include <xrpl/basics/strHex.h>
+#include <xrpl/beast/net/IPEndpoint.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
@@ -38,6 +43,7 @@
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/View.h>
 #include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/ApiVersion.h>
 #include <xrpl/protocol/ErrorCodes.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/SField.h>
@@ -45,6 +51,10 @@
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/Units.h>
 #include <xrpl/protocol/jss.h>
+#include <xrpl/resource/Charge.h>
+#include <xrpl/resource/Consumer.h>
+#include <xrpl/resource/Fees.h>
+#include <xrpl/resource/ResourceManager.h>
 #include <xrpl/server/LoadFeeTrack.h>
 #include <xrpl/tx/apply.h>
 #include <xrpl/tx/applySteps.h>
@@ -4735,139 +4745,111 @@ public:
     }
 
     void
-    testAdmission()
+    testClientSubmitRate()
     {
-        // Admission at the edge: a client-submit token bucket refilled at this
-        // node's share of admission_rate and holding one second of it.
-        testcase("admission");
+        // client_submit_rate gives each client its own token bucket; a fee at
+        // the open ledger's level and admin or unlimited clients take no token.
+        testcase("client submit rate");
+        using namespace jtx;
         using namespace std::chrono_literals;
 
-        BEAST_EXPECT(TxQ::admissionShare(10'000, 2, 0) == 5'000.0);
-        BEAST_EXPECT(TxQ::admissionShare(10'000, 0, 0) == 10'000.0);
-        BEAST_EXPECT(TxQ::admissionShare(14'000, 0, 7) == 2'000.0);
-        BEAST_EXPECT(TxQ::admissionShare(10'000, 4, 7) == 2'500.0);
-        BEAST_EXPECT(TxQ::admissionShare(0, 2, 7) == 0.0);
+        {
+            Config config;
+            config.section(Sections::kTransactionQueue).set(Keys::kClientSubmitRate, "50");
+            BEAST_EXPECT(setupTxQ(config).clientSubmitRate == 50);
+            BEAST_EXPECT(setupTxQ(Config{}).clientSubmitRate == 0);
+        }
 
-        beast::Journal const j{beast::Journal::getNullSink()};
-        std::chrono::steady_clock::time_point const t0{std::chrono::seconds{1'000}};
-        auto admitted = [](TxQ& txq,
-                           std::size_t validators,
-                           std::chrono::steady_clock::time_point now,
-                           int attempts) {
-            int n = 0;
-            for (int i = 0; i < attempts; ++i)
-            {
-                if (txq.admit(validators, now))
-                    ++n;
-            }
-            return n;
+        Env env(
+            *this,
+            makeConfig(
+                {{Keys::kMinimumTxnInLedgerStandalone, "3"}, {Keys::kClientSubmitRate, "2"}}));
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        env.fund(XRP(100'000), noripple(alice, bob, carol));
+        env.close();
+
+        // Fill the open ledger past its target so the base fee no longer gets in.
+        fillQueue(env, carol);
+        auto const metrics = env.app().getTxQ().getMetrics(*env.current());
+        BEAST_EXPECT(metrics.openLedgerFeeLevel > TxQ::kBaseLevel);
+
+        auto& txq = env.app().getTxQ();
+        auto& resources = env.app().getResourceManager();
+        auto const flooder =
+            resources.newInboundEndpoint(beast::ip::Endpoint::fromString("192.0.2.1"));
+        auto const other =
+            resources.newInboundEndpoint(beast::ip::Endpoint::fromString("192.0.2.2"));
+        auto const unlimitedClient =
+            resources.newUnlimitedEndpoint(beast::ip::Endpoint::fromString("192.0.2.3"));
+        std::chrono::steady_clock::time_point const t0{1'000s};
+        auto const low = env.jt(noop(alice));
+        auto const high = env.jt(noop(alice), Fee(openLedgerCost(env)));
+        auto admit = [&](resource::Consumer const& client,
+                         bool unlimited,
+                         JTx const& jt,
+                         std::chrono::steady_clock::time_point now) {
+            return txq.admitClientSubmit(client, unlimited, *env.current(), *jt.stx, now);
         };
 
+        // (a) The flooder gets R = 2 a second; the other client keeps its own 2.
+        BEAST_EXPECT(admit(flooder, false, low, t0));
+        BEAST_EXPECT(admit(flooder, false, low, t0));
+        BEAST_EXPECT(!admit(flooder, false, low, t0));
+        BEAST_EXPECT(!admit(flooder, false, low, t0 + 100ms));
+        BEAST_EXPECT(admit(other, false, env.jt(noop(bob)), t0 + 100ms));
+        BEAST_EXPECT(admit(other, false, env.jt(noop(bob)), t0 + 100ms));
+        BEAST_EXPECT(admit(flooder, false, low, t0 + 600ms));
+
+        // (b) Over its rate, the flooder still gets in at the open ledger's fee level.
+        BEAST_EXPECT(!admit(flooder, false, low, t0 + 600ms));
+        BEAST_EXPECT(admit(flooder, false, high, t0 + 600ms));
+        BEAST_EXPECT(admit(flooder, false, high, t0 + 600ms));
+        BEAST_EXPECT(!admit(flooder, false, low, t0 + 600ms));
+
+        // (c) An admin role or an unlimited consumer is never limited.
+        for (int i = 0; i < 100; ++i)
         {
-            // Off: every submit is admitted.
-            TxQ::Setup const setup;
-            BEAST_EXPECT(setup.admissionRate == 0);
-            BEAST_EXPECT(setup.admissionNodes == 0);
-            TxQ txq(setup, j);
-            BEAST_EXPECT(!txq.admissionEnabled());
-            BEAST_EXPECT(admitted(txq, 7, t0, 10'000) == 10'000);
+            BEAST_EXPECT(admit(flooder, true, low, t0 + 600ms));
+            BEAST_EXPECT(admit(unlimitedClient, false, low, t0 + 600ms));
+        }
+        BEAST_EXPECT(!admit(flooder, false, low, t0 + 600ms));
+
+        // A non-XRP Fee reaches preflight, which answers temBAD_FEE.
+        {
+            auto client =
+                resources.newInboundEndpoint(beast::ip::Endpoint::fromString("192.0.2.4"));
+            auto const iouFee =
+                env.jt(noop(alice), Json(jss::Fee, alice["USD"](1).value().getJson()));
+            resource::Charge loadType = resource::kFeeReferenceRpc;
+            rpc::JsonContext context{
+                {
+                    .j = env.journal,
+                    .app = env.app(),
+                    .loadType = loadType,
+                    .netOps = env.app().getOPs(),
+                    .ledgerMaster = env.app().getLedgerMaster(),
+                    .consumer = client,
+                    .role = Role::USER,
+                    .coro = {},
+                    .infoSub = {},
+                    .apiVersion = rpc::kApiVersionIfUnspecified,
+                },
+                json::Value{json::ValueType::Object}};
+            context.params[jss::tx_blob] = strHex(iouFee.stx->getSerializer().slice());
+            auto const result = doSubmit(context);
+            BEAST_EXPECT(!result.isMember(jss::error));
+            BEAST_EXPECT(result[jss::engine_result] == "temBAD_FEE");
         }
 
+        // Off by default: every submit is admitted.
+        Env offEnv(*this, makeConfig({{Keys::kMinimumTxnInLedgerStandalone, "3"}}));
+        auto const offTx = offEnv.jt(noop(offEnv.master));
+        for (int i = 0; i < 100; ++i)
         {
-            // A hub sharing R = 10 with one other: 5 per second, burst 5.
-            TxQ::Setup setup;
-            setup.admissionRate = 10;
-            setup.admissionNodes = 2;
-            TxQ txq(setup, j);
-            BEAST_EXPECT(txq.admissionEnabled());
-            BEAST_EXPECT(admitted(txq, 0, t0, 100) == 5);
-            BEAST_EXPECT(!txq.admit(0, t0 + 100ms));
-            BEAST_EXPECT(admitted(txq, 0, t0 + 450ms, 100) == 2);
-            BEAST_EXPECT(admitted(txq, 0, t0 + 10s, 100) == 5);
-        }
-
-        {
-            // A validator with no configured node count shares R among the
-            // validators that signed the parent ledger: 14 / 7 = 2 per second.
-            TxQ::Setup setup;
-            setup.admissionRate = 14;
-            TxQ txq(setup, j);
-            BEAST_EXPECT(admitted(txq, 7, t0, 100) == 2);
-            BEAST_EXPECT(admitted(txq, 7, t0 + 600ms, 100) == 1);
-
-            // Two validators gone: 14 / 5 per second from now on, burst 2.8.
-            BEAST_EXPECT(admitted(txq, 5, t0 + 1'200ms, 100) == 1);
-            BEAST_EXPECT(admitted(txq, 5, t0 + 2'200ms, 100) == 2);
-        }
-
-        {
-            // A share under one per second still admits one at a time.
-            TxQ::Setup setup;
-            setup.admissionRate = 1;
-            setup.admissionNodes = 4;
-            TxQ txq(setup, j);
-            BEAST_EXPECT(admitted(txq, 0, t0, 100) == 1);
-            BEAST_EXPECT(admitted(txq, 0, t0 + 3s, 100) == 0);
-            BEAST_EXPECT(admitted(txq, 0, t0 + 4'500ms, 100) == 1);
-        }
-
-        {
-            // Both keys are read from [transaction_queue].
-            Config config;
-            auto& section = config.section(Sections::kTransactionQueue);
-            section.set(Keys::kAdmissionRate, "10000");
-            section.set(Keys::kAdmissionNodes, "2");
-            auto const setup = setupTxQ(config);
-            BEAST_EXPECT(setup.admissionRate == 10'000);
-            BEAST_EXPECT(setup.admissionNodes == 2);
-
-            auto const defaults = setupTxQ(Config{});
-            BEAST_EXPECT(defaults.admissionRate == 0);
-            BEAST_EXPECT(defaults.admissionNodes == 0);
-        }
-
-        auto rigConfig = [](char const* rate) {
-            Config config;
-            auto& section = config.section(Sections::kTransactionQueue);
-            section.set(Keys::kMinimumTxnInLedger, "100000");
-            section.set(Keys::kMinimumTxnInLedgerStandalone, "100000");
-            section.set(Keys::kTargetTxnInLedger, "100000");
-            if (rate != nullptr)
-                section.set(Keys::kAdmissionRate, rate);
-            return config;
-        };
-
-        {
-            // R = 10,000 tx/s and C = ledgerMinClose (2 s) cap the open
-            // ledger's fee-free count at R x C = 20,000.
-            auto const setup = setupTxQ(rigConfig("10000"));
-            BEAST_EXPECT(setup.minimumTxnInLedger == 20'000);
-            BEAST_EXPECT(setup.minimumTxnInLedgerSA == 20'000);
-            BEAST_EXPECT(setup.targetTxnInLedger == 20'000);
-            BEAST_EXPECT(setup.maximumTxnInLedger == 20'000);
-        }
-
-        {
-            // Without admission the configured counts stand.
-            auto const setup = setupTxQ(rigConfig(nullptr));
-            BEAST_EXPECT(setup.minimumTxnInLedger == 100'000);
-            BEAST_EXPECT(setup.minimumTxnInLedgerSA == 100'000);
-            BEAST_EXPECT(setup.targetTxnInLedger == 100'000);
-            BEAST_EXPECT(!setup.maximumTxnInLedger);
-        }
-
-        {
-            // Configured counts under R x C stand, so fees still escalate
-            // below it as they would without admission.
-            Config config;
-            auto& section = config.section(Sections::kTransactionQueue);
-            section.set(Keys::kAdmissionRate, "10000");
-            section.set(Keys::kMaximumTxnInLedger, "5000");
-            auto const setup = setupTxQ(config);
-            BEAST_EXPECT(setup.minimumTxnInLedger == TxQ::Setup{}.minimumTxnInLedger);
-            BEAST_EXPECT(setup.minimumTxnInLedgerSA == TxQ::Setup{}.minimumTxnInLedgerSA);
-            BEAST_EXPECT(setup.targetTxnInLedger == TxQ::Setup{}.targetTxnInLedger);
-            BEAST_EXPECT(setup.maximumTxnInLedger == 5'000);
+            BEAST_EXPECT(offEnv.app().getTxQ().admitClientSubmit(
+                flooder, false, *offEnv.current(), *offTx.stx, t0));
         }
     }
 
@@ -4893,7 +4875,7 @@ public:
         testSponsorTxCannotQueue();
         testDelegateTxCannotQueue();
         testConsequences();
-        testAdmission();
+        testClientSubmitRate();
     }
 
     void

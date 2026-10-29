@@ -26,7 +26,7 @@ doSubmitMultiSigned(rpc::JsonContext& context)
         context.role,
         context.ledgerMaster.getValidatedLedgerAge(),
         context.app,
-        rpc::getProcessTxnFn(context.netOps));
+        rpc::getProcessTxnFn(context.app, context.consumer));
 }
 
 }  // namespace xrpl

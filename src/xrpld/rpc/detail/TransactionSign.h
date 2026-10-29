@@ -5,6 +5,7 @@
 #include <xrpld/rpc/detail/Tuning.h>
 
 #include <xrpl/json/json_value.h>
+#include <xrpl/resource/Consumer.h>
 #include <xrpl/server/LoadFeeTrack.h>
 #include <xrpl/server/NetworkOPs.h>
 
@@ -78,17 +79,18 @@ using ProcessTransactionFn = std::function<void(
     bool bLocal,
     NetworkOPs::FailHard failType)>;
 
-inline ProcessTransactionFn
-getProcessTxnFn(NetworkOPs& netOPs)
-{
-    return [&netOPs](
-               std::shared_ptr<Transaction>& transaction,
-               bool bUnlimited,
-               bool bLocal,
-               NetworkOPs::FailHard failType) {
-        netOPs.processTransaction(transaction, bUnlimited, bLocal, failType);
-    };
-}
+/**
+ * Return a ProcessTransactionFn that calls NetworkOPs::processTransaction for a
+ * transaction `client` submitted, unless `TxQ::admitClientSubmit` refuses it.
+ *
+ * A refused transaction gets `telCAN_NOT_QUEUE` and is not applied, queued,
+ * held or relayed.
+ *
+ * @param app The application whose TxQ and NetworkOPs process the transaction.
+ * @param client The client submitting.
+ */
+ProcessTransactionFn
+getProcessTxnFn(Application& app, resource::Consumer const& client);
 
 /**
  * Returns a json::ValueType::Object.
