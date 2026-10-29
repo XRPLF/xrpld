@@ -18,6 +18,7 @@
 
 #include <xrpl.pb.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -31,6 +32,9 @@ class context;
 }  // namespace boost::asio::ssl
 
 namespace xrpl {
+
+// A peer transaction is processed again only once this long has passed (HashRouter::shouldProcess).
+inline constexpr std::chrono::seconds kTxProcessInterval{10};
 
 class TxBatches;
 

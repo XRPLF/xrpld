@@ -1843,6 +1843,34 @@ r.ripple.com:51235
     }
 
     void
+    testTxRelayMode()
+    {
+        testcase("tx_relay: mode");
+
+        auto const mode = [](std::string const& text) -> std::optional<TxRelayMode> {
+            try
+            {
+                Config c;
+                c.loadFromString(text);
+                return c.txRelayMode;
+            }
+            catch (std::exception const&)
+            {
+                return {};
+            }
+        };
+
+        BEAST_EXPECT(mode("") == TxRelayMode::Apply);
+        BEAST_EXPECT(mode("[tx_relay]\n") == TxRelayMode::Apply);
+        BEAST_EXPECT(mode("[tx_relay]\nmode=apply") == TxRelayMode::Apply);
+        BEAST_EXPECT(mode("[tx_relay]\nmode=check") == TxRelayMode::Check);
+
+        BEAST_EXPECT(!mode("[tx_relay]\nmode=Check"));
+        BEAST_EXPECT(!mode("[tx_relay]\nmode=relay"));
+        BEAST_EXPECT(!mode("[tx_relay]\nmode=1"));
+    }
+
+    void
     testToFees()
     {
         testcase("toFees");
@@ -1888,6 +1916,7 @@ r.ripple.com:51235
         testToFees();
         testParallelApply();
         testConsensusFastRounds();
+        testTxRelayMode();
     }
 };
 

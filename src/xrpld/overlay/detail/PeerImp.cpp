@@ -9,8 +9,11 @@
 #include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/misc/Transaction.h>
 #include <xrpld/app/misc/ValidatorList.h>
+#include <xrpld/core/Config.h>
+#include <xrpld/overlay/CheckWithoutApply.h>
 #include <xrpld/overlay/Cluster.h>
 #include <xrpld/overlay/ClusterNode.h>
+#include <xrpld/overlay/Overlay.h>
 #include <xrpld/overlay/Peer.h>
 #include <xrpld/overlay/PeerTxStats.h>
 #include <xrpld/overlay/ReduceRelayCommon.h>
@@ -57,6 +60,7 @@
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/Serializer.h>
+#include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/jss.h>
@@ -1365,10 +1369,9 @@ PeerImp::handleTransaction(
         // LCOV_EXCL_STOP
 
         HashRouterFlags flags = HashRouterFlags::UNDEFINED;
-        static constexpr std::chrono::seconds kTxInterval = 10s;
 
         auto const routeStart = PeerTxStats::Clock::now();
-        bool const fresh = app_.getHashRouter().shouldProcess(txID, id_, flags, kTxInterval);
+        bool const fresh = app_.getHashRouter().shouldProcess(txID, id_, flags, kTxProcessInterval);
         stats.addSince(Receive::Route, routeStart);
         if (!fresh)
         {
@@ -3265,6 +3268,35 @@ PeerImp::checkTransaction(
             stats.add(Check::Local, PeerTxStats::nanos(processStart - start) - sigNs);
             if (!batches.acceptRelayed(stx))
                 charge(resource::kFeeUselessData, "tx fails batch check");
+            stats.addSince(Check::Process, processStart);
+            return;
+        }
+
+        // [tx_relay] mode=check, not a batch author: checked once and relayed, never applied here.
+        if (app_.config().txRelayMode == TxRelayMode::Check && !overlay_.txBatches().authoring())
+        {
+            auto const processStart = PeerTxStats::Clock::now();
+            stats.add(Check::Local, PeerTxStats::nanos(processStart - start) - sigNs);
+            auto const& id = stx->getTransactionID();
+            auto const ter = checkWithoutApply(app_, *stx, pJournal_);
+            if (!isTesSuccess(ter))
+            {
+                JLOG(pJournal_.debug()) << "Not relaying " << id << ": " << transToken(ter);
+                // Marked bad as NetworkOPs::apply marks a malformed transaction.
+                if (isTemMalformed(ter))
+                    app_.getHashRouter().setFlags(id, HashRouterFlags::BAD);
+            }
+            else if (auto toSkip = app_.getHashRouter().shouldRelay(id))
+            {
+                std::vector<NetworkOPs::TxRelay> relays;
+                relays.push_back({
+                    .tx = stx,
+                    .firstSeenMs = txSeenMs(firstSeen),
+                    .deferred = true,
+                    .toSkip = std::move(*toSkip),
+                });
+                app_.getOPs().relayTransactions(std::move(relays));
+            }
             stats.addSince(Check::Process, processStart);
             return;
         }

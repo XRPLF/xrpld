@@ -9,6 +9,7 @@
 #include <xrpld/app/misc/ValidatorList.h>
 #include <xrpld/core/Config.h>
 #include <xrpld/core/TimeKeeper.h>
+#include <xrpld/overlay/CheckWithoutApply.h>
 #include <xrpld/overlay/Message.h>
 #include <xrpld/overlay/Overlay.h>
 #include <xrpld/overlay/Peer.h>
@@ -26,7 +27,6 @@
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/protocol/HashPrefix.h>
-#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/Rules.h>
@@ -300,18 +300,6 @@ TxBatches::checkWith(
     return true;
 }
 
-bool
-TxBatches::check(std::shared_ptr<STTx const> const& tx, bool& excluded)
-{
-    auto& ledgerMaster = app_.getLedgerMaster();
-    return checkWith(
-        tx,
-        ledgerMaster.getValidatedRules(),
-        app_.getOpenLedger().current()->rules(),
-        ledgerMaster.getValidLedgerIndex(),
-        excluded);
-}
-
 void
 TxBatches::receive(
     std::weak_ptr<Peer> const& from,
@@ -389,9 +377,9 @@ TxBatches::receive(
     auto& router = app_.getHashRouter();
     auto& master = app_.getMasterTransaction();
     auto& ops = app_.getOPs();
-    // A validator holds the batch for the ledger build; a node that is not applies it to its
-    // open ledger, which relays it to peers without the feature.
-    bool const hold = validatorPath();
+    // A validator or a mode=check node holds it unapplied; others apply it, which relays it.
+    bool const hold =
+        validatorPath() || (app_.config().txRelayMode == TxRelayMode::Check && !authoring());
     bool const legacy = hold && hasLegacyPeers();
     for (std::size_t i = 0; i < batch->txs.size(); ++i)
     {
@@ -399,7 +387,9 @@ TxBatches::receive(
         auto const& id = tx->getTransactionID();
         if (batch->excluded.contains(id))
             continue;
-        router.addSuppressionPeer(id, fromId);
+        // Marked processed, so a later TMTransaction copy is dropped as a duplicate.
+        HashRouterFlags flags = HashRouterFlags::UNDEFINED;
+        router.shouldProcess(id, fromId, flags, kTxProcessInterval);
         router.setFlags(id, HashRouterFlags::BATCHED);
         if (hold)
         {
@@ -535,8 +525,7 @@ TxBatches::relayToLegacy(STTx const& tx, Slice raw)
 bool
 TxBatches::acceptRelayed(std::shared_ptr<STTx const> const& tx)
 {
-    bool excluded = false;
-    if (!check(tx, excluded) || excluded)
+    if (!isTesSuccess(checkWithoutApply(app_, *tx, j_)))
         return false;
     admit(tx);
     if (hasLegacyPeers())
@@ -551,22 +540,8 @@ TxBatches::acceptRelayed(std::shared_ptr<STTx const> const& tx)
 TER
 TxBatches::checkSubmit(std::shared_ptr<STTx const> const& tx)
 {
-    auto const closed = app_.getLedgerMaster().getClosedLedger();
-    auto const pf = preflight(app_, closed->rules(), *tx, TapNone, j_);
-    if (!isTesSuccess(pf.ter))
-        return pf.ter;
-    auto const sle = closed->read(keylet::account(tx->getAccountID(sfAccount)));
-    if (!sle)
-        return terNO_ACCOUNT;
-    auto const seq = tx->getSeqProxy();
-    if (seq.isSeq() && seq.value() < sle->getFieldU32(sfSequence))
-        return tefPAST_SEQ;
-    if (tx->getFieldAmount(sfFee).xrp() < closed->fees().base)
-        return telINSUF_FEE_P;
-    if (tx->isFieldPresent(sfLastLedgerSequence) &&
-        tx->getFieldU32(sfLastLedgerSequence) <= closed->seq())
-        return tefMAX_LEDGER;
-    return terQUEUED;
+    auto const ter = checkWithoutApply(app_, *tx, j_);
+    return isTesSuccess(ter) ? TER{terQUEUED} : ter;
 }
 
 void

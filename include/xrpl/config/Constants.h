@@ -67,6 +67,7 @@ struct Sections
     static constexpr auto kSweepInterval = "sweep_interval";
     static constexpr auto kTransactionQueue = "transaction_queue";
     static constexpr auto kTxBatch = "tx_batch";
+    static constexpr auto kTxRelay = "tx_relay";
     static constexpr auto kValidationSeed = "validation_seed";
     static constexpr auto kValidatorKeys = "validator_keys";
     static constexpr auto kValidatorKeyRevocation = "validator_key_revocation";
@@ -143,6 +144,7 @@ struct Keys
     static constexpr auto kMinimumQueueSize = "minimum_queue_size";
     static constexpr auto kMinimumTxnInLedger = "minimum_txn_in_ledger";
     static constexpr auto kMinimumTxnInLedgerStandalone = "minimum_txn_in_ledger_standalone";
+    static constexpr auto kMode = "mode";
     static constexpr auto kNormalConsensusIncreasePercent = "normal_consensus_increase_percent";
     static constexpr auto kNudbBlockSize = "nudb_block_size";
     static constexpr auto kOnlineDelete = "online_delete";

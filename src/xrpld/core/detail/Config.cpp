@@ -881,6 +881,24 @@ Config::loadFromString(std::string const& fileContents)
         txBatchCertifyAcks = static_cast<std::size_t>(certifyAcks);
     }
 
+    if (exists(Sections::kTxRelay))
+    {
+        auto const mode = section(Sections::kTxRelay).valueOr<std::string>(Keys::kMode, "apply");
+        if (mode == "check")
+        {
+            txRelayMode = TxRelayMode::Check;
+        }
+        else if (mode == "apply")
+        {
+            txRelayMode = TxRelayMode::Apply;
+        }
+        else
+        {
+            Throw<std::runtime_error>(
+                std::format("Invalid {}, mode must be apply or check", Sections::kTxRelay));
+        }
+    }
+
     if (exists(Sections::kConsensus))
     {
         // Signed, so a negative value is rejected instead of wrapping.

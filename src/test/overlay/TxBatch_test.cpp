@@ -1,5 +1,6 @@
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
+#include <test/jtx/PerfLines.h>
 #include <test/jtx/amount.h>
 #include <test/jtx/envconfig.h>
 #include <test/jtx/fee.h>
@@ -1631,6 +1632,148 @@ class TxBatch_test : public beast::unit_test::Suite
     }
 
 public:
+    // `tx` as a peer TMTransaction.
+    static std::shared_ptr<protocol::TMTransaction>
+    txMessage(STTx const& tx)
+    {
+        auto msg = std::make_shared<protocol::TMTransaction>();
+        msg->set_status(protocol::tsNEW);
+        msg->set_rawtransaction(serialized(tx));
+        return msg;
+    }
+
+    // How many relays of `id` `peer` was sent one by one.
+    static std::size_t
+    relaysOf(CapturePeer const& peer, uint256 const& id)
+    {
+        std::size_t n = 0;
+        for (auto const& t : peer.sentTransactions())
+        {
+            SerialIter sit(makeSlice(t.rawtransaction()));
+            if (STTx{sit}.getTransactionID() == id)
+                ++n;
+        }
+        return n;
+    }
+
+    void
+    testCheckModeHubRoutes()
+    {
+        testcase(
+            "tx_relay check: a hub routes a peer transaction to one author without applying it");
+        auto const a = makeKeys();
+        auto const b = makeKeys();
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto cfg = batchConfig(false, {a.pk, b.pk});
+        cfg->txRelayMode = TxRelayMode::Check;
+        Env env{*this, withPerfInfo(std::move(cfg)), std::make_unique<PerfLines>(store)};
+        auto const txs = payments(env, 2);
+        auto const peerA = makeBatchPeer(env);
+        auto const peerB = makeBatchPeer(env);
+        auto const from = makeBatchPeer(env);
+        auto const seq = env.current()->seq();
+        peerA->onMessage(makeWireBatch(a, 1, seq, {serialized(*txs[0])}));
+        peerB->onMessage(makeWireBatch(b, 1, seq, {serialized(*txs[0])}));
+        env.app().getJobQueue().rendezvous();
+        store->clear();
+
+        from->onMessage(txMessage(*txs[1]));
+        env.app().getJobQueue().rendezvous();
+        auto const id = txs[1]->getTransactionID();
+        BEAST_EXPECTS(
+            relaysOf(*peerA, id) + relaysOf(*peerB, id) == 1,
+            std::to_string(relaysOf(*peerA, id)) + " " + std::to_string(relaysOf(*peerB, id)));
+        BEAST_EXPECT(relaysOf(*from, id) == 0);
+        BEAST_EXPECTS(
+            store->events("modify").empty(), std::to_string(store->events("modify").size()));
+        BEAST_EXPECT(!env.current()->txExists(id));
+    }
+
+    void
+    testValidatorRefusesUnfunded()
+    {
+        testcase("A validator refuses an unfunded relayed transaction and client submit");
+        Env env{*this, batchConfig(true, {})};
+        auto const txs = payments(env, 1);
+        auto const hub = makeBatchPeer(env);
+        auto const other = makeBatchPeer(env);
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        env.memoize(carol);
+        auto const seq = env.seq(alice);
+        auto const overFee = Fee(XRP(20'000).value());
+
+        hub->onMessage(txMessage(*env.jt(pay(carol, bob, XRP(1)), Seq(1)).stx));
+        hub->onMessage(txMessage(*env.jt(pay(alice, bob, XRP(1)), Seq(seq), overFee).stx));
+        env.app().getJobQueue().rendezvous();
+        auto const poor = env.jt(pay(alice, bob, XRP(1)), Seq(seq + 1), overFee).stx;
+        BEAST_EXPECT(submit(env, *poor)[jss::engine_result] == "terINSUF_FEE_B");
+
+        env.app().getOverlay().txBatches().tick();
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECTS(
+            sentOf<protocol::TMTxBatch>(*other, protocol::mtTX_BATCH).empty(),
+            std::to_string(sentOf<protocol::TMTxBatch>(*other, protocol::mtTX_BATCH).size()));
+        BEAST_EXPECT(charged(*hub, resource::kFeeUselessData));
+    }
+
+    void
+    testBatchedNotAppliedAgain()
+    {
+        testcase("A transaction a batch delivered is not applied again from a later peer copy");
+        auto const author = makeKeys();
+        auto const store = std::make_shared<PerfLines::Store>();
+        Env env{
+            *this,
+            withPerfInfo(batchConfig(false, {author.pk})),
+            std::make_unique<PerfLines>(store)};
+        auto const txs = payments(env, 1);
+        auto const peer = makeBatchPeer(env);
+        auto const later = makeCapturePeer(env);
+        auto const id = txs[0]->getTransactionID();
+        peer->onMessage(makeWireBatch(author, 1, env.current()->seq(), {serialized(*txs[0])}));
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(env.current()->txExists(id));
+        store->clear();
+
+        later->onMessage(txMessage(*txs[0]));
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECTS(
+            store->events("modify").empty(), std::to_string(store->events("modify").size()));
+    }
+
+    void
+    testCheckModeHubSkipsBatchApply()
+    {
+        testcase("tx_relay check: a hub holds a received batch without applying it; apply applies");
+        auto const author = makeKeys();
+        auto run = [&](TxRelayMode mode) {
+            auto const store = std::make_shared<PerfLines::Store>();
+            auto cfg = batchConfig(false, {author.pk});
+            cfg->txRelayMode = mode;
+            Env env{*this, withPerfInfo(std::move(cfg)), std::make_unique<PerfLines>(store)};
+            auto const txs = payments(env, 2);
+            auto const peer = makeBatchPeer(env);
+            store->clear();
+            auto const m = makeWireBatch(
+                author, 1, env.current()->seq(), {serialized(*txs[0]), serialized(*txs[1])});
+            peer->onMessage(m);
+            env.app().getJobQueue().rendezvous();
+            BEAST_EXPECT(env.app().getOverlay().txBatches().store().held(digestOf(*m)));
+            auto const applied = std::ranges::count_if(txs, [&env](auto const& tx) {
+                return env.current()->txExists(tx->getTransactionID());
+            });
+            return std::make_pair(applied, store->events("modify").size());
+        };
+        auto const [checkApplied, checkModifies] = run(TxRelayMode::Check);
+        BEAST_EXPECTS(checkApplied == 0, std::to_string(checkApplied));
+        BEAST_EXPECTS(checkModifies == 0, std::to_string(checkModifies));
+        auto const [applyApplied, applyModifies] = run(TxRelayMode::Apply);
+        BEAST_EXPECTS(applyApplied == 2, std::to_string(applyApplied));
+        BEAST_EXPECTS(applyModifies >= 1, std::to_string(applyModifies));
+    }
+
     void
     run() override
     {
@@ -1668,6 +1811,10 @@ public:
         testLedgerSeqWindow();
         testServeFetchCap();
         testFeatureVersion();
+        testCheckModeHubRoutes();
+        testValidatorRefusesUnfunded();
+        testBatchedNotAppliedAgain();
+        testCheckModeHubSkipsBatchApply();
     }
 };
 

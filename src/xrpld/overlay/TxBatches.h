@@ -150,8 +150,9 @@ public:
     admit(std::shared_ptr<STTx const> const& tx);
 
     /**
-     * A transaction relayed by a peer to a validator on the validator path: checked once, queued
-     * for this node's next batch and relayed one by one to peers without the feature.
+     * A transaction relayed by a peer to a validator on the validator path, its signature already
+     * checked: checked once by checkWithoutApply, queued for this node's next batch and relayed one
+     * by one to peers without the feature.
      *
      * @return false when it fails the check and is dropped
      */
@@ -159,24 +160,12 @@ public:
     acceptRelayed(std::shared_ptr<STTx const> const& tx);
 
     /**
-     * The check a validator on the validator path runs for a client submit, against its last
-     * closed ledger: preflight, an account that exists, a sequence not already used, a fee of at
-     * least the base fee and a LastLedgerSequence not passed.
+     * The check a validator on the validator path runs for a client submit: checkWithoutApply.
      *
      * @return terQUEUED when the transaction may be batched, else the result that refuses it
      */
     TER
     checkSubmit(std::shared_ptr<STTx const> const& tx);
-
-    /**
-     * The checks a batch receiver runs once per transaction: signature (cached in HashRouter) and
-     * preflight.
-     *
-     * @return false when the signature is bad; `excluded` is set when the transaction passes the
-     *         signature check and fails preflight
-     */
-    bool
-    check(std::shared_ptr<STTx const> const& tx, bool& excluded);
 
     /**
      * Seal the queued transactions, then ask for certified batches this node lacks.

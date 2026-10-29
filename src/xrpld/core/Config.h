@@ -99,6 +99,14 @@ struct FeeSetup
 // The most transactions one TMTxBatch may carry.
 inline constexpr std::size_t kTxBatchMaxTxs = 2000;
 
+// [tx_relay] mode: how a node that is not a batch author handles a peer transaction.
+enum class TxRelayMode : std::uint8_t {
+    // Apply it to the open ledger and relay it if it applied or queued, as a stock server does.
+    Apply,
+    // Relay it after checkWithoutApply passes, without applying it to the open ledger.
+    Check,
+};
+
 // The most threads [parallel_apply] workers may name.
 inline constexpr unsigned kParallelApplyMaxWorkers = 1024;
 
@@ -322,6 +330,9 @@ public:
     std::size_t txBatchSealTxs = 2000;
     // Validator acknowledgements that certify a batch; 0 takes n - q + 1 from the UNL
     std::size_t txBatchCertifyAcks = 0;
+
+    // [tx_relay] mode
+    TxRelayMode txRelayMode = TxRelayMode::Apply;
 
     // [consensus] fast_rounds: the consensus timing changes of ConsensusParms::fastRounds
     bool consensusFastRounds = false;

@@ -1,5 +1,6 @@
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
+#include <test/jtx/PerfLines.h>
 #include <test/jtx/amount.h>
 #include <test/jtx/envconfig.h>
 #include <test/jtx/fee.h>
@@ -41,9 +42,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -51,81 +50,9 @@
 
 namespace xrpl::test {
 
-/**
- * Logs that keep every line written to the "Perf" partition and drop the rest.
- */
-class PerfLines : public Logs
-{
-public:
-    struct Store
-    {
-        std::mutex mutex;
-        std::vector<std::string> lines;
-    };
-
-private:
-    std::shared_ptr<Store> store_;
-
-    class PerfSink : public beast::Journal::Sink
-    {
-        std::shared_ptr<Store> store_;
-
-    public:
-        PerfSink(beast::Severity threshold, std::shared_ptr<Store> store)
-            : beast::Journal::Sink(threshold, false), store_(std::move(store))
-        {
-        }
-
-        void
-        write(beast::Severity, std::string const& text) override
-        {
-            std::scoped_lock const lock(store_->mutex);
-            store_->lines.push_back(text);
-        }
-
-        void
-        writeAlways(beast::Severity level, std::string const& text) override
-        {
-            write(level, text);
-        }
-    };
-
-    class NullSink : public beast::Journal::Sink
-    {
-    public:
-        explicit NullSink(beast::Severity threshold) : beast::Journal::Sink(threshold, false)
-        {
-        }
-
-        void
-        write(beast::Severity, std::string const&) override
-        {
-        }
-
-        void
-        writeAlways(beast::Severity, std::string const&) override
-        {
-        }
-    };
-
-public:
-    explicit PerfLines(std::shared_ptr<Store> store)
-        : Logs(beast::Severity::Error), store_(std::move(store))
-    {
-    }
-
-    std::unique_ptr<beast::Journal::Sink>
-    makeSink(std::string const& partition, beast::Severity threshold) override
-    {
-        if (boost::iequals(partition, "Perf"))
-            return std::make_unique<PerfSink>(threshold, store_);
-        return std::make_unique<NullSink>(threshold);
-    }
-};
-
 class PerfJournal_test : public beast::unit_test::Suite
 {
-    using Fields = std::map<std::string, std::string>;
+    using Fields = PerfLines::Fields;
 
     std::shared_ptr<PerfLines::Store> store_;
 
@@ -134,45 +61,21 @@ class PerfJournal_test : public beast::unit_test::Suite
     makeEnv(std::unique_ptr<Config> cfg = jtx::envconfig())
     {
         store_ = std::make_shared<PerfLines::Store>();
-        cfg->section(Sections::kRpcStartup)
-            .append(R"({ "command": "log_level", "partition": "Perf", "severity": "info" })");
         return std::make_unique<jtx::Env>(
-            *this, std::move(cfg), std::make_unique<PerfLines>(store_));
+            *this, withPerfInfo(std::move(cfg)), std::make_unique<PerfLines>(store_));
     }
 
     void
     clearLines()
     {
-        std::scoped_lock const lock(store_->mutex);
-        store_->lines.clear();
+        store_->clear();
     }
 
     // Field maps of every captured line whose first token is `event`.
     std::vector<Fields>
     events(std::string const& event)
     {
-        std::vector<std::string> lines;
-        {
-            std::scoped_lock const lock(store_->mutex);
-            lines = store_->lines;
-        }
-        std::vector<Fields> out;
-        for (auto const& line : lines)
-        {
-            std::istringstream in(line);
-            std::string token;
-            if (!(in >> token) || token != event)
-                continue;
-            Fields f;
-            while (in >> token)
-            {
-                auto const eq = token.find('=');
-                if (eq != std::string::npos)
-                    f[token.substr(0, eq)] = token.substr(eq + 1);
-            }
-            out.push_back(std::move(f));
-        }
-        return out;
+        return store_->events(event);
     }
 
     // True when every key is present with an unsigned decimal value.

@@ -1,7 +1,10 @@
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
+#include <test/jtx/PerfLines.h>
 #include <test/jtx/amount.h>
 #include <test/jtx/envconfig.h>
+#include <test/jtx/fee.h>
+#include <test/jtx/last_ledger_sequence.h>
 #include <test/jtx/noop.h>
 #include <test/jtx/pay.h>
 #include <test/jtx/seq.h>
@@ -340,6 +343,140 @@ class TMTransaction_test : public beast::unit_test::Suite
             BEAST_EXPECT(sent.front().firstseen() == txSeenMs(t0));
     }
 
+    // A hub on [tx_relay] `mode`, funded alice and bob, whose Perf lines land in `store`.
+    std::unique_ptr<Env>
+    makeHub(TxRelayMode mode, std::shared_ptr<PerfLines::Store> const& store)
+    {
+        auto cfg = envconfig();
+        cfg->txRelayMode = mode;
+        auto env = std::make_unique<Env>(
+            *this, withPerfInfo(std::move(cfg)), std::make_unique<PerfLines>(store));
+        env->fund(XRP(10'000), Account{"alice"}, Account{"bob"});
+        env->close();
+        env->app().getJobQueue().rendezvous();
+        store->clear();
+        return env;
+    }
+
+    // `from` sends `stx` as a peer TMTransaction; returns once every job it started has run.
+    static void
+    sendFrom(Env& env, CapturePeer& from, STTx const& stx)
+    {
+        Serializer s;
+        stx.add(s);
+        auto msg = std::make_shared<protocol::TMTransaction>();
+        msg->set_status(protocol::tsNEW);
+        msg->set_rawtransaction(s.data(), s.size());
+        from.onMessage(msg);
+        env.app().getJobQueue().rendezvous();
+    }
+
+    void
+    testCheckModeRelaysWithoutApply()
+    {
+        testcase("tx_relay check: a hub relays a valid peer transaction without applying it");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store);
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        auto const from = makeCapturePeer(*env);
+        auto const other = makeCapturePeer(*env);
+        auto const stx = env->jt(pay(alice, bob, XRP(1))).stx;
+        auto const id = stx->getTransactionID();
+
+        sendFrom(*env, *from, *stx);
+        auto const relays = relaysOf(*other, id);
+        if (BEAST_EXPECT(relays.size() == 1))
+            BEAST_EXPECT(relays.front().deferred());
+        BEAST_EXPECT(relaysOf(*from, id).empty());
+        BEAST_EXPECTS(
+            store->events("modify").empty(), std::to_string(store->events("modify").size()));
+        BEAST_EXPECT(!env->current()->txExists(id));
+    }
+
+    void
+    testCheckModeRefuses()
+    {
+        testcase("tx_relay check: a hub refuses a failing peer transaction without applying it");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store);
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        env->memoize(carol);
+        auto const from = makeCapturePeer(*env);
+        auto const other = makeCapturePeer(*env);
+        auto const seq = env->seq(alice);
+        auto const closedSeq = env->closed()->seq();
+
+        std::vector<std::pair<std::string, std::shared_ptr<STTx const>>> const cases{
+            {"no account", env->jt(pay(carol, bob, XRP(1)), Seq(1)).stx},
+            {"balance below fee", env->jt(pay(alice, bob, XRP(1)), Fee(XRP(20'000).value())).stx},
+            {"past sequence", env->jt(pay(alice, bob, XRP(1)), Seq(seq - 1)).stx},
+            {"11 ahead", env->jt(pay(alice, bob, XRP(1)), Seq(seq + 11)).stx},
+            {"expired", env->jt(pay(alice, bob, XRP(1)), LastLedgerSeq(closedSeq)).stx},
+        };
+        for (auto const& [name, stx] : cases)
+        {
+            auto const id = stx->getTransactionID();
+            sendFrom(*env, *from, *stx);
+            BEAST_EXPECTS(relaysOf(*other, id).empty(), name);
+            BEAST_EXPECTS(!env->current()->txExists(id), name);
+        }
+        BEAST_EXPECTS(
+            store->events("modify").empty(), std::to_string(store->events("modify").size()));
+    }
+
+    void
+    testCheckModeRelaysAhead()
+    {
+        testcase("tx_relay check: a hub relays a sequence 1 to 10 ahead");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store);
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        auto const from = makeCapturePeer(*env);
+        auto const other = makeCapturePeer(*env);
+        auto const seq = env->seq(alice);
+        for (std::uint32_t const ahead : {1u, 10u})
+        {
+            auto const stx = env->jt(pay(alice, bob, XRP(1)), Seq(seq + ahead)).stx;
+            sendFrom(*env, *from, *stx);
+            BEAST_EXPECTS(
+                relaysOf(*other, stx->getTransactionID()).size() == 1, std::to_string(ahead));
+        }
+        BEAST_EXPECT(store->events("modify").empty());
+    }
+
+    void
+    testApplyModeIsStock()
+    {
+        testcase("tx_relay apply: a hub applies a peer transaction and relays it only if applied");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Apply, store);
+        BEAST_EXPECT(Config{}.txRelayMode == TxRelayMode::Apply);
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        auto const from = makeCapturePeer(*env);
+        auto const other = makeCapturePeer(*env);
+        auto const seq = env->seq(alice);
+
+        auto const valid = env->jt(pay(alice, bob, XRP(1))).stx;
+        sendFrom(*env, *from, *valid);
+        BEAST_EXPECT(env->current()->txExists(valid->getTransactionID()));
+        auto const relays = relaysOf(*other, valid->getTransactionID());
+        if (BEAST_EXPECT(relays.size() == 1))
+            BEAST_EXPECT(!relays.front().deferred());
+        BEAST_EXPECT(store->events("modify").size() == 1);
+
+        // A sequence ahead of the open ledger's is tried there, held and not relayed.
+        auto const ahead = env->jt(pay(alice, bob, XRP(1)), Seq(seq + 2)).stx;
+        sendFrom(*env, *from, *ahead);
+        BEAST_EXPECT(!env->current()->txExists(ahead->getTransactionID()));
+        BEAST_EXPECT(relaysOf(*other, ahead->getTransactionID()).empty());
+        BEAST_EXPECT(store->events("modify").size() == 2);
+    }
+
     void
     run() override
     {
@@ -351,6 +488,10 @@ class TMTransaction_test : public beast::unit_test::Suite
         testQueuedRelayedDeferred();
         testRelayInSequenceOrder();
         testRequestedTransactionCarriesFirstSeen();
+        testCheckModeRelaysWithoutApply();
+        testCheckModeRefuses();
+        testCheckModeRelaysAhead();
+        testApplyModeIsStock();
     }
 };
 
