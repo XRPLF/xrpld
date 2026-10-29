@@ -150,19 +150,22 @@ public:
     admit(std::shared_ptr<STTx const> const& tx);
 
     /**
-     * A transaction relayed by a peer to a validator on the validator path, its signature already
-     * checked: checked once by checkWithoutApply, queued for this node's next batch and relayed one
-     * by one to peers without the feature.
+     * A transaction relayed by peer `from` to a validator on the validator path, its signature
+     * already checked: checked once by checkWithoutApply and the overlay's SeqRelayTracker, queued
+     * for this node's next batch and relayed one by one to peers without the feature.
      *
-     * @return false when it fails the check and is dropped
+     * @return the charge for `from` when the transaction is dropped and charged
      */
-    bool
-    acceptRelayed(std::shared_ptr<STTx const> const& tx);
+    std::optional<resource::Charge>
+    acceptRelayed(std::shared_ptr<STTx const> const& tx, Peer::ID from);
 
     /**
-     * The check a validator on the validator path runs for a client submit: checkWithoutApply.
+     * The check a validator on the validator path runs for a client submit: checkWithoutApply,
+     * then the overlay's SeqRelayTracker.
      *
-     * @return terQUEUED when the transaction may be batched, else the result that refuses it
+     * @return terQUEUED when the transaction may be batched, telCAN_NOT_QUEUE_FEE when another
+     *         transaction holds its sequence at too close a fee level, else the result that
+     *         refuses it
      */
     TER
     checkSubmit(std::shared_ptr<STTx const> const& tx);

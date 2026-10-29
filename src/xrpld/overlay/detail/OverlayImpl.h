@@ -6,6 +6,7 @@
 #include <xrpld/overlay/Overlay.h>
 #include <xrpld/overlay/Peer.h>
 #include <xrpld/overlay/PeerTxStats.h>
+#include <xrpld/overlay/SeqRelayTracker.h>
 #include <xrpld/overlay/Slot.h>
 #include <xrpld/overlay/TxBatches.h>
 #include <xrpld/overlay/detail/Handshake.h>
@@ -133,6 +134,7 @@ private:
     std::atomic<uint64_t> peerDisconnectsCharges_{0};
     PeerTxStats peerTxStats_;
     std::shared_ptr<TxBatches> txBatches_;
+    SeqRelayTracker seqRelay_;
     // Active peers that negotiated transaction batches; guarded by mutex_.
     std::set<Peer::ID> txBatchPeerIds_;
 
@@ -367,6 +369,12 @@ public:
     txBatches() override
     {
         return *txBatches_;
+    }
+
+    SeqRelayTracker&
+    seqRelay() override
+    {
+        return seqRelay_;
     }
 
     PeerTxStats&

@@ -1,5 +1,6 @@
 #include <xrpld/overlay/detail/OverlayImpl.h>
 
+#include <xrpld/app/misc/TxQ.h>
 #include <xrpld/app/misc/ValidatorList.h>
 #include <xrpld/app/misc/ValidatorSite.h>
 #include <xrpld/overlay/Cluster.h>
@@ -195,6 +196,7 @@ OverlayImpl::OverlayImpl(
               collector))
     , resolver_(resolver)
     , nextId_(1)
+    , seqRelay_(setupTxQ(app.config()).retrySequencePercent)
     , slots_(app, *this, app.config())
     , stats_(
           [this] { collectMetrics(); },

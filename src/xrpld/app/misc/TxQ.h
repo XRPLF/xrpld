@@ -1095,6 +1095,19 @@ private:
 };
 
 /**
+ * Compute the fee level that a transaction pays.
+ * @return The fee level paid, or the error reported by `calculateBaseFee`.
+ */
+std::expected<FeeLevel64, TER>
+getFeeLevelPaid(ReadView const& view, STTx const& tx);
+
+/**
+ * @return `level` raised by `increasePercent` percent, capped at the largest fee level
+ */
+FeeLevel64
+increaseFeeLevel(FeeLevel64 level, std::uint32_t increasePercent);
+
+/**
  * Build a @ref TxQ::Setup object from application configuration.
  */
 TxQ::Setup

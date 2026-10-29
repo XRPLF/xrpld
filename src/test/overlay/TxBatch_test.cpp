@@ -16,6 +16,7 @@
 #include <xrpld/overlay/Compression.h>
 #include <xrpld/overlay/Overlay.h>
 #include <xrpld/overlay/Peer.h>
+#include <xrpld/overlay/SeqRelayTracker.h>
 #include <xrpld/overlay/TxBatchStore.h>
 #include <xrpld/overlay/TxBatches.h>
 #include <xrpld/overlay/detail/Handshake.h>
@@ -41,6 +42,7 @@
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/SecretKey.h>
+#include <xrpl/protocol/SeqProxy.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TxFormats.h>
 #include <xrpl/protocol/digest.h>
@@ -1774,6 +1776,106 @@ public:
         BEAST_EXPECTS(applyModifies >= 1, std::to_string(applyModifies));
     }
 
+    // alice pays bob `amount` drops at Sequence `seq`, paying `fee` drops.
+    static std::shared_ptr<STTx const>
+    payAt(Env& env, std::uint32_t seq, std::uint64_t fee, std::int64_t amount)
+    {
+        return env.jt(pay(Account{"alice"}, Account{"bob"}, drops(amount)), Seq(seq), Fee(fee)).stx;
+    }
+
+    // The transactions of every sealed batch `peer` was sent, in order.
+    static std::vector<std::string>
+    batchedTo(CapturePeer const& peer)
+    {
+        std::vector<std::string> out;
+        for (auto const& b : sentOf<protocol::TMTxBatch>(peer, protocol::mtTX_BATCH))
+        {
+            for (auto const& raw : b.transactions())
+                out.push_back(raw);
+        }
+        return out;
+    }
+
+    void
+    testValidatorSeqBoundRelayed()
+    {
+        testcase("A validator admits one relayed transaction per sequence at no higher fee");
+        Env env{*this, batchConfig(true, {})};
+        payments(env, 0);
+        auto const hub = makeBatchPeer(env);
+        auto const second = makeBatchPeer(env);
+        auto const other = makeBatchPeer(env);
+        auto const seq = env.seq(Account{"alice"});
+        auto const first = payAt(env, seq, 40, 1);
+        for (auto const& [peer, stx] :
+             {std::pair{hub, first},
+              std::pair{hub, payAt(env, seq, 40, 2)},
+              std::pair{second, payAt(env, seq, 30, 3)}})
+        {
+            peer->onMessage(txMessage(*stx));
+            env.app().getJobQueue().rendezvous();
+        }
+        env.app().getOverlay().txBatches().tick();
+        env.app().getJobQueue().rendezvous();
+        auto const batched = batchedTo(*other);
+        BEAST_EXPECTS(batched.size() == 1, std::to_string(batched.size()));
+        BEAST_EXPECT(batched == std::vector<std::string>{serialized(*first)});
+    }
+
+    void
+    testValidatorSeqBoundSubmit()
+    {
+        testcase(
+            "A validator admits a client submit for a taken sequence only above 25% over its fee");
+        Env env{*this, batchConfig(true, {})};
+        payments(env, 0);
+        auto const peer = makeBatchPeer(env);
+        auto const seq = env.seq(Account{"alice"});
+        auto const first = payAt(env, seq, 40, 1);
+        auto const raised = payAt(env, seq, 51, 4);
+        auto const result = [&env](STTx const& stx) {
+            return submit(env, stx)[jss::engine_result].asString();
+        };
+
+        BEAST_EXPECT(result(*first) == "terQUEUED");
+        BEAST_EXPECT(result(*payAt(env, seq, 40, 2)) == "telCAN_NOT_QUEUE_FEE");
+        BEAST_EXPECT(result(*payAt(env, seq, 30, 3)) == "telCAN_NOT_QUEUE_FEE");
+        BEAST_EXPECT(result(*payAt(env, seq, 50, 6)) == "telCAN_NOT_QUEUE_FEE");
+        BEAST_EXPECT(result(*raised) == "terQUEUED");
+        BEAST_EXPECT(result(*payAt(env, seq, 56, 5)) == "telCAN_NOT_QUEUE_FEE");
+        BEAST_EXPECT(
+            env.app().getOverlay().seqRelay().recorded(
+                Account{"alice"}.id(), SeqProxy::rawSequence(seq)) == raised->getTransactionID());
+
+        env.app().getOverlay().txBatches().tick();
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(
+            batchedTo(*peer) ==
+            std::vector<std::string>({serialized(*first), serialized(*raised)}));
+    }
+
+    void
+    testValidatorSeqBoundCharges()
+    {
+        testcase("A validator charges a peer from its second refused transaction for a sequence");
+        Env env{*this, batchConfig(true, {})};
+        payments(env, 0);
+        auto const hub = makeBatchPeer(env);
+        auto const seq = env.seq(Account{"alice"});
+        auto const useless = [&hub] {
+            return std::ranges::count(hub->charges(), resource::kFeeUselessData);
+        };
+        for (auto const& [fee, amount] : {std::pair<std::uint64_t, std::int64_t>{40, 1}, {40, 2}})
+        {
+            hub->onMessage(txMessage(*payAt(env, seq, fee, amount)));
+            env.app().getJobQueue().rendezvous();
+        }
+        BEAST_EXPECTS(useless() == 0, std::to_string(useless()));
+        hub->onMessage(txMessage(*payAt(env, seq, 30, 3)));
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECTS(useless() == 1, std::to_string(useless()));
+    }
+
     void
     run() override
     {
@@ -1815,6 +1917,9 @@ public:
         testValidatorRefusesUnfunded();
         testBatchedNotAppliedAgain();
         testCheckModeHubSkipsBatchApply();
+        testValidatorSeqBoundRelayed();
+        testValidatorSeqBoundSubmit();
+        testValidatorSeqBoundCharges();
     }
 };
 

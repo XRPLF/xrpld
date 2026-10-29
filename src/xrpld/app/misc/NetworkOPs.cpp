@@ -25,6 +25,7 @@
 #include <xrpld/overlay/Cluster.h>
 #include <xrpld/overlay/ClusterNode.h>
 #include <xrpld/overlay/Overlay.h>
+#include <xrpld/overlay/SeqRelayTracker.h>
 #include <xrpld/overlay/TxBatches.h>
 #include <xrpld/overlay/predicates.h>
 #include <xrpld/rpc/BookChanges.h>
@@ -3732,6 +3733,8 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
     // together.
     publishLedgerStreams(lpAccepted);
     kickoffAccountHistory(lpAccepted);
+    // Ages out the same-sequence records of the paths that check without applying.
+    registry_.get().getOverlay().seqRelay().onLedger(lpAccepted->header().seq);
 
     if (!txListeners && !trace)
         return;

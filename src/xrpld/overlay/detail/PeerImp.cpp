@@ -17,6 +17,7 @@
 #include <xrpld/overlay/Peer.h>
 #include <xrpld/overlay/PeerTxStats.h>
 #include <xrpld/overlay/ReduceRelayCommon.h>
+#include <xrpld/overlay/SeqRelayTracker.h>
 #include <xrpld/overlay/TxBatches.h>
 #include <xrpld/overlay/detail/Handshake.h>
 #include <xrpld/overlay/detail/OverlayImpl.h>
@@ -3266,8 +3267,8 @@ PeerImp::checkTransaction(
         {
             auto const processStart = PeerTxStats::Clock::now();
             stats.add(Check::Local, PeerTxStats::nanos(processStart - start) - sigNs);
-            if (!batches.acceptRelayed(stx))
-                charge(resource::kFeeUselessData, "tx fails batch check");
+            if (auto const fee = batches.acceptRelayed(stx, id_))
+                charge(*fee, "tx fails batch check");
             stats.addSince(Check::Process, processStart);
             return;
         }
@@ -3278,13 +3279,23 @@ PeerImp::checkTransaction(
             auto const processStart = PeerTxStats::Clock::now();
             stats.add(Check::Local, PeerTxStats::nanos(processStart - start) - sigNs);
             auto const& id = stx->getTransactionID();
-            auto const ter = checkWithoutApply(app_, *stx, pJournal_);
-            if (!isTesSuccess(ter))
+            auto const checked = checkWithoutApply(app_, *stx, pJournal_);
+            if (!checked)
             {
-                JLOG(pJournal_.debug()) << "Not relaying " << id << ": " << transToken(ter);
+                JLOG(pJournal_.debug())
+                    << "Not relaying " << id << ": " << transToken(checked.error());
                 // Marked bad as NetworkOPs::apply marks a malformed transaction.
-                if (isTemMalformed(ter))
+                if (isTemMalformed(checked.error()))
                     app_.getHashRouter().setFlags(id, HashRouterFlags::BAD);
+            }
+            else if (
+                auto const verdict = overlay_.seqRelay().admit(
+                    stx->getAccountID(sfAccount), stx->getSeqProxy(), id, *checked, id_);
+                verdict != SeqRelayTracker::Verdict::Pass)
+            {
+                JLOG(pJournal_.debug()) << "Not relaying " << id << ": its sequence is taken";
+                if (verdict == SeqRelayTracker::Verdict::Charge)
+                    charge(resource::kFeeUselessData, "tx sequence taken");
             }
             else if (auto toSkip = app_.getHashRouter().shouldRelay(id))
             {

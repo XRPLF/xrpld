@@ -8,12 +8,17 @@
 #include <test/jtx/noop.h>
 #include <test/jtx/pay.h>
 #include <test/jtx/seq.h>
+#include <test/jtx/ticket.h>
 #include <test/overlay/CapturePeer.h>
 
 #include <xrpld/app/consensus/RCLConsensus.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/Transaction.h>
 #include <xrpld/core/Config.h>
+#include <xrpld/overlay/CheckWithoutApply.h>
+#include <xrpld/overlay/Overlay.h>
+#include <xrpld/overlay/Peer.h>
+#include <xrpld/overlay/SeqRelayTracker.h>
 #include <xrpld/overlay/detail/Handshake.h>
 
 #include <xrpl/basics/Slice.h>
@@ -23,8 +28,11 @@
 #include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/SeqProxy.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TER.h>
+#include <xrpl/protocol/Units.h>
 #include <xrpl/resource/Fees.h>
 #include <xrpl/server/NetworkOPs.h>
 #include <xrpl/shamap/SHAMap.h>
@@ -34,6 +42,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -477,6 +486,250 @@ class TMTransaction_test : public beast::unit_test::Suite
         BEAST_EXPECT(store->events("modify").size() == 2);
     }
 
+    // alice pays bob `amount` drops at Sequence `seq`, paying `fee` drops.
+    static std::shared_ptr<STTx const>
+    payAt(Env& env, std::uint32_t seq, std::uint64_t fee, std::int64_t amount = 1)
+    {
+        return env.jt(pay(Account{"alice"}, Account{"bob"}, drops(amount)), Seq(seq), Fee(fee)).stx;
+    }
+
+    // True when `peer` was charged kFeeUselessData.
+    static bool
+    chargedUseless(CapturePeer const& peer)
+    {
+        return std::ranges::any_of(
+            peer.charges(), [](auto const& c) { return c == resource::kFeeUselessData; });
+    }
+
+    void
+    testSeqBoundRefusesSameSequence()
+    {
+        testcase(
+            "tx_relay check: a hub refuses a second transaction for a sequence at no higher fee");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store);
+        auto const from = makeCapturePeer(*env);
+        auto const second = makeCapturePeer(*env);
+        auto const other = makeCapturePeer(*env);
+        auto const seq = env->seq(Account{"alice"});
+        auto const first = payAt(*env, seq, 40, 1);
+        auto const equal = payAt(*env, seq, 40, 2);
+        auto const lower = payAt(*env, seq, 30, 3);
+
+        sendFrom(*env, *from, *first);
+        BEAST_EXPECT(relaysOf(*other, first->getTransactionID()).size() == 1);
+        sendFrom(*env, *from, *equal);
+        BEAST_EXPECT(relaysOf(*other, equal->getTransactionID()).empty());
+        sendFrom(*env, *second, *lower);
+        BEAST_EXPECT(relaysOf(*other, lower->getTransactionID()).empty());
+        BEAST_EXPECT(
+            env->app().getOverlay().seqRelay().recorded(
+                Account{"alice"}.id(), SeqProxy::rawSequence(seq)) == first->getTransactionID());
+    }
+
+    void
+    testSeqBoundReplaces()
+    {
+        testcase("tx_relay check: a hub relays a replacement only above 25% over the fee level");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store);
+        auto const from = makeCapturePeer(*env);
+        auto const other = makeCapturePeer(*env);
+        auto const seq = env->seq(Account{"alice"});
+        auto const first = payAt(*env, seq, 40, 1);
+        auto const exact = payAt(*env, seq, 50, 2);
+        auto const raised = payAt(*env, seq, 51, 3);
+        auto const third = payAt(*env, seq, 56, 4);
+        auto const& tracker = env->app().getOverlay().seqRelay();
+        auto const key = SeqProxy::rawSequence(seq);
+
+        sendFrom(*env, *from, *first);
+        sendFrom(*env, *from, *exact);
+        BEAST_EXPECT(relaysOf(*other, exact->getTransactionID()).empty());
+        BEAST_EXPECT(tracker.recorded(Account{"alice"}.id(), key) == first->getTransactionID());
+        sendFrom(*env, *from, *raised);
+        BEAST_EXPECT(relaysOf(*other, raised->getTransactionID()).size() == 1);
+        BEAST_EXPECT(tracker.recorded(Account{"alice"}.id(), key) == raised->getTransactionID());
+        sendFrom(*env, *from, *third);
+        BEAST_EXPECT(relaysOf(*other, third->getTransactionID()).empty());
+        BEAST_EXPECT(tracker.recorded(Account{"alice"}.id(), key) == raised->getTransactionID());
+    }
+
+    void
+    testSeqBoundExpires()
+    {
+        testcase(
+            "tx_relay check: a sequence record clears once the closed ledger passes it or 8 "
+            "ledgers on");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store);
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        auto const from = makeCapturePeer(*env);
+        auto const& tracker = env->app().getOverlay().seqRelay();
+        auto const seq = env->seq(alice);
+        auto const bobSeq = env->seq(bob);
+        auto const first = payAt(*env, seq, 40);
+        auto const bobs = env->jt(pay(bob, alice, drops(1)), Seq(bobSeq), Fee(40)).stx;
+        sendFrom(*env, *from, *first);
+        sendFrom(*env, *from, *bobs);
+        BEAST_EXPECT(tracker.recorded(alice.id(), SeqProxy::rawSequence(seq)).has_value());
+
+        // The closed ledger takes alice's sequence; her next transaction finds the record gone.
+        (*env)(noop(alice), Seq(seq));
+        env->close();
+        env->app().getJobQueue().rendezvous();
+        sendFrom(*env, *from, *payAt(*env, seq + 1, 40));
+        BEAST_EXPECT(!tracker.recorded(alice.id(), SeqProxy::rawSequence(seq)));
+        BEAST_EXPECT(tracker.size(alice.id()) == 1);
+
+        // bob's record is held for 8 ledgers after the one it was recorded in.
+        for (int i = 0; i < 6; ++i)
+            env->close();
+        env->app().getJobQueue().rendezvous();
+        BEAST_EXPECT(tracker.recorded(bob.id(), SeqProxy::rawSequence(bobSeq)).has_value());
+        env->close();
+        env->app().getJobQueue().rendezvous();
+        BEAST_EXPECT(!tracker.recorded(bob.id(), SeqProxy::rawSequence(bobSeq)));
+    }
+
+    void
+    testSeqBoundPerAccount()
+    {
+        testcase("tx_relay check: a flood of tickets keeps every ticket's record");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store);
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        auto const from = makeCapturePeer(*env);
+        auto const other = makeCapturePeer(*env);
+        auto const& tracker = env->app().getOverlay().seqRelay();
+        std::uint32_t const firstTicket = env->seq(alice) + 1;
+        std::uint32_t const tickets = 13;
+        (*env)(ticket::create(alice, tickets));
+        env->close();
+        env->app().getJobQueue().rendezvous();
+
+        auto const ticketPay = [&](std::uint32_t t, std::int64_t amount) {
+            return env->jt(pay(alice, bob, drops(amount)), ticket::Use(t), Fee(40)).stx;
+        };
+        auto const firstPay = ticketPay(firstTicket, 1);
+        for (std::uint32_t t = firstTicket; t < firstTicket + tickets; ++t)
+        {
+            auto const stx = t == firstTicket ? firstPay : ticketPay(t, 1);
+            sendFrom(*env, *from, *stx);
+            BEAST_EXPECT(relaysOf(*other, stx->getTransactionID()).size() == 1);
+        }
+        BEAST_EXPECTS(
+            tracker.size(alice.id()) == tickets, std::to_string(tracker.size(alice.id())));
+        for (std::uint32_t t = firstTicket; t < firstTicket + tickets; ++t)
+        {
+            BEAST_EXPECTS(
+                tracker.recorded(alice.id(), SeqProxy::rawTicket(t)).has_value(),
+                std::to_string(t - firstTicket));
+        }
+
+        // A second transaction for the first ticket still meets its record.
+        auto const again = ticketPay(firstTicket, 2);
+        sendFrom(*env, *from, *again);
+        BEAST_EXPECT(relaysOf(*other, again->getTransactionID()).empty());
+        BEAST_EXPECT(
+            tracker.recorded(alice.id(), SeqProxy::rawTicket(firstTicket)) ==
+            firstPay->getTransactionID());
+    }
+
+    void
+    testSeqBoundTotal()
+    {
+        testcase("SeqRelayTracker holds at most its bound in all, least recently recorded out");
+        SeqRelayTracker tracker{25, 4};
+        CheckedTx const checked{.feeLevel = FeeLevel64{256}, .accountSeq = 1};
+        std::vector<AccountID> accounts;
+        accounts.reserve(6);
+        for (int i = 0; i < 6; ++i)
+            accounts.push_back(Account{"flood" + std::to_string(i)}.id());
+        auto const key = SeqProxy::rawSequence(1);
+        auto record = [&](std::size_t i, std::uint64_t id, FeeLevel64 level) {
+            return tracker.admit(
+                accounts[i],
+                key,
+                uint256{id},
+                CheckedTx{.feeLevel = level, .accountSeq = checked.accountSeq},
+                std::nullopt);
+        };
+        for (std::size_t i = 0; i < 4; ++i)
+            BEAST_EXPECT(record(i, i + 1, checked.feeLevel) == SeqRelayTracker::Verdict::Pass);
+        BEAST_EXPECT(tracker.size() == 4);
+
+        // A replacement counts as recorded now, so account 0 outlives account 1.
+        BEAST_EXPECT(record(0, 100, FeeLevel64{321}) == SeqRelayTracker::Verdict::Pass);
+        BEAST_EXPECT(record(4, 5, checked.feeLevel) == SeqRelayTracker::Verdict::Pass);
+        BEAST_EXPECT(record(5, 6, checked.feeLevel) == SeqRelayTracker::Verdict::Pass);
+        BEAST_EXPECTS(tracker.size() == 4, std::to_string(tracker.size()));
+        BEAST_EXPECT(!tracker.recorded(accounts[1], key));
+        BEAST_EXPECT(!tracker.recorded(accounts[2], key));
+        BEAST_EXPECT(tracker.recorded(accounts[0], key) == uint256{std::uint64_t{100}});
+        BEAST_EXPECT(tracker.recorded(accounts[3], key) == uint256{std::uint64_t{4}});
+        BEAST_EXPECT(tracker.recorded(accounts[5], key) == uint256{std::uint64_t{6}});
+    }
+
+    void
+    testSeqBoundRefusedPeers()
+    {
+        testcase("SeqRelayTracker charges a 17th peer's first refusal; client refusals uncounted");
+        SeqRelayTracker tracker{25};
+        auto const account = Account{"alice"}.id();
+        auto const key = SeqProxy::rawSequence(1);
+        CheckedTx const checked{.feeLevel = FeeLevel64{256}, .accountSeq = 1};
+        auto const admit = [&](std::uint64_t id, std::optional<Peer::ID> from) {
+            return tracker.admit(account, key, uint256{id}, checked, from);
+        };
+        BEAST_EXPECT(admit(1, std::nullopt) == SeqRelayTracker::Verdict::Pass);
+        BEAST_EXPECT(admit(2, std::nullopt) == SeqRelayTracker::Verdict::Refuse);
+        for (Peer::ID peer = 1; peer <= SeqRelayTracker::kMaxRefusedPeers; ++peer)
+        {
+            BEAST_EXPECTS(
+                admit(100 + peer, peer) == SeqRelayTracker::Verdict::Refuse, std::to_string(peer));
+        }
+        BEAST_EXPECT(admit(3, std::nullopt) == SeqRelayTracker::Verdict::Refuse);
+        BEAST_EXPECT(
+            admit(200, SeqRelayTracker::kMaxRefusedPeers + 1) == SeqRelayTracker::Verdict::Charge);
+    }
+
+    void
+    testSeqBoundCharges()
+    {
+        testcase("tx_relay check: a peer is charged from its second refused transaction for a key");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store);
+        auto const from = makeCapturePeer(*env);
+        auto const second = makeCapturePeer(*env);
+        auto const seq = env->seq(Account{"alice"});
+
+        sendFrom(*env, *from, *payAt(*env, seq, 40, 1));
+        sendFrom(*env, *from, *payAt(*env, seq, 40, 2));
+        BEAST_EXPECT(!chargedUseless(*from));
+        sendFrom(*env, *from, *payAt(*env, seq, 30, 3));
+        BEAST_EXPECT(chargedUseless(*from));
+        sendFrom(*env, *second, *payAt(*env, seq, 35, 4));
+        BEAST_EXPECT(!chargedUseless(*second));
+    }
+
+    void
+    testSeqBoundApplyMode()
+    {
+        testcase("tx_relay apply: a hub keeps no sequence records");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Apply, store);
+        auto const from = makeCapturePeer(*env);
+        auto const other = makeCapturePeer(*env);
+        auto const first = payAt(*env, env->seq(Account{"alice"}), 40);
+        sendFrom(*env, *from, *first);
+        BEAST_EXPECT(env->current()->txExists(first->getTransactionID()));
+        BEAST_EXPECT(relaysOf(*other, first->getTransactionID()).size() == 1);
+        BEAST_EXPECT(env->app().getOverlay().seqRelay().size() == 0);
+    }
+
     void
     run() override
     {
@@ -492,6 +745,14 @@ class TMTransaction_test : public beast::unit_test::Suite
         testCheckModeRefuses();
         testCheckModeRelaysAhead();
         testApplyModeIsStock();
+        testSeqBoundRefusesSameSequence();
+        testSeqBoundReplaces();
+        testSeqBoundExpires();
+        testSeqBoundPerAccount();
+        testSeqBoundTotal();
+        testSeqBoundRefusedPeers();
+        testSeqBoundCharges();
+        testSeqBoundApplyMode();
     }
 };
 

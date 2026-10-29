@@ -13,6 +13,7 @@
 #include <xrpld/overlay/Message.h>
 #include <xrpld/overlay/Overlay.h>
 #include <xrpld/overlay/Peer.h>
+#include <xrpld/overlay/SeqRelayTracker.h>
 #include <xrpld/overlay/TxBatchStore.h>
 
 #include <xrpl/basics/Buffer.h>
@@ -522,11 +523,22 @@ TxBatches::relayToLegacy(STTx const& tx, Slice raw)
     overlay_.relay(tx.getTransactionID(), msg, *toSkip);
 }
 
-bool
-TxBatches::acceptRelayed(std::shared_ptr<STTx const> const& tx)
+std::optional<resource::Charge>
+TxBatches::acceptRelayed(std::shared_ptr<STTx const> const& tx, Peer::ID from)
 {
-    if (!isTesSuccess(checkWithoutApply(app_, *tx, j_)))
-        return false;
+    auto const checked = checkWithoutApply(app_, *tx, j_);
+    if (!checked)
+        return resource::kFeeUselessData;
+    switch (overlay_.seqRelay().admit(
+        tx->getAccountID(sfAccount), tx->getSeqProxy(), tx->getTransactionID(), *checked, from))
+    {
+        case SeqRelayTracker::Verdict::Refuse:
+            return std::nullopt;
+        case SeqRelayTracker::Verdict::Charge:
+            return resource::kFeeUselessData;
+        case SeqRelayTracker::Verdict::Pass:
+            break;
+    }
     admit(tx);
     if (hasLegacyPeers())
     {
@@ -534,14 +546,23 @@ TxBatches::acceptRelayed(std::shared_ptr<STTx const> const& tx)
         tx->add(s);
         relayToLegacy(*tx, s.slice());
     }
-    return true;
+    return std::nullopt;
 }
 
 TER
 TxBatches::checkSubmit(std::shared_ptr<STTx const> const& tx)
 {
-    auto const ter = checkWithoutApply(app_, *tx, j_);
-    return isTesSuccess(ter) ? TER{terQUEUED} : ter;
+    auto const checked = checkWithoutApply(app_, *tx, j_);
+    if (!checked)
+        return checked.error();
+    if (overlay_.seqRelay().admit(
+            tx->getAccountID(sfAccount),
+            tx->getSeqProxy(),
+            tx->getTransactionID(),
+            *checked,
+            std::nullopt) != SeqRelayTracker::Verdict::Pass)
+        return telCAN_NOT_QUEUE_FEE;
+    return terQUEUED;
 }
 
 void

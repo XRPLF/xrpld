@@ -61,11 +61,7 @@ namespace xrpl {
 
 //////////////////////////////////////////////////////////////////////////
 
-/**
- * Compute the fee level that a transaction pays.
- * @return The fee level paid, or the error reported by `calculateBaseFee`.
- */
-static std::expected<FeeLevel64, TER>
+std::expected<FeeLevel64, TER>
 getFeeLevelPaid(ReadView const& view, STTx const& tx)
 {
     auto const computedBaseFee = calculateBaseFee(view, tx);
@@ -104,8 +100,8 @@ getLastLedgerSequence(STTx const& tx)
     return tx.getFieldU32(sfLastLedgerSequence);
 }
 
-static FeeLevel64
-increase(FeeLevel64 level, std::uint32_t increasePercent)
+FeeLevel64
+increaseFeeLevel(FeeLevel64 level, std::uint32_t increasePercent)
 {
     return mulDiv(level, 100 + increasePercent, 100)
         .value_or(static_cast<FeeLevel64>(xrpl::kMuldivMax));
@@ -345,7 +341,8 @@ TxQApplyImpl::checkFeeLevel() const
     //
     // Is the current transaction's fee higher than
     // the queued transaction's fee + a percentage
-    auto const requiredRetryLevel = increase(replacedTx.feeLevel, txq_.setup_.retrySequencePercent);
+    auto const requiredRetryLevel =
+        increaseFeeLevel(replacedTx.feeLevel, txq_.setup_.retrySequencePercent);
     JLOG(j_.trace()) << "Found transaction in queue for account " << accID_ << " with " << txSeq_
                      << " new txn fee level is " << feeLevelPaid_ << ", old txn fee level is "
                      << replacedTx.feeLevel << ", new txn needs fee level of "

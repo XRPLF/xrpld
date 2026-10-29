@@ -36,6 +36,7 @@ namespace xrpl {
 // A peer transaction is processed again only once this long has passed (HashRouter::shouldProcess).
 inline constexpr std::chrono::seconds kTxProcessInterval{10};
 
+class SeqRelayTracker;
 class TxBatches;
 
 /**
@@ -236,6 +237,13 @@ public:
      */
     virtual TxBatches&
     txBatches() = 0;
+
+    /**
+     * @return The bound on transactions relayed or admitted per account and sequence by the
+     *         paths that check without applying to the open ledger.
+     */
+    virtual SeqRelayTracker&
+    seqRelay() = 0;
 
     /**
      * @return The totals of the peer transaction receive path behind the Perf `peertx` line.
