@@ -181,6 +181,14 @@ public:
          */
         std::uint32_t clientSubmitRate = 0;
         /**
+         * When true, @ref TxQ::accept walks the queue once and tries each
+         * queued transaction at most once: a sequence transaction skipped
+         * because an earlier one from its account was queued is tried when
+         * that one leaves, instead of walking back to it and crossing every
+         * later entry again.
+         */
+        bool linearAccept = false;
+        /**
          * Use standalone mode behavior.
          */
         bool standAlone = false;
@@ -231,6 +239,11 @@ public:
          * bypassing the queue
          */
         FeeLevel64 openLedgerFeeLevel{};
+        /**
+         * Loop steps of the last @ref TxQ::accept, one per queue entry
+         * looked at
+         */
+        std::size_t acceptVisits{};
     };
 
     /**
@@ -1007,6 +1020,12 @@ private:
      * locked mutex_
      */
     std::optional<size_t> maxSize_;
+    /**
+     * Loop steps of the last accept(), reported as Metrics::acceptVisits.
+     * @note This member must always and only be accessed under
+     * locked mutex_
+     */
+    std::size_t acceptVisits_ = 0;
 
     /**
      * parentHash_ used for logging only
@@ -1058,6 +1077,15 @@ private:
      * Used to get the next "applicable" MaybeTx for accept().
      */
     FeeMultiSet::iterator_type eraseAndAdvance(FeeMultiSet::const_iterator_type);
+    /**
+     * Erase the candidate for a linear accept(), and return the account's
+     * next sequence transaction if it sorts before `walk`, which means the
+     * walk skipped it while the candidate was queued.
+     */
+    std::optional<FeeMultiSet::iterator_type>
+    eraseAndFindSkipped(
+        FeeMultiSet::const_iterator_type candidateIter,
+        FeeMultiSet::const_iterator_type walk);
     /**
      * Erase a range of items, based on TxQAccount::TxMap iterators
      */

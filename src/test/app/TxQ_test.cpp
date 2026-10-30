@@ -33,6 +33,7 @@
 #include <xrpld/rpc/Role.h>
 #include <xrpld/rpc/handlers/Handlers.h>
 
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/strHex.h>
 #include <xrpl/beast/net/IPEndpoint.h>
 #include <xrpl/beast/unit_test/suite.h>
@@ -65,9 +66,11 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace xrpl::test {
 
@@ -4303,7 +4306,7 @@ public:
     }
 
     void
-    testQueueFullDropPenalty()
+    testQueueFullDropPenalty(bool linearAccept)
     {
         // If...
         //   o The queue is close to full,
@@ -4312,7 +4315,8 @@ public:
         // Then drop the last transaction for the account if possible.
         //
         // Verify that happens.
-        testcase("Queue full drop penalty");
+        testcase(
+            std::string("Queue full drop penalty, linear_accept=") + (linearAccept ? "1" : "0"));
         using namespace jtx;
 
         // Because we're looking at a phenomenon that occurs when the TxQ
@@ -4331,6 +4335,7 @@ public:
             {Keys::kLedgersInQueue, "5"},
             {Keys::kMaximumTxnPerAccount, "30"},
             {Keys::kMinimumQueueSize, "50"},
+            {Keys::kLinearAccept, linearAccept ? "1" : "0"},
         });
 
         Env env(*this, std::move(cfg));
@@ -4853,6 +4858,167 @@ public:
         }
     }
 
+    // Queues through TxQ::apply alone, so the close does not also reapply it as a held submit.
+    static TER
+    applyToQueue(jtx::Env& env, jtx::JTx const& jt)
+    {
+        TER ter = tesSUCCESS;
+        env.app().getOpenLedger().modify([&](OpenView& view, beast::Journal j) {
+            auto const result = env.app().getTxQ().apply(env.app(), view, jt.stx, TapNone, j);
+            ter = result.ter;
+            return result.applied;
+        });
+        return ter;
+    }
+
+    struct ChainAccept
+    {
+        std::size_t queued{};
+        std::size_t applied{};
+        std::size_t left{};
+        std::size_t visits{};
+        std::vector<uint256> ids;
+    };
+
+    // Queues `perAccount` equal-fee sequence payments from each of `accountCount` accounts and
+    // closes, so one accept moves all of them into the open ledger.
+    ChainAccept
+    acceptEqualFeeChains(bool linearAccept, std::size_t accountCount, std::size_t perAccount)
+    {
+        using namespace jtx;
+        using namespace std::chrono_literals;
+
+        Env env(
+            *this,
+            makeConfig({
+                {Keys::kMinimumTxnInLedgerStandalone, "100"},
+                {Keys::kMinimumQueueSize, "10000"},
+                {Keys::kLinearAccept, linearAccept ? "1" : "0"},
+            }));
+
+        // A fee above escalation funds every account in one ledger.
+        std::vector<Account> accounts;
+        accounts.reserve(accountCount);
+        for (std::size_t i = 0; i < accountCount; ++i)
+        {
+            accounts.emplace_back("chain" + std::to_string(i));
+            env.memoize(accounts.back());
+            env(pay(env.master, accounts.back(), XRP(1'000)), Fee(XRP(10)));
+        }
+        env.close();
+        // A slow close resets the expected ledger size to the minimum.
+        env.close(env.now() + 5s, 10'000ms);
+        // A ledger of high-fee transactions raises the escalation multiplier above the queued fee.
+        for (int i = 0; i < 3; ++i)
+            env(noop(env.master), Fee(XRP(1'000)));
+        env.close();
+        fillQueue(env, env.master);
+
+        // Three fees of 60 XRP stay under the 200 XRP reserve that caps an account's queued fees.
+        for (auto const& account : accounts)
+        {
+            auto seq = env.seq(account);
+            for (std::size_t j = 0; j < perAccount; ++j)
+            {
+                BEAST_EXPECT(
+                    applyToQueue(
+                        env, env.jt(pay(account, env.master, XRP(1)), Seq(seq++), Fee(XRP(60)))) ==
+                    terQUEUED);
+            }
+        }
+
+        ChainAccept result;
+        result.queued = env.app().getTxQ().getMetrics(*env.current()).txCount;
+        env.close();
+        auto const metrics = env.app().getTxQ().getMetrics(*env.current());
+        result.applied = metrics.txInLedger;
+        result.left = metrics.txCount;
+        result.visits = metrics.acceptVisits;
+        for (auto const& [tx, meta] : env.current()->txs)
+            result.ids.push_back(tx->getTransactionID());
+        std::ranges::sort(result.ids);
+        return result;
+    }
+
+    void
+    testLinearAcceptChains()
+    {
+        // At one fee level the stock walk jumps back to each account's next sequence and crosses
+        // the queue again; linear_accept visits each entry once plus once per apply.
+        testcase("linear accept, equal-fee chains");
+
+        {
+            Config config;
+            config.section(Sections::kTransactionQueue).set(Keys::kLinearAccept, "1");
+            BEAST_EXPECT(setupTxQ(config).linearAccept);
+            BEAST_EXPECT(!setupTxQ(Config{}).linearAccept);
+        }
+
+        std::size_t constexpr kAccounts = 2'000;
+        std::size_t constexpr kPerAccount = 3;
+        auto const stock = acceptEqualFeeChains(false, kAccounts, kPerAccount);
+        auto const linear = acceptEqualFeeChains(true, kAccounts, kPerAccount);
+        log << "acceptVisits linear_accept=0: " << stock.visits
+            << ", linear_accept=1: " << linear.visits << ", queued " << linear.queued
+            << ", applied " << linear.applied << std::endl;
+
+        BEAST_EXPECT(stock.queued == kAccounts * kPerAccount);
+        BEAST_EXPECT(stock.applied == stock.queued);
+        BEAST_EXPECT(stock.left == 0);
+        BEAST_EXPECT(stock.visits > stock.queued + stock.applied);
+
+        BEAST_EXPECT(linear.queued == kAccounts * kPerAccount);
+        BEAST_EXPECT(linear.applied == linear.queued);
+        BEAST_EXPECT(linear.left == 0);
+        BEAST_EXPECT(linear.visits <= linear.queued + linear.applied);
+        BEAST_EXPECT(linear.ids == stock.ids);
+    }
+
+    void
+    testLinearAcceptHigherFeeNext(bool linearAccept)
+    {
+        // An account's next sequence paying more sorts ahead of its first and is skipped; it still
+        // applies in the same accept once the first one does.
+        testcase(
+            std::string("linear accept, higher-fee next sequence, linear_accept=") +
+            (linearAccept ? "1" : "0"));
+        using namespace jtx;
+
+        Env env(
+            *this,
+            makeConfig({
+                {Keys::kMinimumTxnInLedgerStandalone, "3"},
+                {Keys::kLinearAccept, linearAccept ? "1" : "0"},
+            }));
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        env.fund(XRP(10'000), noripple(alice, bob, carol));
+        env.close();
+
+        fillQueue(env, carol);
+        auto const baseFee = env.current()->fees().base.drops();
+        auto const aliceSeq = env.seq(alice);
+        auto const bobSeq = env.seq(bob);
+        BEAST_EXPECT(
+            applyToQueue(env, env.jt(noop(alice), Seq(aliceSeq), Fee(baseFee * 2))) == terQUEUED);
+        BEAST_EXPECT(
+            applyToQueue(env, env.jt(noop(bob), Seq(bobSeq), Fee(baseFee * 3))) == terQUEUED);
+        BEAST_EXPECT(
+            applyToQueue(env, env.jt(noop(alice), Seq(aliceSeq + 1), Fee(baseFee * 4))) ==
+            terQUEUED);
+        BEAST_EXPECT(env.app().getTxQ().getMetrics(*env.current()).txCount == 3);
+
+        env.close();
+        auto const metrics = env.app().getTxQ().getMetrics(*env.current());
+        BEAST_EXPECT(metrics.txCount == 0);
+        BEAST_EXPECT(metrics.txInLedger == 3);
+        BEAST_EXPECT(env.seq(alice) == aliceSeq + 2);
+        BEAST_EXPECT(env.seq(bob) == bobSeq + 1);
+        // alice's second skipped, bob, alice's first, alice's second again.
+        BEAST_EXPECT(metrics.acceptVisits == 4);
+    }
+
     void
     run() override
     {
@@ -4876,6 +5042,9 @@ public:
         testDelegateTxCannotQueue();
         testConsequences();
         testClientSubmitRate();
+        testLinearAcceptChains();
+        testLinearAcceptHigherFeeNext(false);
+        testLinearAcceptHigherFeeNext(true);
     }
 
     void
@@ -4894,7 +5063,8 @@ public:
         testInLedgerSeq();
         testInLedgerTicket();
         testReExecutePreflight();
-        testQueueFullDropPenalty();
+        testQueueFullDropPenalty(false);
+        testQueueFullDropPenalty(true);
         testCancelQueuedOffers();
         testZeroReferenceFee();
     }

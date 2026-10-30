@@ -51,6 +51,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <queue>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -1258,6 +1259,38 @@ TxQ::eraseAndAdvance(TxQ::FeeMultiSet::const_iterator_type candidateIter)
 }
 
 auto
+TxQ::eraseAndFindSkipped(
+    TxQ::FeeMultiSet::const_iterator_type candidateIter,
+    TxQ::FeeMultiSet::const_iterator_type walk) -> std::optional<FeeMultiSet::iterator_type>
+{
+    auto& txQAccount = byAccount_.at(candidateIter->account);
+    auto const accountIter = txQAccount.transactions.find(candidateIter->seqProxy);
+    XRPL_ASSERT(
+        accountIter != txQAccount.transactions.end(),
+        "xrpl::TxQ::eraseAndFindSkipped : account found");
+    XRPL_ASSERT(
+        candidateIter->seqProxy.isTicket() || accountIter == txQAccount.transactions.begin(),
+        "xrpl::TxQ::eraseAndFindSkipped : ticket or sequence");
+    XRPL_ASSERT(
+        byFee_.iterator_to(accountIter->second) == candidateIter,
+        "xrpl::TxQ::eraseAndFindSkipped : found in byFee");
+    XRPL_ASSERT(walk != candidateIter, "xrpl::TxQ::eraseAndFindSkipped : candidate behind walk");
+    auto const accountNextIter = std::next(accountIter);
+
+    // A sequence transaction behind the walk was skipped as not first; a ticket there was tried.
+    std::optional<FeeMultiSet::iterator_type> skipped;
+    if (accountNextIter != txQAccount.transactions.end() && accountNextIter->first.isSeq() &&
+        (walk == byFee_.end() || byFee_.value_comp()(accountNextIter->second, *walk)))
+    {
+        skipped = byFee_.iterator_to(accountNextIter->second);
+    }
+
+    byFee_.erase(candidateIter);
+    txQAccount.transactions.erase(accountIter);
+    return skipped;
+}
+
+auto
 TxQ::erase(
     TxQ::TxQAccount& txQAccount,
     TxQ::TxQAccount::TxMap::const_iterator begin,
@@ -1780,6 +1813,9 @@ TxQ::rebuildQueue(OpenView& view)
         highest fee level of:
         * the tx for the current account with the next sequence.
         * the next tx in the queue, simply ordered by fee.
+
+    With Setup::linearAccept the walk never moves back: an account's next tx
+        that the walk already passed is tried before the walk's next entry.
 */
 bool
 TxQ::accept(Application& app, OpenView& view)
@@ -1796,8 +1832,53 @@ TxQ::accept(Application& app, OpenView& view)
 
     auto const metricsSnapshot = feeMetrics_.getSnapshot();
 
-    for (auto candidateIter = byFee_.begin(); candidateIter != byFee_.end();)
+    // With linearAccept the walk only moves forward, and a skipped transaction that becomes its
+    // account's first waits in `skipped`, the earliest in byFee_ on top.
+    bool const linear = setup_.linearAccept;
+    auto const sortsAfter = [comp = byFee_.value_comp()](
+                                FeeMultiSet::iterator_type lhs, FeeMultiSet::iterator_type rhs) {
+        return comp(*rhs, *lhs);
+    };
+    std::priority_queue<
+        FeeMultiSet::iterator_type,
+        std::vector<FeeMultiSet::iterator_type>,
+        decltype(sortsAfter)>
+        skipped{sortsAfter};
+    FeeMultiSet::iterator_type walk = byFee_.begin();
+    // Erases a candidate; stock returns where the walk resumes, linear keeps the walk in place.
+    auto const eraseCandidate =
+        [&](FeeMultiSet::const_iterator_type candidate) -> FeeMultiSet::iterator_type {
+        if (!linear)
+            return eraseAndAdvance(candidate);
+        if (auto const next = eraseAndFindSkipped(candidate, walk))
+            skipped.push(*next);
+        return walk;
+    };
+
+    std::size_t visits = 0;
+    for (auto candidateIter = byFee_.begin();;)
     {
+        if (linear)
+        {
+            if (!skipped.empty())
+            {
+                candidateIter = skipped.top();
+                skipped.pop();
+            }
+            else if (walk != byFee_.end())
+            {
+                candidateIter = walk++;
+            }
+            else
+            {
+                break;
+            }
+        }
+        else if (candidateIter == byFee_.end())
+        {
+            break;
+        }
+        ++visits;
         auto& account = byAccount_.at(candidateIter->account);
         auto const beginIter = account.transactions.begin();
         if (candidateIter->seqProxy.isSeq() && candidateIter->seqProxy > beginIter->first)
@@ -1832,7 +1913,7 @@ TxQ::accept(Application& app, OpenView& view)
 
                 // Keep the first-seen time it was queued with, not the insert time.
                 view.keepTxSeen(candidateIter->txID, candidateIter->firstSeen);
-                candidateIter = eraseAndAdvance(candidateIter);
+                candidateIter = eraseCandidate(candidateIter);
                 ledgerChanged = true;
             }
             else if (
@@ -1849,7 +1930,7 @@ TxQ::accept(Application& app, OpenView& view)
                 }
                 JLOG(j_.debug()) << "Queued transaction " << candidateIter->txID << " failed with "
                                  << transToken(txnResult) << ". Remove from queue.";
-                candidateIter = eraseAndAdvance(candidateIter);
+                candidateIter = eraseCandidate(candidateIter);
             }
             else
             {
@@ -1878,7 +1959,7 @@ TxQ::accept(Application& app, OpenView& view)
                             << "Queue is nearly full, and transaction " << candidateIter->txID
                             << " failed with " << transToken(txnResult)
                             << ". Removing ticketed tx from account " << account.account;
-                        candidateIter = eraseAndAdvance(candidateIter);
+                        candidateIter = eraseCandidate(candidateIter);
                     }
                     else
                     {
@@ -1897,7 +1978,18 @@ TxQ::accept(Application& app, OpenView& view)
                             << ". Removing last item from account " << account.account;
                         auto const endIter = byFee_.iterator_to(dropRIter->second);
                         if (endIter != candidateIter)
-                            erase(endIter);
+                        {
+                            // An account's last transaction is never in `skipped`, which holds
+                            // first ones, but it may be the walk's next entry.
+                            if (linear && endIter == walk)
+                            {
+                                walk = erase(endIter);
+                            }
+                            else
+                            {
+                                erase(endIter);
+                            }
+                        }
                         ++candidateIter;
                     }
                 }
@@ -1912,6 +2004,8 @@ TxQ::accept(Application& app, OpenView& view)
             break;
         }
     }
+
+    acceptVisits_ = visits;
 
     // All transactions that can be moved out of the queue into the open
     // ledger have been. Rebuild the queue using the open ledger's
@@ -2109,6 +2203,7 @@ TxQ::getMetrics(OpenView const& view) const
         isFull() ? byFee_.rbegin()->feeLevel + FeeLevel64{1} : kBaseLevel;
     result.medFeeLevel = snapshot.escalationMultiplier;
     result.openLedgerFeeLevel = FeeMetrics::scaleFeeLevel(snapshot, view);
+    result.acceptVisits = acceptVisits_;
 
     return result;
 }
@@ -2306,6 +2401,7 @@ setupTxQ(Config const& config)
     set(setup.maximumTxnPerAccount, Keys::kMaximumTxnPerAccount, section);
     set(setup.minimumLastLedgerBuffer, Keys::kMinimumLastLedgerBuffer, section);
     set(setup.clientSubmitRate, Keys::kClientSubmitRate, section);
+    set(setup.linearAccept, Keys::kLinearAccept, section);
 
     setup.standAlone = config.standalone();
     return setup;

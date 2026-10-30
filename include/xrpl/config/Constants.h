@@ -127,6 +127,7 @@ struct Keys
     static constexpr auto kJournalSizeLimit = "journal_size_limit";
     static constexpr auto kLedgersInQueue = "ledgers_in_queue";
     static constexpr auto kLimit = "limit";
+    static constexpr auto kLinearAccept = "linear_accept";
     static constexpr auto kLogInterval = "log_interval";
     static constexpr auto kMaxDeferredObjects = "max_deferred_objects";
     static constexpr auto kMaxDivergedTime = "max_diverged_time";
