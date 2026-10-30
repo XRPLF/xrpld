@@ -1,6 +1,7 @@
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
 #include <test/jtx/amount.h>
+#include <test/jtx/batch.h>
 #include <test/jtx/fee.h>
 #include <test/jtx/pay.h>
 #include <test/jtx/seq.h>
@@ -31,6 +32,7 @@
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
+#include <xrpl/protocol/TxFlags.h>
 #include <xrpl/server/NetworkOPs.h>
 #include <xrpl/tx/apply.h>
 
@@ -137,16 +139,39 @@ class OpenLedger_test : public beast::unit_test::Suite
             return view.read(keylet::account(account.id()))->at(sfSequence);
         }
 
+        // Apply `tx` to `open` through modify(); true when it applied.
+        static bool
+        submitTo(Application& app, OpenLedger& open, TxPtr const& tx)
+        {
+            bool applied = false;
+            open.modify([&](OpenView& view, beast::Journal j) {
+                applied = xrpl::apply(app, view, *tx, TapNone, j).applied;
+                return applied;
+            });
+            return applied;
+        }
+
         // Apply `tx` to the open ledger through modify(); true when it applied.
         bool
         submit(TxPtr const& tx)
         {
-            bool applied = false;
-            ol->modify([&](OpenView& view, beast::Journal j) {
-                applied = xrpl::apply(env.app(), view, *tx, TapNone, j).applied;
-                return applied;
-            });
-            return applied;
+            return submitTo(env.app(), *ol, tx);
+        }
+
+        // An OpenLedger of its own on `ledger`, logging to the fixture's sinks.
+        std::unique_ptr<OpenLedger>
+        openOn(std::shared_ptr<Ledger const> const& ledger)
+        {
+            return std::make_unique<OpenLedger>(
+                ledger, env.app().getCachedSLEs(), beast::Journal(sink), beast::Journal(perfSink));
+        }
+
+        // Turn `[parallel_apply]` on with four workers, or off.
+        void
+        parallel(bool enable)
+        {
+            env.app().config().parallelApplyEnabled = enable;
+            env.app().config().parallelApplyWorkers = 4;
         }
 
         // A closed ledger on `parent` built from `txs`.
@@ -711,6 +736,221 @@ class OpenLedger_test : public beast::unit_test::Suite
         BEAST_EXPECT(env.current()->txSeen(stx->getTransactionID()) == t0);
     }
 
+    void
+    testScheduledMatchesSerial()
+    {
+        testcase("the scheduled snapshot rebuild equals the serial one");
+        Fixture fx(*this);
+        auto& env = fx.env;
+        // 100 sender and receiver pairs, each sender with a chain of 20 payments.
+        std::size_t constexpr pairs = 100;
+        std::uint32_t constexpr chain = 20;
+        std::vector<jtx::Account> senders;
+        std::vector<jtx::Account> receivers;
+        for (std::size_t i = 0; i < pairs; ++i)
+        {
+            senders.emplace_back("s" + std::to_string(i));
+            receivers.emplace_back("r" + std::to_string(i));
+            env.fund(jtx::XRP(10'000), senders.back(), receivers.back());
+            if (i % 25 == 24)
+                env.close();
+        }
+        // `poor` can pay `sink` only after `funder` pays it.
+        jtx::Account const funder{"funder"};
+        jtx::Account const poor{"poor"};
+        jtx::Account const sink{"sink"};
+        env.fund(jtx::XRP(10'000), funder, sink);
+        env.fund(jtx::XRP(1'000), poor);
+        env.close();
+        auto const base = env.app().getLedgerMaster().getClosedLedger();
+
+        std::vector<TxPtr> open;
+        std::vector<TxPtr> closed;
+        for (std::size_t i = 0; i < pairs; ++i)
+        {
+            auto const first = Fixture::seqIn(*base, senders[i]);
+            for (std::uint32_t k = 0; k < chain; ++k)
+            {
+                open.push_back(fx.payment(senders[i], receivers[i], first + k, 1'000 + k));
+                if (k < chain / 3)
+                    closed.push_back(open.back());
+            }
+        }
+        open.push_back(fx.payment(funder, poor, Fixture::seqIn(*base, funder), 5'000'000'000));
+        open.push_back(fx.payment(poor, sink, Fixture::seqIn(*base, poor), 4'000'000'000));
+
+        auto const serial = fx.openOn(base);
+        auto const scheduled = fx.openOn(base);
+        std::size_t submitted = 0;
+        for (auto const& tx : open)
+        {
+            if (Fixture::submitTo(env.app(), *serial, tx) &&
+                Fixture::submitTo(env.app(), *scheduled, tx))
+                ++submitted;
+        }
+        BEAST_EXPECT(submitted == open.size());
+        auto const built = fx.build(base, closed);
+        BEAST_EXPECT(std::ranges::all_of(closed, [&](TxPtr const& tx) {
+            return built->txExists(tx->getTransactionID());
+        }));
+
+        OrderedTxs const locals(uint256{});
+        OrderedTxs serialRetries(uint256{});
+        OrderedTxs scheduledRetries(uint256{});
+        fx.parallel(false);
+        serial->accept(
+            env.app(), built->rules(), built, locals, false, serialRetries, TapNone, "test");
+        fx.parallel(true);
+        scheduled->accept(
+            env.app(), built->rules(), built, locals, false, scheduledRetries, TapNone, "test");
+        fx.parallel(false);
+
+        auto const lines = fx.events("openaccept");
+        if (BEAST_EXPECT(lines.size() == 2))
+        {
+            BEAST_EXPECT(field(lines[0], "parallel") == "0");
+            BEAST_EXPECT(field(lines[1], "parallel") == "1");
+            auto const groups = field(lines[1], "groups");
+            BEAST_EXPECTS(!groups.empty() && std::stoul(groups) > 1, "groups=" + groups);
+            BEAST_EXPECT(field(lines[1], "skipped") == std::to_string(closed.size()));
+        }
+
+        auto const serialView = serial->current();
+        auto const scheduledView = scheduled->current();
+        BEAST_EXPECT(serialView->txCount() > 0);
+        BEAST_EXPECT(keysOf(*serialView) == keysOf(*scheduledView));
+        BEAST_EXPECT(keysOf(serialRetries) == keysOf(scheduledRetries));
+        BEAST_EXPECT(scheduledView->txExists(open.back()->getTransactionID()));
+        std::vector<jtx::Account const*> accounts{&funder, &poor, &sink};
+        for (std::size_t i = 0; i < pairs; ++i)
+        {
+            accounts.push_back(&senders[i]);
+            accounts.push_back(&receivers[i]);
+        }
+        std::size_t same = 0;
+        for (auto const* account : accounts)
+        {
+            auto const a = serialView->read(keylet::account(account->id()));
+            auto const b = scheduledView->read(keylet::account(account->id()));
+            if (a && b && a->at(sfBalance) == b->at(sfBalance) &&
+                a->at(sfSequence) == b->at(sfSequence))
+                ++same;
+        }
+        BEAST_EXPECT(same == accounts.size());
+    }
+
+    void
+    testModifyBetweenPrepareAndAccept()
+    {
+        testcase("a transaction submitted between prepare and accept lands in the new view");
+        Fixture fx(*this);
+        auto& app = fx.env.app();
+        auto const& base = *fx.base;
+        auto const t1 = fx.payment(fx.alice, fx.bob, Fixture::seqIn(base, fx.alice), 1'000);
+        auto const t2 = fx.payment(fx.carol, fx.bob, Fixture::seqIn(base, fx.carol), 1'000);
+        auto const t3 = fx.payment(fx.dave, fx.bob, Fixture::seqIn(base, fx.dave), 1'000);
+        auto const t4 = fx.payment(fx.bob, fx.alice, Fixture::seqIn(base, fx.bob), 1'000);
+        BEAST_EXPECT(fx.submit(t1) && fx.submit(t2) && fx.submit(t3));
+        auto const built = fx.build(fx.base, {t1});
+
+        OrderedTxs const retries(uint256{});
+        auto prepared = fx.ol->prepare(app, built->rules(), built, false, retries, TapNone);
+        BEAST_EXPECT(fx.submit(t4));
+        OrderedTxs const locals(uint256{});
+        fx.ol->accept(app, prepared, locals, TapNone, "test");
+
+        auto const f = fx.openAccept();
+        BEAST_EXPECT(field(f, "snap_txs") == "3");
+        BEAST_EXPECT(field(f, "delta_txs") == "1");
+        BEAST_EXPECT(field(f, "fallback") == "0");
+        BEAST_EXPECT(!field(f, "prepare_us").empty());
+        auto const open = fx.ol->current();
+        BEAST_EXPECT(open->header().seq == built->header().seq + 1);
+        BEAST_EXPECT(
+            keysOf(*open) ==
+            std::set<uint256>(
+                {t2->getTransactionID(), t3->getTransactionID(), t4->getTransactionID()}));
+    }
+
+    void
+    testAcceptBetweenFallsBack()
+    {
+        testcase("an accept between prepare and accept makes the rebuild serial");
+        Fixture fx(*this);
+        auto& app = fx.env.app();
+        auto const& base = *fx.base;
+        auto const t1 = fx.payment(fx.alice, fx.bob, Fixture::seqIn(base, fx.alice), 1'000);
+        auto const t2 = fx.payment(fx.carol, fx.bob, Fixture::seqIn(base, fx.carol), 1'000);
+        auto const t3 = fx.payment(fx.dave, fx.bob, Fixture::seqIn(base, fx.dave), 1'000);
+        // A disputed transaction, applied first.
+        auto const r = fx.payment(fx.bob, fx.alice, Fixture::seqIn(base, fx.bob), 1'000);
+        BEAST_EXPECT(fx.submit(t1) && fx.submit(t2) && fx.submit(t3));
+        auto const built = fx.build(fx.base, {t1});
+        auto const other = fx.build(fx.base, {t1, t2});
+
+        OrderedTxs input(uint256{});
+        input.insert(r);
+        auto prepared = fx.ol->prepare(app, built->rules(), built, true, input, TapNone);
+        OrderedTxs const locals(uint256{});
+        OrderedTxs otherRetries(uint256{});
+        fx.accept(other, locals, false, otherRetries);
+        auto const atLock = fx.ol->current();
+        fx.ol->accept(app, prepared, locals, TapNone, "test");
+
+        OrderedTxs refRetries = input;
+        auto const reference = referenceAccept(app, built, *atLock, locals, true, refRetries);
+        auto const lines = fx.events("openaccept");
+        if (BEAST_EXPECT(lines.size() == 2))
+        {
+            BEAST_EXPECT(field(lines[0], "fallback") == "0");
+            BEAST_EXPECT(field(lines[1], "fallback") == "1");
+        }
+        auto const open = fx.ol->current();
+        BEAST_EXPECT(open->header().seq == built->header().seq + 1);
+        BEAST_EXPECT(keysOf(*open) == keysOf(*reference));
+        BEAST_EXPECT(keysOf(prepared.retries) == keysOf(refRetries));
+        BEAST_EXPECT(open->txExists(r->getTransactionID()));
+        BEAST_EXPECT(open->txExists(t3->getTransactionID()));
+    }
+
+    void
+    testBatchSnapshotSerial()
+    {
+        testcase("a snapshot holding a Batch is rebuilt serially");
+        Fixture fx(*this);
+        auto& app = fx.env.app();
+        auto const& base = *fx.base;
+        auto const seq = Fixture::seqIn(base, fx.alice);
+        auto const batchTx =
+            fx.env
+                .jt(jtx::batch::outer(
+                        fx.alice, seq, jtx::batch::calcBatchFee(fx.env, 0, 2), tfAllOrNothing),
+                    jtx::batch::Inner(jtx::pay(fx.alice, fx.bob, jtx::XRP(1)), seq + 1),
+                    jtx::batch::Inner(jtx::pay(fx.alice, fx.bob, jtx::XRP(1)), seq + 2))
+                .stx;
+        auto const t2 = fx.payment(fx.carol, fx.bob, Fixture::seqIn(base, fx.carol), 1'000);
+        auto const t3 = fx.payment(fx.dave, fx.bob, Fixture::seqIn(base, fx.dave), 1'000);
+        BEAST_EXPECT(fx.submit(batchTx) && fx.submit(t2) && fx.submit(t3));
+        auto const before = fx.ol->current();
+        auto const built = fx.build(fx.base, {});
+
+        OrderedTxs const locals(uint256{});
+        OrderedTxs retries(uint256{});
+        fx.parallel(true);
+        fx.accept(built, locals, false, retries);
+        fx.parallel(false);
+
+        OrderedTxs refRetries(uint256{});
+        auto const reference = referenceAccept(app, built, *before, locals, false, refRetries);
+        auto const f = fx.openAccept();
+        BEAST_EXPECT(field(f, "parallel") == "0");
+        BEAST_EXPECT(field(f, "groups") == "0");
+        auto const open = fx.ol->current();
+        BEAST_EXPECT(open->txCount() == 3);
+        BEAST_EXPECT(open->txExists(batchTx->getTransactionID()));
+        BEAST_EXPECT(keysOf(*open) == keysOf(*reference));
+    }
+
 public:
     void
     run() override
@@ -723,6 +963,10 @@ public:
         testRandomizedEquivalence();
         testSeenKeptOverAccept();
         testSeenFromTransaction();
+        testScheduledMatchesSerial();
+        testModifyBetweenPrepareAndAccept();
+        testAcceptBetweenFallsBack();
+        testBatchSnapshotSerial();
     }
 };
 

@@ -15,6 +15,7 @@
 #include <xrpl/shamap/SHAMap.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -49,8 +50,65 @@ private:
     std::mutex mutable modifyMutex_;
     std::mutex mutable currentMutex_;
     std::shared_ptr<OpenView const> current_;
+    // Bumped each time accept() replaces current_; written under acceptMutex_ and currentMutex_.
+    std::uint64_t generation_ = 0;
 
 public:
+    /**
+     * Work counted by one accept() for its Perf `openaccept` line.
+     */
+    struct AcceptCounts
+    {
+        // Open transactions already in the closed ledger.
+        std::size_t skipped = 0;
+        // Open transactions applied to the new open view.
+        std::size_t reapplied = 0;
+        // Open transactions deserialized to be applied.
+        std::size_t deserialized = 0;
+        // Local transactions passed to TxQ::apply.
+        std::size_t localsApplied = 0;
+        // Local transactions not passed to TxQ::apply.
+        std::size_t localsSkipped = 0;
+        // Transactions relayed to peers.
+        std::size_t relayed = 0;
+        // Transactions of the new open view deserialized by the relay loop.
+        std::size_t relayDeserialized = 0;
+        // Open transactions in the snapshot applied outside modifyMutex_.
+        std::size_t snapTxs = 0;
+        // Open transactions added after the snapshot, applied under modifyMutex_.
+        std::size_t deltaTxs = 0;
+        // Whether the snapshot went through the access-set scheduler.
+        bool parallel = false;
+        // Groups the scheduler applied the snapshot in.
+        std::size_t groups = 0;
+    };
+
+    /**
+     * A new open view built by prepare() for accept() to finish and publish.
+     */
+    struct Prepared
+    {
+        // The closed ledger the view is built on.
+        std::shared_ptr<Ledger const> ledger;
+        // Whether `input` was applied before the open transactions.
+        bool retriesFirst = false;
+        // The caller's retries, for the rebuild when another accept replaced the open view.
+        OrderedTxs input{uint256{}};
+        // The new open view.
+        std::shared_ptr<OpenView> next;
+        // The open view whose transactions `next` holds.
+        std::shared_ptr<OpenView const> snap;
+        // Retriable transactions left for the retry passes.
+        OrderedTxs retries{uint256{}};
+        // First-seen times of the open transactions in `retries`.
+        std::map<uint256, TxSeenTime> retriedSeen;
+        AcceptCounts counts;
+        // The generation of the open view `snap` was read as.
+        std::uint64_t generation = 0;
+        std::int64_t prepareUs = 0;
+        std::int64_t snapUs = 0;
+    };
+
     /**
      * Signature for modification functions.
      *
@@ -129,7 +187,37 @@ public:
     modify(ModifyType const& f);
 
     /**
-     * Accept a new ledger.
+     * Build a new open view on a closed ledger from a snapshot of the open view.
+     *
+     * Thread safety:
+     *     Can be called concurrently from any thread. It holds no lock while it builds, so
+     *     a caller may run it before taking the master lock.
+     *
+     * Effects:
+     *
+     *     A new open view based on `ledger` is created, and `retries` is applied first
+     *     when `retriesFirst` is set.
+     *
+     *     The transactions of a snapshot of the open view that `ledger` does not hold are
+     *     applied to the new view: through the access-set scheduler when `[parallel_apply]`
+     *     is enabled, nothing was applied first and the snapshot holds no Batch; otherwise
+     *     one at a time in key order. Retriable ones go to the prepared `retries`.
+     *
+     * @param rules The rules for the open ledger
+     * @param ledger A new closed ledger
+     * @return the new view, for accept(app, prepared, ...) to finish
+     */
+    Prepared
+    prepare(
+        Application& app,
+        Rules const& rules,
+        std::shared_ptr<Ledger const> const& ledger,
+        bool retriesFirst,
+        OrderedTxs const& retries,
+        ApplyFlags flags);
+
+    /**
+     * Finish a view built by prepare() and publish it.
      *
      * Thread safety:
      *     Can be called concurrently from any thread;
@@ -137,17 +225,11 @@ public:
      *
      * Effects:
      *
-     *     A new open view based on the accepted ledger
-     *     is created, and the list of retriable
-     *     transactions is optionally applied first
-     *     depending on the value of `retriesFirst`.
-     *
-     *     The transactions in the current open view
-     *     are applied to the new open view: those of
-     *     a snapshot taken on entry without blocking
-     *     modify(), then, under the modify lock, those
-     *     added since the snapshot. Each group is applied
-     *     in key order before the retry passes.
+     *     Under the modify lock, the transactions added to the open view since the
+     *     snapshot are applied to the prepared view in key order, then the retry passes
+     *     run. When another accept replaced the open view after prepare() read it, the
+     *     view is instead rebuilt from the current open view one transaction at a time,
+     *     as accept() with the same arguments would.
      *
      *     The list of local transactions are applied
      *     to the new open view.
@@ -159,10 +241,24 @@ public:
      *     callers until accept() returns.
      *
      *     Any failed, retriable transactions are left
-     *     in `retries` for the caller.
+     *     in `prepared.retries` for the caller.
      *
      *     The current view is atomically set to the
      *     new open view.
+     */
+    void
+    accept(
+        Application& app,
+        Prepared& prepared,
+        OrderedTxs const& locals,
+        ApplyFlags flags,
+        std::string_view suffix = "",
+        ModifyType const& f = {});
+
+    /**
+     * Accept a new ledger: prepare(), then accept(app, prepared, ...).
+     *
+     * Any failed, retriable transactions are left in `retries` for the caller.
      *
      * @param rules The rules for the open ledger
      * @param ledger A new closed ledger
@@ -180,31 +276,6 @@ public:
         ModifyType const& f = {});
 
 private:
-    /**
-     * Work counted by one accept() for its Perf `openaccept` line.
-     */
-    struct AcceptCounts
-    {
-        // Open transactions already in the closed ledger.
-        std::size_t skipped = 0;
-        // Open transactions applied to the new open view.
-        std::size_t reapplied = 0;
-        // Open transactions deserialized to be applied.
-        std::size_t deserialized = 0;
-        // Local transactions passed to TxQ::apply.
-        std::size_t localsApplied = 0;
-        // Local transactions not passed to TxQ::apply.
-        std::size_t localsSkipped = 0;
-        // Transactions relayed to peers.
-        std::size_t relayed = 0;
-        // Transactions of the new open view deserialized by the relay loop.
-        std::size_t relayDeserialized = 0;
-        // Open transactions in the snapshot applied outside modifyMutex_.
-        std::size_t snapTxs = 0;
-        // Open transactions added after the snapshot, applied under modifyMutex_.
-        std::size_t deltaTxs = 0;
-    };
-
     /**
      * Apply each transaction of `from` that neither `check` nor `except` holds to `view`, in
      * key order.
@@ -224,6 +295,43 @@ private:
         OrderedTxs& retries,
         std::map<uint256, TxSeenTime>& retriedSeen,
         ApplyFlags flags,
+        beast::Journal j,
+        AcceptCounts& counts);
+
+    /**
+     * Apply the open transaction `tx` to `view` with retry.
+     *
+     * A retriable failure goes to `retries` and `seen` to `retriedSeen`; otherwise `view`
+     * keeps `seen` as the transaction's first-seen time if it holds the transaction.
+     */
+    static void
+    applyOpenTx(
+        Application& app,
+        OpenView& view,
+        uint256 const& txId,
+        std::shared_ptr<STTx const> const& tx,
+        TxSeenTime seen,
+        OrderedTxs& retries,
+        std::map<uint256, TxSeenTime>& retriedSeen,
+        ApplyFlags flags,
+        beast::Journal j);
+
+    /**
+     * Apply each transaction of `from` that `ledger` does not hold to the empty `view`
+     * through the access-set scheduler, as one retry pass in key order would.
+     *
+     * When one of them is a Batch they are applied one at a time in key order instead.
+     * Outcomes go to `retries`, `retriedSeen` and the first-seen times of `view` as
+     * applyOpenTxs() records them.
+     */
+    void
+    applyOpenTxsScheduled(
+        Application& app,
+        OpenView& view,
+        std::shared_ptr<Ledger const> const& ledger,
+        OpenView const& from,
+        OrderedTxs& retries,
+        std::map<uint256, TxSeenTime>& retriedSeen,
         beast::Journal j,
         AcceptCounts& counts);
 

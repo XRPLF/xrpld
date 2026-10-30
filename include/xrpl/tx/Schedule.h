@@ -194,7 +194,9 @@ struct ScheduledApplyResult
  * Every applied transaction's metadata carries the TransactionIndex a serial
  * pass over a fresh view of `closed` would give it: its rank, in input order,
  * among the transactions that applied. The ledger written to `to` is therefore
- * byte-identical to the serial pass, transaction tree included.
+ * byte-identical to the serial pass, transaction tree included. When `closed`
+ * is an open view, the groups apply as open-ledger views and their
+ * transactions carry no metadata, as in a serial pass over an open view.
  *
  * @param registry     service registry used by the apply pipeline.
  * @param closed       the immutable snapshot the schedule was computed against.

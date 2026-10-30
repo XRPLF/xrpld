@@ -651,6 +651,58 @@ TEST(ScheduledApply, retry_and_fail_outcomes_match_serial_pass)
     EXPECT_EQ(serialOutcomes[3], ApplyTransactionResult::Retry);
 }
 
+TEST(ScheduledApply, open_view_matches_serial_open_pass)
+{
+    // Over an open view of the closed ledger the groups apply as open-ledger views, which
+    // record transactions without metadata.
+    TxTest env;
+    Account const a("a"), b("b"), c("c"), d("d"), e("e"), f("f");
+    std::vector<Account const*> const accounts{&a, &b, &c, &d, &e, &f};
+    for (auto const* acct : accounts)
+        env.createAccount(*acct, XRP(10000));
+    env.close();
+
+    auto const& closed = *env.getClosedLedgerPtr();
+    auto const seqA = env.getAccountRoot(a.id()).getSequence();
+    std::vector<std::shared_ptr<STTx const>> const txns{
+        payment(a, b, XRP(7), seqA),
+        payment(c, d, XRP(3), env.getAccountRoot(c.id()).getSequence()),
+        payment(e, f, XRP(5), env.getAccountRoot(e.id()).getSequence()),
+        payment(a, b, XRP(2), seqA + 1),
+    };
+
+    auto& registry = env.getServiceRegistry();
+    auto const j = registry.getJournal("apply");
+    OpenView serial(kOpenLedger, &closed, closed.rules());
+    std::vector<ApplyTransactionResult> serialOutcomes;
+    serialOutcomes.reserve(txns.size());
+    for (auto const& tx : txns)
+        serialOutcomes.push_back(applyTransaction(registry, serial, *tx, true, TapNone, j));
+
+    OpenView const base(kOpenLedger, &closed, closed.rules());
+    OpenView to(kOpenLedger, &closed, closed.rules());
+    auto const res = applySchedule(registry, base, to, scheduleApply(txns, base), true, j, 4);
+
+    EXPECT_FALSE(res.fullySerial);
+    EXPECT_EQ(res.groupCount, 3u);
+    EXPECT_EQ(res.outcomes, serialOutcomes);
+    EXPECT_EQ(to.txCount(), serial.txCount());
+    for (auto const& tx : txns)
+    {
+        auto const [stx, meta] = to.txRead(tx->getTransactionID());
+        EXPECT_TRUE(stx);
+        EXPECT_FALSE(meta);
+    }
+    for (auto const* acct : accounts)
+    {
+        auto const want = serial.read(keylet::account(acct->id()));
+        auto const got = to.read(keylet::account(acct->id()));
+        ASSERT_TRUE(want && got);
+        EXPECT_EQ(got->getFieldAmount(sfBalance), want->getFieldAmount(sfBalance));
+        EXPECT_EQ(got->getFieldU32(sfSequence), want->getFieldU32(sfSequence));
+    }
+}
+
 TEST(ScheduledApply, shared_delegatee_matches_serial)
 {
     // Two delegators authorizing one delegatee both write the delegatee's owner

@@ -452,14 +452,16 @@ withTransactionIndex(Serializer const& meta, std::uint32_t index)
 }
 
 // Forwards a group view's writes to the merge target, rewriting each
-// transaction's metadata to carry its TransactionIndex from `indices`.
+// transaction's metadata to carry its TransactionIndex from `indices`; an open
+// view's transactions carry no metadata and pass unchanged.
 class IndexingTxsView final : public TxsRawView
 {
 public:
     IndexingTxsView(
         TxsRawView& to,
-        std::unordered_map<uint256, std::uint32_t, beast::Uhash<>> const& indices)
-        : to_(to), indices_(indices)
+        std::unordered_map<uint256, std::uint32_t, beast::Uhash<>> const& indices,
+        bool open)
+        : to_(to), indices_(indices), open_(open)
     {
     }
 
@@ -495,7 +497,7 @@ public:
     {
         auto const it = indices_.find(key);
         XRPL_ASSERT(
-            it != indices_.end() && metaData,
+            it != indices_.end() && (metaData || open_),
             "xrpl::IndexingTxsView::rawTxInsert : applied transaction with metadata");
         if (it == indices_.end() || !metaData)
         {
@@ -508,6 +510,7 @@ public:
 private:
     TxsRawView& to_;
     std::unordered_map<uint256, std::uint32_t, beast::Uhash<>> const& indices_;
+    bool open_;
 };
 
 // Records the key of every ledger entry a view writes; transactions are ignored.
@@ -675,7 +678,7 @@ applySchedule(
         }
 
         // Merge the disjoint write-sets in fixed group order.
-        IndexingTxsView target(views.stage ? *views.stage : to, indices);
+        IndexingTxsView target(views.stage ? *views.stage : to, indices, closed.open());
         for (auto const& slot : slots)
             slot->view.apply(target);
         res.mergeUs += perf::elapsedUs(stepStart);

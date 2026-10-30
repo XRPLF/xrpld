@@ -862,13 +862,6 @@ RCLConsensus::Adaptor::doAccept(
             }
         }
 
-        // Build new open ledger
-        std::unique_lock lock{app_.getMasterMutex(), std::defer_lock};
-        std::unique_lock sl{ledgerMaster_.peekMutex(), std::defer_lock};
-        stepStart = SteadyClock::now();
-        std::lock(lock, sl);
-        lockUs = perf::elapsedUs(stepStart);
-
         auto const lastVal = ledgerMaster_.getValidatedLedger();
         std::optional<Rules> rules;
         if (lastVal)
@@ -879,14 +872,22 @@ RCLConsensus::Adaptor::doAccept(
         {
             rules.emplace(app_.config().features);
         }
+        // Build the new open view before the locks, so submits do not wait behind it.
+        auto prepared = app_.getOpenLedger().prepare(
+            app_, *rules, built.ledger, anyDisputes, retriableTxs, TapNone);
+
+        // Build new open ledger
+        std::unique_lock lock{app_.getMasterMutex(), std::defer_lock};
+        std::unique_lock sl{ledgerMaster_.peekMutex(), std::defer_lock};
+        stepStart = SteadyClock::now();
+        std::lock(lock, sl);
+        lockUs = perf::elapsedUs(stepStart);
+
         stepStart = SteadyClock::now();
         app_.getOpenLedger().accept(
             app_,
-            *rules,
-            built.ledger,
+            prepared,
             localTxs_.getTxSet(),
-            anyDisputes,
-            retriableTxs,
             TapNone,
             "consensus",
             [&](OpenView& view, beast::Journal j) {

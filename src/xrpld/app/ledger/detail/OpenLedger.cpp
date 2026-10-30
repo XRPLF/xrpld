@@ -20,10 +20,13 @@
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/TxFlags.h>
+#include <xrpl/protocol/TxFormats.h>
 #include <xrpl/server/NetworkOPs.h>
 #include <xrpl/shamap/SHAMap.h>
+#include <xrpl/tx/Schedule.h>
 #include <xrpl/tx/apply.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -87,6 +90,53 @@ OpenLedger::modify(ModifyType const& f)
     return changed;
 }
 
+OpenLedger::Prepared
+OpenLedger::prepare(
+    Application& app,
+    Rules const& rules,
+    std::shared_ptr<Ledger const> const& ledger,
+    bool retriesFirst,
+    OrderedTxs const& retries,
+    ApplyFlags flags)
+{
+    auto const start = std::chrono::steady_clock::now();
+    Prepared p;
+    p.ledger = ledger;
+    p.retriesFirst = retriesFirst;
+    p.input = retries;
+    p.retries = retries;
+    p.next = create(rules, ledger);
+    if (retriesFirst)
+    {
+        // Handle disputed tx, outside lock
+        applyRetries(app, *p.next, p.retries, flags, j_);
+    }
+
+    // Apply the tx of a snapshot of the open view outside the lock, so modify() is not blocked.
+    auto const snapStart = std::chrono::steady_clock::now();
+    {
+        std::scoped_lock const lock(currentMutex_);
+        p.snap = current_;
+        p.generation = generation_;
+    }
+    p.counts.snapTxs = p.snap->txCount();
+    // The scheduler reads `ledger` alone, so it runs only while the new view holds nothing.
+    if (app.config().parallelApplyEnabled && flags == TapNone && p.next->txCount() == 0)
+    {
+        applyOpenTxsScheduled(
+            app, *p.next, ledger, *p.snap, p.retries, p.retriedSeen, j_, p.counts);
+    }
+    else
+    {
+        applyOpenTxs(
+            app, *p.next, *ledger, *p.snap, nullptr, p.retries, p.retriedSeen, flags, j_, p.counts);
+    }
+    p.snapUs = perf::elapsedUs(snapStart);
+    JLOG(j_.debug()) << "accept snapshot seq=" << ledger->seq() << " txs=" << p.counts.snapTxs;
+    p.prepareUs = perf::elapsedUs(start);
+    return p;
+}
+
 void
 OpenLedger::accept(
     Application& app,
@@ -99,27 +149,30 @@ OpenLedger::accept(
     std::string_view suffix,
     ModifyType const& f)
 {
-    auto const start = std::chrono::steady_clock::now();
-    JLOG(j_.trace()) << "accept ledger " << ledger->seq() << " " << suffix;
-    // One accept at a time, so the open view only grows between the snapshot and the lock.
-    std::scoped_lock const acceptLock(acceptMutex_);
-    AcceptCounts counts;
-    auto next = create(rules, ledger);
-    if (retriesFirst)
-    {
-        // Handle disputed tx, outside lock
-        applyRetries(app, *next, retries, flags, j_);
-    }
+    auto prepared = prepare(app, rules, ledger, retriesFirst, retries, flags);
+    accept(app, prepared, locals, flags, suffix, f);
+    retries = std::move(prepared.retries);
+}
 
-    // Apply the tx of a snapshot of the open view outside the lock, so modify() is not blocked.
-    auto const snapStart = std::chrono::steady_clock::now();
-    auto snap = current();
-    counts.snapTxs = snap->txCount();
-    // First-seen times of open transactions left for the retry passes.
-    std::map<uint256, TxSeenTime> retriedSeen;
-    applyOpenTxs(app, *next, *ledger, *snap, nullptr, retries, retriedSeen, flags, j_, counts);
-    auto const snapUs = perf::elapsedUs(snapStart);
-    JLOG(j_.debug()) << "accept snapshot seq=" << ledger->seq() << " txs=" << counts.snapTxs;
+void
+OpenLedger::accept(
+    Application& app,
+    Prepared& prepared,
+    OrderedTxs const& locals,
+    ApplyFlags flags,
+    std::string_view suffix,
+    ModifyType const& f)
+{
+    auto const start = std::chrono::steady_clock::now();
+    auto const& ledger = prepared.ledger;
+    auto& counts = prepared.counts;
+    auto& retries = prepared.retries;
+    auto& retriedSeen = prepared.retriedSeen;
+    JLOG(j_.trace()) << "accept ledger " << ledger->seq() << " " << suffix;
+    // One accept at a time, so only modify() changes the open view while this one runs.
+    std::scoped_lock const acceptLock(acceptMutex_);
+    auto next = prepared.next;
+    bool fallback = false;
 
     std::shared_ptr<OpenView const> replaced;
     std::size_t openTxs = 0;
@@ -134,16 +187,31 @@ OpenLedger::accept(
         lockUs = perf::elapsedUs(lockStart);
         auto const underLockStart = std::chrono::steady_clock::now();
         openTxs = current_->txCount();
-        // Apply tx added to the open view since the snapshot; modify() only adds tx
-        if (current_ != snap)
+        if (generation_ != prepared.generation)
         {
+            // Another accept replaced the snapshot's view, so rebuild from the open view serially.
+            fallback = true;
+            auto const rules = next->rules();
+            counts = AcceptCounts{};
+            retries = prepared.input;
+            retriedSeen.clear();
+            next = create(rules, ledger);
+            if (prepared.retriesFirst)
+                applyRetries(app, *next, retries, flags, j_);
+            counts.deltaTxs = openTxs;
+            applyOpenTxs(
+                app, *next, *ledger, *current_, nullptr, retries, retriedSeen, flags, j_, counts);
+        }
+        else if (current_ != prepared.snap)
+        {
+            // Apply tx added to the open view since the snapshot; modify() only adds tx
             counts.deltaTxs = openTxs - counts.snapTxs;
             applyOpenTxs(
                 app,
                 *next,
                 *ledger,
                 *current_,
-                snap.get(),
+                prepared.snap.get(),
                 retries,
                 retriedSeen,
                 flags,
@@ -174,6 +242,7 @@ OpenLedger::accept(
         {
             std::scoped_lock const lock2(currentMutex_);
             replaced = std::exchange(current_, next);
+            ++generation_;
         }
         underLockUs = perf::elapsedUs(underLockStart);
     }
@@ -185,7 +254,7 @@ OpenLedger::accept(
 
     // Free the replaced views outside the locks.
     replaced.reset();
-    snap.reset();
+    prepared.snap.reset();
 
     JLOG(perfJ_.info()) << "openaccept seq=" << ledger->seq() << " txs=" << openTxs
                         << " skipped=" << counts.skipped << " reapplied=" << counts.reapplied
@@ -195,9 +264,12 @@ OpenLedger::accept(
                         << " relayed=" << counts.relayed
                         << " relay_deserialized=" << counts.relayDeserialized
                         << " snap_txs=" << counts.snapTxs << " delta_txs=" << counts.deltaTxs
-                        << " snap_us=" << snapUs << " lock_us=" << lockUs
-                        << " under_lock_us=" << underLockUs << " relay_us=" << relayUs
-                        << " total_us=" << perf::elapsedUs(start);
+                        << " parallel=" << (counts.parallel ? 1 : 0) << " groups=" << counts.groups
+                        << " fallback=" << (fallback ? 1 : 0)
+                        << " prepare_us=" << prepared.prepareUs << " snap_us=" << prepared.snapUs
+                        << " lock_us=" << lockUs << " under_lock_us=" << underLockUs
+                        << " relay_us=" << relayUs
+                        << " total_us=" << prepared.prepareUs + perf::elapsedUs(start);
 }
 
 void
@@ -271,17 +343,16 @@ OpenLedger::applyOpenTxs(
         {
             ++counts.deserialized;
             SerialIter sit(txn);
-            auto const tx = std::make_shared<STTx const>(sit);
-            if (applyOne(app, view, tx, true, flags, j) == Result::Retry)
-            {
-                retries.insert(tx);
-                retriedSeen[txId] = seen;
-            }
-            else
-            {
-                // Also covers a disputed transaction the retries-first pass applied.
-                view.keepTxSeen(txId, seen);
-            }
+            applyOpenTx(
+                app,
+                view,
+                txId,
+                std::make_shared<STTx const>(sit),
+                seen,
+                retries,
+                retriedSeen,
+                flags,
+                j);
         }
         catch (std::exception const& e)
         {
@@ -295,6 +366,110 @@ OpenLedger::applyOpenTxs(
     else
     {
         from.visitTxs(applyTx);
+    }
+}
+
+void
+OpenLedger::applyOpenTx(
+    Application& app,
+    OpenView& view,
+    uint256 const& txId,
+    std::shared_ptr<STTx const> const& tx,
+    TxSeenTime seen,
+    OrderedTxs& retries,
+    std::map<uint256, TxSeenTime>& retriedSeen,
+    ApplyFlags flags,
+    beast::Journal j)
+{
+    if (applyOne(app, view, tx, true, flags, j) == Result::Retry)
+    {
+        retries.insert(tx);
+        retriedSeen[txId] = seen;
+    }
+    else
+    {
+        // Also covers a disputed transaction the retries-first pass applied.
+        view.keepTxSeen(txId, seen);
+    }
+}
+
+void
+OpenLedger::applyOpenTxsScheduled(
+    Application& app,
+    OpenView& view,
+    std::shared_ptr<Ledger const> const& ledger,
+    OpenView const& from,
+    OrderedTxs& retries,
+    std::map<uint256, TxSeenTime>& retriedSeen,
+    beast::Journal j,
+    AcceptCounts& counts)
+{
+    struct OpenTx
+    {
+        uint256 id;
+        std::shared_ptr<STTx const> tx;
+        TxSeenTime seen;
+    };
+    std::vector<OpenTx> open;
+    from.visitTxs([&](uint256 const& txId, Slice txn, TxSeenTime seen) {
+        if (ledger->txExists(txId))
+        {
+            ++counts.skipped;
+            return;
+        }
+        ++counts.reapplied;
+        try
+        {
+            ++counts.deserialized;
+            SerialIter sit(txn);
+            open.push_back({.id = txId, .tx = std::make_shared<STTx const>(sit), .seen = seen});
+        }
+        catch (std::exception const& e)
+        {
+            JLOG(j.error()) << "OpenLedger::apply: Caught exception: " << e.what();
+        }
+    });
+
+    // The scheduler applies a Batch's inner transactions and applyOne does not, so a Batch
+    // keeps the serial path.
+    if (std::ranges::any_of(open, [](OpenTx const& o) { return o.tx->getTxnType() == ttBATCH; }))
+    {
+        for (auto const& o : open)
+        {
+            try
+            {
+                applyOpenTx(app, view, o.id, o.tx, o.seen, retries, retriedSeen, TapNone, j);
+            }
+            catch (std::exception const& e)
+            {
+                JLOG(j.error()) << "OpenLedger::apply: Caught exception: " << e.what();
+            }
+        }
+        return;
+    }
+
+    std::vector<std::shared_ptr<STTx const>> ordered;
+    ordered.reserve(open.size());
+    for (auto const& o : open)
+        ordered.push_back(o.tx);
+    // An empty open view of `ledger`, so the groups apply as open-ledger views.
+    auto const base = create(view.rules(), ledger);
+    auto const workers = app.config().parallelApplyWorkers;
+    auto const sched = scheduleApply(ordered, *base, scheduleGroupCap(ordered.size(), workers));
+    auto const res = applySchedule(app, *base, view, sched, true, j, workers);
+    counts.parallel = true;
+    counts.groups = res.groupCount;
+    for (std::size_t i = 0; i < open.size(); ++i)
+    {
+        if (res.outcomes[i] == ApplyTransactionResult::Retry)
+        {
+            retries.insert(open[i].tx);
+            retriedSeen[open[i].id] = open[i].seen;
+        }
+        else
+        {
+            view.keepTxSeen(open[i].id, open[i].seen);
+        }
     }
 }
 
