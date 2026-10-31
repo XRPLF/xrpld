@@ -1444,7 +1444,9 @@ PeerImp::handleTransaction(
             auto const queuedAt = PeerTxStats::Clock::now();
             bool const deferred = m->has_deferred() && m->deferred();
             // [tx_relay] free_valid: the job takes the receive charge unless it relays as new.
-            bool const freeIfRelayed = !batch && app_.config().txRelayFreeValid && checksOnce();
+            auto const& batches = overlay_.txBatches();
+            bool const freeIfRelayed = !batch && app_.config().txRelayFreeValid &&
+                (batches.validatorPath() || batches.relayOnly());
             bool const queued = app_.getJobQueue().addJob(
                 JtTransaction,
                 "RcvCheckTx",
@@ -3336,14 +3338,6 @@ PeerImp::checkTransaction(
         charge(resource::kFeeInvalidData, "tx "s + ex.what());
     }
     return false;
-}
-
-bool
-PeerImp::checksOnce() const
-{
-    auto const& batches = overlay_.txBatches();
-    return batches.validatorPath() ||
-        (app_.config().txRelayMode == TxRelayMode::Check && !batches.authoring());
 }
 
 // Called from our JobQueue

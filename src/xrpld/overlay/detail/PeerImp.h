@@ -690,14 +690,6 @@ private:
         std::chrono::system_clock::time_point firstSeen,
         bool deferred);
 
-    /**
-     * @return true when a peer transaction is checked once and relayed or batched, never applied
-     *         here: a validator on the batch path, or a [tx_relay] mode=check node that does not
-     *         author batches
-     */
-    [[nodiscard]] bool
-    checksOnce() const;
-
     void
     checkPropose(
         bool isTrusted,
