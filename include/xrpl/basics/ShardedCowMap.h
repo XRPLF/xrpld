@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -20,11 +21,14 @@ namespace xrpl {
  * copies one pointer and the first write after a copy clones that one map.
  * Once it holds more than SplitSize keys it is split, for good, into
  * 2^ShardBits shards by the top ShardBits bits of the key, each a `std::map`
- * held by `std::shared_ptr`. The shard pointers live in one table, itself held
- * by `std::shared_ptr`, so copying a split map still copies one pointer. A
- * write to a split map clones the table if another copy holds it, then clones
- * the shard holding the key if another table holds it; every other shard stays
- * shared. Small maps never pay for the table.
+ * held by `std::shared_ptr`. The shard pointers live in 2^(ShardBits/2) groups
+ * of 2^(ShardBits - ShardBits/2), each group held by `std::shared_ptr` from one
+ * table, itself held by `std::shared_ptr`, so copying a split map still copies
+ * one pointer. A write to a split map clones the table if another copy holds
+ * it, then the group holding the key if another table holds it, then the shard
+ * holding the key if another group holds it; every other group and shard stays
+ * shared. With ShardBits 12 the first write after a copy copies two arrays of
+ * 64 pointers, not one of 4,096. Small maps never pay for the table.
  *
  * `Key` must be a byte sequence of at least two bytes (`data()`, `size()`)
  * whose `operator<` is lexicographic on unsigned bytes, as `BaseUInt` is. Then
@@ -34,7 +38,7 @@ namespace xrpl {
  *
  * Thread safety: copies that share storage may be used from different threads
  * at once, any number of readers per copy or one writer per copy, because a
- * write never changes a map or table that another copy can reach.
+ * write never changes a map, group or table that another copy can reach.
  *
  * Iterators: a `ConstIterator` stays valid while the copy it came from lives,
  * its element is not erased and that copy is not split, and keeps walking the
@@ -56,16 +60,71 @@ public:
     using ShardType = std::map<Key, T, std::less<>>;
 
     static constexpr std::size_t kShardCount = std::size_t{1} << ShardBits;
+    static constexpr std::size_t kGroupCount = std::size_t{1} << (ShardBits / 2);
 
 private:
-    static constexpr std::size_t kWordBits = 64;
-    static constexpr std::size_t kWords = (kShardCount + kWordBits - 1) / kWordBits;
+    // A shard index is its group in the high bits and its slot in the group in the low bits.
+    static constexpr std::size_t kSlotBits = ShardBits - (ShardBits / 2);
+    static constexpr std::size_t kGroupShards = std::size_t{1} << kSlotBits;
+    static constexpr std::size_t kSlotMask = kGroupShards - 1;
+    static_assert(kGroupCount * kGroupShards == kShardCount, "groups must cover every shard");
+    static_assert(
+        kGroupCount <= kGroupShards && kGroupShards <= 2 * kGroupCount,
+        "a group holds as many shards as there are groups, or twice as many");
 
+    static constexpr std::size_t kWordBits = 64;
+
+    // One bit per slot of N; bit i set means slot i holds at least one key.
+    template <std::size_t N>
+    struct Occupied
+    {
+        std::array<std::uint64_t, (N + kWordBits - 1) / kWordBits> words{};
+
+        void
+        set(std::size_t i)
+        {
+            words[i / kWordBits] |= std::uint64_t{1} << (i % kWordBits);
+        }
+
+        void
+        reset(std::size_t i)
+        {
+            words[i / kWordBits] &= ~(std::uint64_t{1} << (i % kWordBits));
+        }
+
+        [[nodiscard]] bool
+        none() const
+        {
+            return std::ranges::all_of(words, [](std::uint64_t word) { return word == 0; });
+        }
+
+        // The first set bit at or after `from`, or N if there is none.
+        [[nodiscard]] std::size_t
+        next(std::size_t from) const
+        {
+            while (from < N)
+            {
+                auto const word = from / kWordBits;
+                auto const bits = words[word] >> (from % kWordBits);
+                if (bits != 0)
+                    return from + static_cast<std::size_t>(std::countr_zero(bits));
+                from = (word + 1) * kWordBits;
+            }
+            return N;
+        }
+    };
+
+    struct Group
+    {
+        Occupied<kGroupShards> occupied;
+        std::array<std::shared_ptr<ShardType>, kGroupShards> shards{};
+    };
+
+    // Bit g set means group g holds at least one key, so it is non-null.
     struct Table
     {
-        // Bit i set means shard i holds at least one key.
-        std::array<std::uint64_t, kWords> occupied{};
-        std::array<std::shared_ptr<ShardType>, kShardCount> shards{};
+        Occupied<kGroupCount> occupied;
+        std::array<std::shared_ptr<Group>, kGroupCount> groups{};
     };
 
     // Every key while the map is not split; null once it is, or when empty.
@@ -74,18 +133,28 @@ private:
     std::shared_ptr<Table> table_;
     size_type size_ = 0;
 
+    // The first occupied shard at or after `from`, or kShardCount if there is none.
     static std::size_t
     nextOccupied(Table const& table, std::size_t from)
     {
-        while (from < kShardCount)
+        auto const first = from >> kSlotBits;
+        for (auto group = table.occupied.next(first); group < kGroupCount;
+             group = table.occupied.next(group + 1))
         {
-            auto const word = from / kWordBits;
-            auto const bits = table.occupied[word] >> (from % kWordBits);
-            if (bits != 0)
-                return from + static_cast<std::size_t>(std::countr_zero(bits));
-            from = (word + 1) * kWordBits;
+            auto const slot =
+                table.groups[group]->occupied.next(group == first ? from & kSlotMask : 0);
+            if (slot < kGroupShards)
+                return (group << kSlotBits) | slot;
         }
         return kShardCount;
+    }
+
+    // The shard map at `index` in `table`, or nullptr if it holds none.
+    static ShardType const*
+    shardAt(Table const& table, std::size_t index)
+    {
+        auto const& group = table.groups[index >> kSlotBits];
+        return group ? group->shards[index & kSlotMask].get() : nullptr;
     }
 
 public:
@@ -167,7 +236,7 @@ public:
             index_ = table_ == nullptr ? kShardCount : nextOccupied(*table_, from);
             if (index_ == kShardCount)
                 return;
-            auto const& shard = *table_->shards[index_];
+            auto const& shard = *shardAt(*table_, index_);
             it_ = shard.begin();
             end_ = shard.end();
         }
@@ -256,7 +325,26 @@ public:
     [[nodiscard]] ShardType const*
     shard(std::size_t index) const
     {
-        return table_ ? table_->shards[index].get() : nullptr;
+        return table_ ? shardAt(*table_, index) : nullptr;
+    }
+
+    /**
+     * For tests: the number of groups of shards this map and `other` hold
+     * through the same pointer.
+     */
+    [[nodiscard]] std::size_t
+    sharedGroups(ShardedCowMap const& other) const
+    {
+        if (!table_ || !other.table_)
+            return 0;
+        std::size_t shared = 0;
+        for (std::size_t i = 0; i < kGroupCount; ++i)
+        {
+            auto const& group = table_->groups[i];
+            if (group && group == other.table_->groups[i])
+                ++shared;
+        }
+        return shared;
     }
 
     [[nodiscard]] size_type
@@ -399,14 +487,14 @@ private:
     [[nodiscard]] ShardType const*
     mapFor(std::size_t index) const
     {
-        return table_ ? table_->shards[index].get() : whole_.get();
+        return table_ ? shardAt(*table_, index) : whole_.get();
     }
 
-    // The pointer holding keys of shard `index`.
+    // The pointer holding keys of shard `index`; once split, its group must exist.
     std::shared_ptr<ShardType>&
     slot(std::size_t index)
     {
-        return table_ ? table_->shards[index] : whole_;
+        return table_ ? table_->groups[index >> kSlotBits]->shards[index & kSlotMask] : whole_;
     }
 
     template <class Bound>
@@ -423,13 +511,20 @@ private:
         return ConstIterator(table_.get(), index + 1);
     }
 
-    // True when no other copy can reach the table or the map holding shard `index`.
+    // True when no other copy can reach the table, group or map holding shard `index`.
     [[nodiscard]] bool
     owns(std::size_t index) const
     {
-        if (table_ && table_.use_count() != 1)
-            return false;
-        auto const& map = table_ ? table_->shards[index] : whole_;
+        if (table_)
+        {
+            if (table_.use_count() != 1)
+                return false;
+            auto const& group = table_->groups[index >> kSlotBits];
+            if (!group || group.use_count() != 1)
+                return false;
+        }
+        auto const& map =
+            table_ ? table_->groups[index >> kSlotBits]->shards[index & kSlotMask] : whole_;
         if (!map || map.use_count() != 1)
             return false;
         // Orders the last co-owner's reads, released with its count, before our writes.
@@ -446,23 +541,34 @@ private:
         return writable(index);
     }
 
+    // Points `ptr` at an object no other owner can reach: new if null, a clone if shared.
+    template <class U>
+    static U&
+    own(std::shared_ptr<U>& ptr)
+    {
+        if (!ptr)
+        {
+            ptr = std::make_shared<U>();
+        }
+        else if (ptr.use_count() != 1)
+        {
+            ptr = std::make_shared<U>(*ptr);
+        }
+        else
+        {
+            // Orders the last co-owner's reads, released with its count, before our writes.
+            std::atomic_thread_fence(std::memory_order_acquire);
+        }
+        return *ptr;
+    }
+
     ShardType&
     writable(std::size_t index)
     {
-        if (table_ && table_.use_count() != 1)
-            table_ = std::make_shared<Table>(*table_);
-        auto& map = slot(index);
-        if (!map)
-        {
-            map = std::make_shared<ShardType>();
-        }
-        else if (map.use_count() != 1)
-        {
-            map = std::make_shared<ShardType>(*map);
-        }
-        // Orders the last co-owner's reads, released with its count, before our writes.
-        std::atomic_thread_fence(std::memory_order_acquire);
-        return *map;
+        if (!table_)
+            return own(whole_);
+        auto& group = own(own(table_).groups[index >> kSlotBits]);
+        return own(group.shards[index & kSlotMask]);
     }
 
     // Moves every key into shards, or copies them if another copy holds the map.
@@ -471,11 +577,17 @@ private:
     {
         auto table = std::make_shared<Table>();
         auto place = [&table](std::size_t index) -> ShardType& {
-            auto& shard = table->shards[index];
+            auto& group = table->groups[index >> kSlotBits];
+            if (!group)
+            {
+                group = std::make_shared<Group>();
+                table->occupied.set(index >> kSlotBits);
+            }
+            auto& shard = group->shards[index & kSlotMask];
             if (!shard)
             {
                 shard = std::make_shared<ShardType>();
-                table->occupied[index / kWordBits] |= std::uint64_t{1} << (index % kWordBits);
+                group->occupied.set(index & kSlotMask);
             }
             return *shard;
         };
@@ -506,7 +618,10 @@ private:
     {
         ++size_;
         if (table_)
-            table_->occupied[index / kWordBits] |= std::uint64_t{1} << (index % kWordBits);
+        {
+            table_->groups[index >> kSlotBits]->occupied.set(index & kSlotMask);
+            table_->occupied.set(index >> kSlotBits);
+        }
     }
 
     void
@@ -514,11 +629,18 @@ private:
     {
         --size_;
         auto& map = slot(index);
-        if (map->empty())
+        if (!map->empty())
+            return;
+        map.reset();
+        if (!table_)
+            return;
+        auto& group = table_->groups[index >> kSlotBits];
+        group->occupied.reset(index & kSlotMask);
+        // An emptied group is freed so a set bit always names a live group.
+        if (group->occupied.none())
         {
-            map.reset();
-            if (table_)
-                table_->occupied[index / kWordBits] &= ~(std::uint64_t{1} << (index % kWordBits));
+            group.reset();
+            table_->occupied.reset(index >> kSlotBits);
         }
     }
 };

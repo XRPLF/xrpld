@@ -20,6 +20,10 @@ using Map = ShardedCowMap<uint256, std::uint64_t>;
 // Splits into shards past 8 keys, and on the first key.
 using SplitEarly = ShardedCowMap<uint256, std::uint64_t, 12, 8>;
 using AlwaysSharded = ShardedCowMap<uint256, std::uint64_t, 12, 0>;
+// The narrowest, an odd and the widest split.
+using OneBit = ShardedCowMap<uint256, std::uint64_t, 1, 0>;
+using SevenBits = ShardedCowMap<uint256, std::uint64_t, 7, 8>;
+using SixteenBits = ShardedCowMap<uint256, std::uint64_t, 16, 0>;
 using Model = std::map<uint256, std::uint64_t>;
 
 // Keys drawn from a few top-byte prefixes so some shards stay empty, others
@@ -250,6 +254,13 @@ TEST(ShardedCowMap, random_operations_match_std_map_always_sharded)
     randomOperationsMatchStdMap<AlwaysSharded>();
 }
 
+TEST(ShardedCowMap, random_operations_match_std_map_other_shard_bits)
+{
+    randomOperationsMatchStdMap<OneBit>();
+    randomOperationsMatchStdMap<SevenBits>();
+    randomOperationsMatchStdMap<SixteenBits>();
+}
+
 TEST(ShardedCowMap, mutating_a_copy_leaves_the_original_unchanged)
 {
     beast::XorShiftEngine rng(7);
@@ -332,6 +343,60 @@ TEST(ShardedCowMap, copy_shares_untouched_shards)
     auto const* shared = copy.shard(Map::shardOf(other));
     copy.insertOrAssign(other, 44);
     EXPECT_EQ(copy.shard(Map::shardOf(other)), shared);
+}
+
+TEST(ShardedCowMap, a_write_to_a_copy_clones_one_group_and_one_shard)
+{
+    beast::XorShiftEngine rng(11);
+    Map original;
+    for (int i = 0; i < 20000; ++i)
+    {
+        uint256 key;
+        for (auto& byte : key)
+            byte = static_cast<std::uint8_t>(rng());
+        original.tryEmplace(key, i);
+    }
+    constexpr auto groupShards = Map::kShardCount / Map::kGroupCount;
+
+    Map copy(original);
+    EXPECT_EQ(copy.sharedGroups(original), Map::kGroupCount);
+
+    auto const key = original.begin()->first;
+    auto const touched = Map::shardOf(key);
+    copy.insertOrAssign(key, 42);
+    EXPECT_EQ(copy.sharedGroups(original), Map::kGroupCount - 1);
+    for (std::size_t i = 0; i < Map::kShardCount; ++i)
+    {
+        if (i == touched)
+        {
+            EXPECT_NE(copy.shard(i), original.shard(i));
+        }
+        else
+        {
+            EXPECT_EQ(copy.shard(i), original.shard(i));
+        }
+    }
+
+    // A write to another shard of the same group clones no other group.
+    auto sameGroup = key;
+    sameGroup.data()[1] ^= 0x10;
+    ASSERT_EQ(Map::shardOf(sameGroup) / groupShards, touched / groupShards);
+    ASSERT_NE(Map::shardOf(sameGroup), touched);
+    ASSERT_FALSE(original.contains(sameGroup));
+    copy.insertOrAssign(sameGroup, 43);
+    EXPECT_EQ(copy.sharedGroups(original), Map::kGroupCount - 1);
+
+    // A write to another group clones that group.
+    auto otherGroup = key;
+    otherGroup.data()[0] ^= 0x80;
+    ASSERT_NE(Map::shardOf(otherGroup) / groupShards, touched / groupShards);
+    ASSERT_FALSE(original.contains(otherGroup));
+    copy.insertOrAssign(otherGroup, 44);
+    EXPECT_EQ(copy.sharedGroups(original), Map::kGroupCount - 2);
+    EXPECT_EQ(original.sharedGroups(copy), Map::kGroupCount - 2);
+    EXPECT_FALSE(original.contains(sameGroup));
+    EXPECT_FALSE(original.contains(otherGroup));
+    EXPECT_NE(original.find(key)->second, 42u);
 }
 
 TEST(ShardedCowMap, erasing_the_last_key_of_a_shard_empties_it)
