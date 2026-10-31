@@ -14,6 +14,7 @@
 #include <xrpld/app/consensus/RCLConsensus.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/Transaction.h>
+#include <xrpld/app/misc/TxQ.h>
 #include <xrpld/core/Config.h>
 #include <xrpld/overlay/CheckWithoutApply.h>
 #include <xrpld/overlay/Overlay.h>
@@ -23,16 +24,20 @@
 
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/basics/strHex.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/config/Constants.h>
 #include <xrpl/consensus/ConsensusParms.h>
+#include <xrpl/core/HashRouter.h>
 #include <xrpl/core/JobQueue.h>
+#include <xrpl/json/json_value.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/SeqProxy.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/Units.h>
+#include <xrpl/protocol/jss.h>
 #include <xrpl/resource/Fees.h>
 #include <xrpl/server/NetworkOPs.h>
 #include <xrpl/shamap/SHAMap.h>
@@ -352,18 +357,35 @@ class TMTransaction_test : public beast::unit_test::Suite
             BEAST_EXPECT(sent.front().firstseen() == txSeenMs(t0));
     }
 
-    // A hub on [tx_relay] `mode`, funded alice and bob, whose Perf lines land in `store`.
+    // An Env on `cfg`, funded alice and bob, whose Perf lines land in `store`.
     std::unique_ptr<Env>
-    makeHub(TxRelayMode mode, std::shared_ptr<PerfLines::Store> const& store)
+    makeFunded(std::unique_ptr<Config> cfg, std::shared_ptr<PerfLines::Store> const& store)
     {
-        auto cfg = envconfig();
-        cfg->txRelayMode = mode;
         auto env = std::make_unique<Env>(
             *this, withPerfInfo(std::move(cfg)), std::make_unique<PerfLines>(store));
         env->fund(XRP(10'000), Account{"alice"}, Account{"bob"});
         env->close();
         env->app().getJobQueue().rendezvous();
         store->clear();
+        return env;
+    }
+
+    // A hub on [tx_relay] `mode`, funded alice and bob, whose Perf lines land in `store`.
+    std::unique_ptr<Env>
+    makeHub(TxRelayMode mode, std::shared_ptr<PerfLines::Store> const& store)
+    {
+        auto cfg = envconfig();
+        cfg->txRelayMode = mode;
+        return makeFunded(std::move(cfg), store);
+    }
+
+    // A submission node on [tx_relay] `submit`, funded alice and bob, Perf lines in `store`.
+    std::unique_ptr<Env>
+    makeSubmitNode(TxRelaySubmit submit, std::shared_ptr<PerfLines::Store> const& store)
+    {
+        // Funded first, since jtx funds through the client submit path.
+        auto env = makeFunded(envconfig(), store);
+        env->app().config().txRelaySubmit = submit;
         return env;
     }
 
@@ -730,6 +752,167 @@ class TMTransaction_test : public beast::unit_test::Suite
         BEAST_EXPECT(env->app().getOverlay().seqRelay().size() == 0);
     }
 
+    // Submits `stx` as a local client; returns its Transaction once every job it started has run.
+    static std::shared_ptr<Transaction>
+    submitLocal(
+        Env& env,
+        std::shared_ptr<STTx const> const& stx,
+        NetworkOPs::FailHard failType = NetworkOPs::FailHard::No)
+    {
+        std::string reason;
+        auto tx = std::make_shared<Transaction>(stx, reason, env.app());
+        env.app().getOPs().processTransaction(tx, false, true, failType);
+        env.app().getJobQueue().rendezvous();
+        return tx;
+    }
+
+    // The submit RPC's result for `stx`, once every job it started has run.
+    static json::Value
+    submitRpc(Env& env, STTx const& stx)
+    {
+        auto result = env.rpc("submit", strHex(stx.getSerializer().slice()))[jss::result];
+        env.app().getJobQueue().rendezvous();
+        return result;
+    }
+
+    void
+    testSubmitCheckRelaysWithoutApply()
+    {
+        testcase("tx_relay submit=check: a client submit is checked once and relayed, not applied");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeSubmitNode(TxRelaySubmit::Check, store);
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        auto const peer = makeCapturePeer(*env);
+        auto const before = env->current()->txCount();
+        auto const seq = env->seq(alice);
+        auto const stx = env->jt(pay(alice, bob, XRP(1)), Seq(seq)).stx;
+        auto const id = stx->getTransactionID();
+
+        auto const tx = submitLocal(*env, stx);
+        BEAST_EXPECT(tx->getResult() == terQUEUED);
+        BEAST_EXPECT(tx->getStatus() == TransStatus::HELD);
+        auto const submitted = tx->getSubmitResult();
+        BEAST_EXPECT(submitted.queued);
+        BEAST_EXPECT(submitted.broadcast);
+        BEAST_EXPECT(!submitted.applied);
+        BEAST_EXPECT(!submitted.kept);
+        auto const relays = relaysOf(*peer, id);
+        if (BEAST_EXPECT(relays.size() == 1))
+            BEAST_EXPECT(relays.front().deferred());
+        BEAST_EXPECT(!env->app().getHashRouter().shouldRelay(id));
+
+        // The RPC answers the next sequence from the closed ledger, as a batch validator does.
+        auto const next = env->jt(pay(alice, bob, XRP(1)), Seq(seq + 1)).stx;
+        auto const result = submitRpc(*env, *next);
+        BEAST_EXPECT(result[jss::engine_result] == "terQUEUED");
+        BEAST_EXPECT(result[jss::accepted] == true);
+        BEAST_EXPECT(result[jss::queued] == true);
+        BEAST_EXPECT(result[jss::broadcast] == true);
+        BEAST_EXPECT(result[jss::applied] == false);
+        BEAST_EXPECT(result[jss::kept] == false);
+        BEAST_EXPECT(!result.isMember(jss::open_ledger_cost));
+        BEAST_EXPECT(relaysOf(*peer, next->getTransactionID()).size() == 1);
+
+        BEAST_EXPECT(env->current()->txCount() == before);
+        BEAST_EXPECT(!env->current()->txExists(id));
+        BEAST_EXPECT(env->app().getTxQ().getMetrics(*env->current()).txCount == 0);
+        BEAST_EXPECTS(
+            store->events("modify").empty(), std::to_string(store->events("modify").size()));
+    }
+
+    void
+    testSubmitCheckRefuses()
+    {
+        testcase("tx_relay submit=check: a failing client submit is refused and not relayed");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeSubmitNode(TxRelaySubmit::Check, store);
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        env->memoize(carol);
+        auto const peer = makeCapturePeer(*env);
+        auto const before = env->current()->txCount();
+        auto const seq = env->seq(alice);
+
+        std::vector<std::pair<TER, std::shared_ptr<STTx const>>> const cases{
+            {terNO_ACCOUNT, env->jt(pay(carol, bob, XRP(1)), Seq(1)).stx},
+            {terINSUF_FEE_B, env->jt(pay(alice, bob, XRP(1)), Fee(XRP(20'000).value())).stx},
+            {tefPAST_SEQ, env->jt(pay(alice, bob, XRP(1)), Seq(seq - 1)).stx},
+            {terPRE_SEQ, env->jt(pay(alice, bob, XRP(1)), Seq(seq + 11)).stx},
+        };
+        for (auto const& [ter, stx] : cases)
+        {
+            auto const name = transToken(ter);
+            auto const tx = submitLocal(*env, stx);
+            BEAST_EXPECTS(tx->getResult() == ter, name + " " + transToken(tx->getResult()));
+            BEAST_EXPECTS(tx->getStatus() == TransStatus::INVALID, name);
+            BEAST_EXPECTS(!tx->getSubmitResult().any(), name);
+            BEAST_EXPECTS(relaysOf(*peer, stx->getTransactionID()).empty(), name);
+            BEAST_EXPECTS(!env->current()->txExists(stx->getTransactionID()), name);
+        }
+        BEAST_EXPECT(env->current()->txCount() == before);
+        BEAST_EXPECTS(
+            store->events("modify").empty(), std::to_string(store->events("modify").size()));
+    }
+
+    void
+    testSubmitCheckSameSequence()
+    {
+        testcase("tx_relay submit=check: a second client submit for a sequence at an equal fee");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeSubmitNode(TxRelaySubmit::Check, store);
+        auto const peer = makeCapturePeer(*env);
+        auto const seq = env->seq(Account{"alice"});
+        auto const first = payAt(*env, seq, 40, 1);
+        auto const equal = payAt(*env, seq, 40, 2);
+
+        BEAST_EXPECT(submitLocal(*env, first)->getResult() == terQUEUED);
+        BEAST_EXPECT(relaysOf(*peer, first->getTransactionID()).size() == 1);
+        auto const second = submitLocal(*env, equal);
+        BEAST_EXPECTS(second->getResult() == telCAN_NOT_QUEUE_FEE, transToken(second->getResult()));
+        BEAST_EXPECT(second->getStatus() == TransStatus::INVALID);
+        BEAST_EXPECT(relaysOf(*peer, equal->getTransactionID()).empty());
+        BEAST_EXPECT(store->events("modify").empty());
+    }
+
+    void
+    testSubmitApplyIsStock()
+    {
+        testcase("tx_relay submit=apply: the open ledger takes a client submit and relays it");
+        BEAST_EXPECT(Config{}.txRelaySubmit == TxRelaySubmit::Apply);
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeSubmitNode(TxRelaySubmit::Apply, store);
+        auto const peer = makeCapturePeer(*env);
+        auto const before = env->current()->txCount();
+        auto const stx = env->jt(pay(Account{"alice"}, Account{"bob"}, XRP(1))).stx;
+
+        auto const tx = submitLocal(*env, stx);
+        BEAST_EXPECT(tx->getResult() == tesSUCCESS);
+        BEAST_EXPECT(tx->getSubmitResult().applied);
+        BEAST_EXPECT(env->current()->txExists(stx->getTransactionID()));
+        BEAST_EXPECT(env->current()->txCount() == before + 1);
+        auto const relays = relaysOf(*peer, stx->getTransactionID());
+        if (BEAST_EXPECT(relays.size() == 1))
+            BEAST_EXPECT(!relays.front().deferred());
+        BEAST_EXPECT(store->events("modify").size() == 1);
+    }
+
+    void
+    testSubmitCheckFailHard()
+    {
+        testcase("tx_relay submit=check: a fail-hard client submit keeps the open-ledger path");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeSubmitNode(TxRelaySubmit::Check, store);
+        auto const stx = env->jt(pay(Account{"alice"}, Account{"bob"}, XRP(1))).stx;
+
+        auto const tx = submitLocal(*env, stx, NetworkOPs::FailHard::Yes);
+        BEAST_EXPECT(tx->getResult() == tesSUCCESS);
+        BEAST_EXPECT(tx->getSubmitResult().applied);
+        BEAST_EXPECT(env->current()->txExists(stx->getTransactionID()));
+        BEAST_EXPECT(store->events("modify").size() == 1);
+    }
+
     void
     run() override
     {
@@ -753,6 +936,11 @@ class TMTransaction_test : public beast::unit_test::Suite
         testSeqBoundRefusedPeers();
         testSeqBoundCharges();
         testSeqBoundApplyMode();
+        testSubmitCheckRelaysWithoutApply();
+        testSubmitCheckRefuses();
+        testSubmitCheckSameSequence();
+        testSubmitApplyIsStock();
+        testSubmitCheckFailHard();
     }
 };
 

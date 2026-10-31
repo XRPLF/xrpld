@@ -107,6 +107,14 @@ enum class TxRelayMode : std::uint8_t {
     Check,
 };
 
+// [tx_relay] submit: how a node that is not a batch validator handles a client submit.
+enum class TxRelaySubmit : std::uint8_t {
+    // Apply it to the open ledger and relay it if it applied or queued, as a stock server does.
+    Apply,
+    // Answer terQUEUED and relay it after checkWithoutApply passes, without applying it.
+    Check,
+};
+
 // The most threads [parallel_apply] workers may name.
 inline constexpr unsigned kParallelApplyMaxWorkers = 1024;
 
@@ -333,6 +341,8 @@ public:
 
     // [tx_relay] mode
     TxRelayMode txRelayMode = TxRelayMode::Apply;
+    // [tx_relay] submit
+    TxRelaySubmit txRelaySubmit = TxRelaySubmit::Apply;
 
     // [consensus] fast_rounds: the consensus timing changes of ConsensusParms::fastRounds
     bool consensusFastRounds = false;

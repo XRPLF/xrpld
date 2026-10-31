@@ -181,6 +181,7 @@ struct Keys
     static constexpr auto kSslCiphers = "ssl_ciphers";
     static constexpr auto kSslClientCa = "ssl_client_ca";
     static constexpr auto kSslKey = "ssl_key";
+    static constexpr auto kSubmit = "submit";
     static constexpr auto kSynchronous = "synchronous";
     static constexpr auto kTargetTxnInLedger = "target_txn_in_ledger";
     static constexpr auto kTempStore = "temp_store";

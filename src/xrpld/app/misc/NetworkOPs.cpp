@@ -1717,22 +1717,42 @@ NetworkOPsImp::doTransactionSync(
     bool bUnlimited,
     FailHard failType)
 {
-    // A validator taking batches answers from one check and batches the submit instead of
-    // applying it to its open ledger; fail-hard submits keep the open-ledger path.
-    if (auto& batches = registry_.get().getOverlay().txBatches();
-        failType != FailHard::Yes && batches.validatorPath())
+    // A batch validator batches the submit and a [tx_relay] submit=check node relays it, each
+    // answering from one check without its open ledger; fail-hard submits keep that path.
+    auto& batches = registry_.get().getOverlay().txBatches();
+    bool const validator = batches.validatorPath();
+    if (failType != FailHard::Yes &&
+        (validator || registry_.get().getApp().config().txRelaySubmit == TxRelaySubmit::Check))
     {
         transaction->clearSubmitResult();
-        auto const result = batches.checkSubmit(transaction->getSTransaction());
+        auto const& stx = transaction->getSTransaction();
+        auto const result = batches.checkSubmit(stx);
         transaction->setResult(result);
         if (result != terQUEUED)
         {
             transaction->setStatus(TransStatus::INVALID);
             return;
         }
-        batches.admit(transaction->getSTransaction());
         transaction->setStatus(TransStatus::HELD);
         transaction->setQueued();
+        if (validator)
+        {
+            batches.admit(stx);
+            return;
+        }
+        // Deferred as the hub check path relays, since no open ledger here applied it.
+        if (auto toSkip = registry_.get().getHashRouter().shouldRelay(transaction->getID()))
+        {
+            std::vector<TxRelay> relays;
+            relays.push_back({
+                .tx = stx,
+                .firstSeenMs = txSeenMs(transaction->getFirstSeen()),
+                .deferred = true,
+                .toSkip = std::move(*toSkip),
+            });
+            relayTransactions(std::move(relays));
+            transaction->setBroadcast();
+        }
         return;
     }
 

@@ -883,7 +883,8 @@ Config::loadFromString(std::string const& fileContents)
 
     if (exists(Sections::kTxRelay))
     {
-        auto const mode = section(Sections::kTxRelay).valueOr<std::string>(Keys::kMode, "apply");
+        auto const& relay = section(Sections::kTxRelay);
+        auto const mode = relay.valueOr<std::string>(Keys::kMode, "apply");
         if (mode == "check")
         {
             txRelayMode = TxRelayMode::Check;
@@ -896,6 +897,21 @@ Config::loadFromString(std::string const& fileContents)
         {
             Throw<std::runtime_error>(
                 std::format("Invalid {}, mode must be apply or check", Sections::kTxRelay));
+        }
+
+        auto const submit = relay.valueOr<std::string>(Keys::kSubmit, "apply");
+        if (submit == "check")
+        {
+            txRelaySubmit = TxRelaySubmit::Check;
+        }
+        else if (submit == "apply")
+        {
+            txRelaySubmit = TxRelaySubmit::Apply;
+        }
+        else
+        {
+            Throw<std::runtime_error>(
+                std::format("Invalid {}, submit must be apply or check", Sections::kTxRelay));
         }
     }
 

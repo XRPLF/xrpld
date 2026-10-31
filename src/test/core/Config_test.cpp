@@ -1871,6 +1871,37 @@ r.ripple.com:51235
     }
 
     void
+    testTxRelaySubmit()
+    {
+        testcase("tx_relay: submit");
+
+        auto const submit = [](std::string const& text) -> std::optional<TxRelaySubmit> {
+            try
+            {
+                Config c;
+                c.loadFromString(text);
+                return c.txRelaySubmit;
+            }
+            catch (std::exception const&)
+            {
+                return {};
+            }
+        };
+
+        BEAST_EXPECT(Config{}.txRelaySubmit == TxRelaySubmit::Apply);
+        BEAST_EXPECT(submit("") == TxRelaySubmit::Apply);
+        BEAST_EXPECT(submit("[tx_relay]\n") == TxRelaySubmit::Apply);
+        BEAST_EXPECT(submit("[tx_relay]\nmode=check") == TxRelaySubmit::Apply);
+        BEAST_EXPECT(submit("[tx_relay]\nsubmit=apply") == TxRelaySubmit::Apply);
+        BEAST_EXPECT(submit("[tx_relay]\nsubmit=check") == TxRelaySubmit::Check);
+        BEAST_EXPECT(submit("[tx_relay]\nmode=check\nsubmit=check") == TxRelaySubmit::Check);
+
+        BEAST_EXPECT(!submit("[tx_relay]\nsubmit=Check"));
+        BEAST_EXPECT(!submit("[tx_relay]\nsubmit=relay"));
+        BEAST_EXPECT(!submit("[tx_relay]\nsubmit=1"));
+    }
+
+    void
     testToFees()
     {
         testcase("toFees");
@@ -1917,6 +1948,7 @@ r.ripple.com:51235
         testParallelApply();
         testConsensusFastRounds();
         testTxRelayMode();
+        testTxRelaySubmit();
     }
 };
 

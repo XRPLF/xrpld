@@ -1692,6 +1692,63 @@ public:
     }
 
     void
+    testCheckSubmitRoutes()
+    {
+        testcase(
+            "tx_relay submit=check: a node that does not author routes a client submit to one "
+            "author without applying it");
+        auto const a = makeKeys();
+        auto const b = makeKeys();
+        auto const store = std::make_shared<PerfLines::Store>();
+        Env env{
+            *this,
+            withPerfInfo(batchConfig(false, {a.pk, b.pk})),
+            std::make_unique<PerfLines>(store)};
+        auto const txs = payments(env, 2);
+        env.app().config().txRelaySubmit = TxRelaySubmit::Check;
+        auto const peerA = makeBatchPeer(env);
+        auto const peerB = makeBatchPeer(env);
+        auto const seq = env.current()->seq();
+        peerA->onMessage(makeWireBatch(a, 1, seq, {serialized(*txs[0])}));
+        peerB->onMessage(makeWireBatch(b, 1, seq, {serialized(*txs[0])}));
+        env.app().getJobQueue().rendezvous();
+        store->clear();
+
+        auto const result = submit(env, *txs[1]);
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(result[jss::engine_result] == "terQUEUED");
+        BEAST_EXPECT(result[jss::broadcast] == true);
+        auto const id = txs[1]->getTransactionID();
+        BEAST_EXPECTS(
+            relaysOf(*peerA, id) + relaysOf(*peerB, id) == 1,
+            std::to_string(relaysOf(*peerA, id)) + " " + std::to_string(relaysOf(*peerB, id)));
+        BEAST_EXPECTS(
+            store->events("modify").empty(), std::to_string(store->events("modify").size()));
+        BEAST_EXPECT(!env.current()->txExists(id));
+    }
+
+    void
+    testCheckSubmitValidatorBatches()
+    {
+        testcase("tx_relay submit=check: a batch validator batches a client submit, not relays it");
+        Env env{*this, batchConfig(true, {})};
+        auto const txs = payments(env, 1);
+        env.app().config().txRelaySubmit = TxRelaySubmit::Check;
+        auto const peer = makeBatchPeer(env);
+        auto const legacy = makeCapturePeer(env);
+
+        auto const result = submit(env, *txs[0]);
+        BEAST_EXPECT(result[jss::engine_result] == "terQUEUED");
+        BEAST_EXPECT(result[jss::broadcast] == false);
+        env.app().getOverlay().txBatches().tick();
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(relaysOf(*legacy, txs[0]->getTransactionID()) == 0);
+        auto const sent = sentOf<protocol::TMTxBatch>(*peer, protocol::mtTX_BATCH);
+        if (BEAST_EXPECT(sent.size() == 1))
+            BEAST_EXPECT(sent.front().transactions(0) == serialized(*txs[0]));
+    }
+
+    void
     testValidatorRefusesUnfunded()
     {
         testcase("A validator refuses an unfunded relayed transaction and client submit");
@@ -1914,6 +1971,8 @@ public:
         testServeFetchCap();
         testFeatureVersion();
         testCheckModeHubRoutes();
+        testCheckSubmitRoutes();
+        testCheckSubmitValidatorBatches();
         testValidatorRefusesUnfunded();
         testBatchedNotAppliedAgain();
         testCheckModeHubSkipsBatchApply();
