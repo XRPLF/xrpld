@@ -2,6 +2,8 @@
 
 #include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/misc/Transaction.h>
+#include <xrpld/overlay/Overlay.h>
+#include <xrpld/overlay/TxBatches.h>
 
 #include <xrpl/basics/Blob.h>
 #include <xrpl/basics/Log.h>
@@ -41,6 +43,11 @@ ConsensusTransSetSF::gotNode(
         return;
 
     nodeCache_.insert(nodeHash, nodeData);
+
+    // A relay-only node builds the ledger from the acquired set, so a fetched transaction is not
+    // applied to its open ledger.
+    if (app_.getOverlay().txBatches().relayOnly())
+        return;
 
     if ((type == SHAMapNodeType::TnTransactionNm) && (nodeData.size() >= kMinTxNodeBytesToParse))
     {

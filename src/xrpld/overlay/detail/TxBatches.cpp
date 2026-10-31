@@ -169,6 +169,12 @@ TxBatches::stop()
         timer_->cancel();
 }
 
+bool
+TxBatches::relayOnly() const
+{
+    return app_.config().txRelayMode == TxRelayMode::Check && !authoring();
+}
+
 void
 TxBatches::arm()
 {
@@ -379,8 +385,7 @@ TxBatches::receive(
     auto& master = app_.getMasterTransaction();
     auto& ops = app_.getOPs();
     // A validator or a mode=check node holds it unapplied; others apply it, which relays it.
-    bool const hold =
-        validatorPath() || (app_.config().txRelayMode == TxRelayMode::Check && !authoring());
+    bool const hold = validatorPath() || relayOnly();
     bool const legacy = hold && hasLegacyPeers();
     for (std::size_t i = 0; i < batch->txs.size(); ++i)
     {

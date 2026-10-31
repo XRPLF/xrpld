@@ -3274,7 +3274,7 @@ PeerImp::checkTransaction(
         }
 
         // [tx_relay] mode=check, not a batch author: checked once and relayed, never applied here.
-        if (app_.config().txRelayMode == TxRelayMode::Check && !overlay_.txBatches().authoring())
+        if (overlay_.txBatches().relayOnly())
         {
             auto const processStart = PeerTxStats::Clock::now();
             stats.add(Check::Local, PeerTxStats::nanos(processStart - start) - sigNs);

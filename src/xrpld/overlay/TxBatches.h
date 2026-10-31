@@ -143,6 +143,14 @@ public:
     }
 
     /**
+     * @return true when [tx_relay] mode=check and this node seals no batches, so it checks and
+     *         relays or holds a transaction from a peer, a batch or a fetched consensus set
+     *         without applying it to its open ledger
+     */
+    [[nodiscard]] bool
+    relayOnly() const;
+
+    /**
      * Queue a transaction this node admitted for its next batch. Does nothing off the validator
      * path, when the transaction is already queued, or when a held batch carries it unresolved.
      */
