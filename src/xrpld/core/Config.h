@@ -343,6 +343,8 @@ public:
     TxRelayMode txRelayMode = TxRelayMode::Apply;
     // [tx_relay] submit
     TxRelaySubmit txRelaySubmit = TxRelaySubmit::Apply;
+    // [tx_relay] free_valid: a peer is not charged for a transaction the check relays as new
+    bool txRelayFreeValid = false;
 
     // [consensus] fast_rounds: the consensus timing changes of ConsensusParms::fastRounds
     bool consensusFastRounds = false;

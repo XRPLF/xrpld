@@ -913,6 +913,15 @@ Config::loadFromString(std::string const& fileContents)
             Throw<std::runtime_error>(
                 std::format("Invalid {}, submit must be apply or check", Sections::kTxRelay));
         }
+        // Signed, so a negative value is rejected instead of wrapping.
+        auto const freeValid =
+            section(Sections::kTxRelay).valueOr<std::int64_t>(Keys::kFreeValid, 0);
+        if (freeValid != 0 && freeValid != 1)
+        {
+            Throw<std::runtime_error>(
+                std::format("Invalid {}, free_valid must be 0 or 1", Sections::kTxRelay));
+        }
+        txRelayFreeValid = freeValid == 1;
     }
 
     if (exists(Sections::kConsensus))

@@ -1902,6 +1902,34 @@ r.ripple.com:51235
     }
 
     void
+    testTxRelayFreeValid()
+    {
+        testcase("tx_relay: free_valid");
+
+        auto const freeValid = [](std::string const& text) -> std::optional<bool> {
+            try
+            {
+                Config c;
+                c.loadFromString(text);
+                return c.txRelayFreeValid;
+            }
+            catch (std::exception const&)
+            {
+                return {};
+            }
+        };
+
+        BEAST_EXPECT(freeValid("") == false);
+        BEAST_EXPECT(freeValid("[tx_relay]\nmode=check") == false);
+        BEAST_EXPECT(freeValid("[tx_relay]\nfree_valid=0") == false);
+        BEAST_EXPECT(freeValid("[tx_relay]\nmode=check\nfree_valid=1") == true);
+
+        BEAST_EXPECT(!freeValid("[tx_relay]\nfree_valid=2"));
+        BEAST_EXPECT(!freeValid("[tx_relay]\nfree_valid=-1"));
+        BEAST_EXPECT(!freeValid("[tx_relay]\nfree_valid=yes"));
+    }
+
+    void
     testToFees()
     {
         testcase("toFees");
@@ -1949,6 +1977,7 @@ r.ripple.com:51235
         testConsensusFastRounds();
         testTxRelayMode();
         testTxRelaySubmit();
+        testTxRelayFreeValid();
     }
 };
 

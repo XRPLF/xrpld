@@ -153,18 +153,31 @@ public:
     /**
      * Queue a transaction this node admitted for its next batch. Does nothing off the validator
      * path, when the transaction is already queued, or when a held batch carries it unresolved.
+     *
+     * @return true when the transaction was queued
      */
-    void
+    bool
     admit(std::shared_ptr<STTx const> const& tx);
+
+    /**
+     * What acceptRelayed did with a relayed transaction.
+     */
+    struct Accepted
+    {
+        // Queued for this node's next batch
+        bool queued = false;
+        // The charge for the sending peer when the transaction is dropped and charged
+        std::optional<resource::Charge> charge;
+    };
 
     /**
      * A transaction relayed by peer `from` to a validator on the validator path, its signature
      * already checked: checked once by checkWithoutApply and the overlay's SeqRelayTracker, queued
      * for this node's next batch and relayed one by one to peers without the feature.
      *
-     * @return the charge for `from` when the transaction is dropped and charged
+     * @return whether it was queued, and the charge for `from` when it is dropped and charged
      */
-    std::optional<resource::Charge>
+    Accepted
     acceptRelayed(std::shared_ptr<STTx const> const& tx, Peer::ID from);
 
     /**

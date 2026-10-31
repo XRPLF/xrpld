@@ -117,6 +117,7 @@ struct Keys
     static constexpr auto kFileSizeMult = "file_size_mult";
     static constexpr auto kFilterBits = "filter_bits";
     static constexpr auto kFilterFull = "filter_full";
+    static constexpr auto kFreeValid = "free_valid";
     static constexpr auto kGasLimit = "gas_limit";
     static constexpr auto kGasPrice = "gas_price";
     static constexpr auto kHardSet = "hard_set";

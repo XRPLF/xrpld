@@ -1778,6 +1778,40 @@ public:
     }
 
     void
+    testValidatorFreeValid()
+    {
+        testcase(
+            "tx_relay free_valid=1: a validator charges nothing for a relayed transaction it "
+            "batches");
+        auto cfg = batchConfig(true, {});
+        cfg->txRelayFreeValid = true;
+        Env env{*this, std::move(cfg)};
+        auto const txs = payments(env, 1);
+        auto const hub = makeBatchPeer(env);
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        env.memoize(carol);
+        auto const costSince = [&hub](std::size_t from) {
+            auto const charges = hub->charges();
+            std::int64_t cost = 0;
+            for (auto i = from; i < charges.size(); ++i)
+                cost += charges[i].cost();
+            return cost;
+        };
+
+        hub->receive(protocol::mtTRANSACTION, txMessage(*txs[0]));
+        env.app().getJobQueue().rendezvous();
+        auto const admitted = hub->charges().size();
+        BEAST_EXPECTS(costSince(0) == 0, std::to_string(costSince(0)));
+
+        hub->receive(
+            protocol::mtTRANSACTION, txMessage(*env.jt(pay(carol, bob, XRP(1)), Seq(1)).stx));
+        env.app().getJobQueue().rendezvous();
+        auto const refused = resource::kFeeTrivialPeer.cost() + resource::kFeeUselessData.cost();
+        BEAST_EXPECTS(costSince(admitted) == refused, std::to_string(costSince(admitted)));
+    }
+
+    void
     testBatchedNotAppliedAgain()
     {
         testcase("A transaction a batch delivered is not applied again from a later peer copy");
@@ -1974,6 +2008,7 @@ public:
         testCheckSubmitRoutes();
         testCheckSubmitValidatorBatches();
         testValidatorRefusesUnfunded();
+        testValidatorFreeValid();
         testBatchedNotAppliedAgain();
         testCheckModeHubSkipsBatchApply();
         testValidatorSeqBoundRelayed();

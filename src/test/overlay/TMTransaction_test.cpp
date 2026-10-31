@@ -33,15 +33,23 @@
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/KeyType.h>
+#include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/SeqProxy.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/Units.h>
 #include <xrpl/protocol/jss.h>
+#include <xrpl/resource/Charge.h>
 #include <xrpl/resource/Fees.h>
+#include <xrpl/resource/ResourceManager.h>
+#include <xrpl/resource/detail/Tuning.h>
 #include <xrpl/server/NetworkOPs.h>
 #include <xrpl/shamap/SHAMap.h>
 #include <xrpl/shamap/SHAMapMissingNode.h>
+
+#include <boost/asio/io_context.hpp>
 
 #include <xrpl.pb.h>
 
@@ -370,12 +378,17 @@ class TMTransaction_test : public beast::unit_test::Suite
         return env;
     }
 
-    // A hub on [tx_relay] `mode`, funded alice and bob, whose Perf lines land in `store`.
+    // A hub on [tx_relay] `mode` and `freeValid`, funded alice and bob, whose Perf lines land in
+    // `store`.
     std::unique_ptr<Env>
-    makeHub(TxRelayMode mode, std::shared_ptr<PerfLines::Store> const& store)
+    makeHub(
+        TxRelayMode mode,
+        std::shared_ptr<PerfLines::Store> const& store,
+        bool freeValid = false)
     {
         auto cfg = envconfig();
         cfg->txRelayMode = mode;
+        cfg->txRelayFreeValid = freeValid;
         return makeFunded(std::move(cfg), store);
     }
 
@@ -913,6 +926,187 @@ class TMTransaction_test : public beast::unit_test::Suite
         BEAST_EXPECT(store->events("modify").size() == 1);
     }
 
+    // Transactions in one flood from one peer.
+    static constexpr std::size_t kFloodTxs = 5'000;
+    // Sequences each flood account signs, all within the check's 10-ahead window.
+    static constexpr std::size_t kFloodSeqs = 10;
+
+    // kFloodTxs distinct payments to bob that pass the check, kFloodSeqs from each funded account.
+    static std::vector<std::shared_ptr<STTx const>>
+    validFlood(Env& env)
+    {
+        Account const bob{"bob"};
+        std::vector<Account> senders;
+        for (std::size_t i = 0; i < kFloodTxs / kFloodSeqs; ++i)
+        {
+            senders.emplace_back("flood" + std::to_string(i), KeyType::Ed25519);
+            env.fund(XRP(1'000), senders.back());
+            // Closes often enough that funding never meets an escalated open ledger fee.
+            if (senders.size() % 50 == 0)
+                env.close();
+        }
+        env.close();
+        env.app().getJobQueue().rendezvous();
+        std::vector<std::shared_ptr<STTx const>> out;
+        out.reserve(kFloodTxs);
+        for (auto const& sender : senders)
+        {
+            auto const seq = env.seq(sender);
+            for (std::uint32_t k = 0; k < kFloodSeqs; ++k)
+                out.push_back(env.jt(pay(sender, bob, drops(1)), Seq(seq + k), Fee(10)).stx);
+        }
+        return out;
+    }
+
+    // kFloodTxs distinct payments from an account that does not exist, so the check refuses them.
+    static std::vector<std::shared_ptr<STTx const>>
+    unfundedFlood(Env& env)
+    {
+        Account const carol{"carol", KeyType::Ed25519};
+        env.memoize(carol);
+        std::vector<std::shared_ptr<STTx const>> out;
+        out.reserve(kFloodTxs);
+        for (std::uint32_t i = 1; i <= kFloodTxs; ++i)
+            out.push_back(env.jt(pay(carol, Account{"bob"}, drops(1)), Seq(i), Fee(10)).stx);
+        return out;
+    }
+
+    // `txs` with each signature altered, so every signature check fails.
+    static std::vector<std::shared_ptr<STTx const>>
+    badSignatures(std::vector<std::shared_ptr<STTx const>> const& txs)
+    {
+        std::vector<std::shared_ptr<STTx const>> out;
+        out.reserve(txs.size());
+        for (auto const& tx : txs)
+        {
+            Serializer s;
+            tx->add(s);
+            auto bytes = s.getData();
+            auto const sig = tx->getFieldVL(sfTxnSignature);
+            auto const at = std::ranges::search(bytes, sig).begin();
+            *at ^= 0xff;
+            SerialIter sit(makeSlice(bytes));
+            out.push_back(std::make_shared<STTx const>(sit));
+        }
+        return out;
+    }
+
+    // What one peer paid for a flood, and whether its charges dropped it.
+    struct FloodCost
+    {
+        std::int64_t cost = 0;
+        bool dropped = false;
+    };
+
+    // One new peer sends `txs` as TMTransaction messages. Its charges apply only once the flood
+    // was checked, onto a balance one unit under the drop threshold, as a peer relaying near that
+    // rate carries.
+    static FloodCost
+    flood(Env& env, std::vector<std::shared_ptr<STTx const>> const& txs)
+    {
+        auto& overlay = env.app().getOverlay();
+        boost::asio::io_context ioContext;
+        auto const from = makeCapturePeer(env, std::nullopt, {}, &ioContext);
+        auto const disconnects = overlay.getPeerDisconnectCharges();
+        for (std::size_t i = 0; i < txs.size(); ++i)
+        {
+            Serializer s;
+            txs[i]->add(s);
+            auto msg = std::make_shared<protocol::TMTransaction>();
+            msg->set_status(protocol::tsNEW);
+            msg->set_rawtransaction(s.data(), s.size());
+            from->receive(protocol::mtTRANSACTION, msg);
+            // Stays under maxTransactions, so no message meets a full transaction queue.
+            if (i % 100 == 99)
+                env.app().getJobQueue().rendezvous();
+        }
+        env.app().getJobQueue().rendezvous();
+
+        auto usage = env.app().getResourceManager().newInboundEndpoint(from->getRemoteAddress());
+        usage.charge(
+            resource::Charge((resource::kDropThreshold * resource::kDecayWindowSeconds) - 1));
+        ioContext.poll();
+
+        FloodCost out;
+        for (auto const& c : from->charges())
+            out.cost += c.cost();
+        out.dropped = overlay.getPeerDisconnectCharges() > disconnects;
+        return out;
+    }
+
+    void
+    testFreeValidFlood(bool freeValid)
+    {
+        testcase(
+            freeValid ? "tx_relay free_valid=1: a flood of valid transactions costs nothing"
+                      : "tx_relay free_valid=0: a flood of valid transactions passes the drop "
+                        "threshold");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store, freeValid);
+        auto const [cost, dropped] = flood(*env, validFlood(*env));
+        if (freeValid)
+        {
+            BEAST_EXPECTS(cost == 0, std::to_string(cost));
+            BEAST_EXPECT(!dropped);
+        }
+        else
+        {
+            BEAST_EXPECTS(
+                cost == static_cast<std::int64_t>(kFloodTxs) * resource::kFeeTrivialPeer.cost(),
+                std::to_string(cost));
+            BEAST_EXPECT(dropped);
+        }
+    }
+
+    void
+    testFreeValidChargesRefused()
+    {
+        testcase("tx_relay free_valid=1: invalid-signature and unfunded floods cost as before");
+        auto const costOf = [this](bool freeValid, bool badSignature) {
+            auto const store = std::make_shared<PerfLines::Store>();
+            auto env = makeHub(TxRelayMode::Check, store, freeValid);
+            auto const txs = unfundedFlood(*env);
+            return flood(*env, badSignature ? badSignatures(txs) : txs);
+        };
+        auto const n = static_cast<std::int64_t>(kFloodTxs);
+        for (bool const badSignature : {true, false})
+        {
+            auto const before = costOf(false, badSignature);
+            auto const after = costOf(true, badSignature);
+            auto const each = resource::kFeeTrivialPeer.cost() +
+                (badSignature ? resource::kFeeInvalidSignature.cost() : 0);
+            BEAST_EXPECTS(before.cost == n * each, std::to_string(before.cost));
+            BEAST_EXPECTS(after.cost == before.cost, std::to_string(after.cost));
+            BEAST_EXPECT(before.dropped);
+            BEAST_EXPECT(after.dropped);
+        }
+    }
+
+    void
+    testFreeValidChargesDuplicate()
+    {
+        testcase("tx_relay free_valid=1: a second copy of a relayed transaction is charged");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store, true);
+        auto const from = makeCapturePeer(*env);
+        auto const stx = env->jt(pay(Account{"alice"}, Account{"bob"}, XRP(1))).stx;
+        Serializer s;
+        stx->add(s);
+        auto msg = std::make_shared<protocol::TMTransaction>();
+        msg->set_status(protocol::tsNEW);
+        msg->set_rawtransaction(s.data(), s.size());
+
+        from->receive(protocol::mtTRANSACTION, msg);
+        env->app().getJobQueue().rendezvous();
+        auto const first = from->charges();
+        BEAST_EXPECT(std::ranges::all_of(first, [](auto const& c) { return c.cost() == 0; }));
+        from->receive(protocol::mtTRANSACTION, msg);
+        env->app().getJobQueue().rendezvous();
+        auto const both = from->charges();
+        if (BEAST_EXPECT(both.size() == first.size() + 1))
+            BEAST_EXPECT(both.back() == resource::kFeeTrivialPeer);
+    }
+
     void
     run() override
     {
@@ -941,6 +1135,10 @@ class TMTransaction_test : public beast::unit_test::Suite
         testSubmitCheckSameSequence();
         testSubmitApplyIsStock();
         testSubmitCheckFailHard();
+        testFreeValidFlood(true);
+        testFreeValidFlood(false);
+        testFreeValidChargesRefused();
+        testFreeValidChargesDuplicate();
     }
 };
 

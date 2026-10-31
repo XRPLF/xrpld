@@ -21,6 +21,7 @@
 #include <xrpl/resource/Consumer.h>
 #include <xrpl/server/Handoff.h>
 
+#include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -155,6 +156,23 @@ public:
             }
         }
         return out;
+    }
+
+    /**
+     * Delivers `m` as `invokeProtocolMessage` does, so the receive charge `onMessageEnd` takes
+     * applies as it does on the wire.
+     *
+     * @param type  The message type the header would carry.
+     * @param m     The message.
+     */
+    template <class M>
+    void
+    receive(protocol::MessageType type, std::shared_ptr<M> const& m)
+    {
+        auto const size = m->ByteSizeLong();
+        onMessageBegin(type, m, size, size, false);
+        onMessage(m);
+        onMessageEnd(type, m);
     }
 
     /**
@@ -294,6 +312,8 @@ capturePeerSslContext()
  *                 one.
  * @param request  The handshake request. `PeerImp` reads its `X-Protocol-Ctl`
  *                 header in the constructor to negotiate features.
+ * @param ioContext  The io_context the peer's socket and strand run on, or null for the
+ *                   application's. A test that runs its own decides when the peer's charges apply.
  * @return The peer, already registered with the overlay. Throws if the peer
  *         finder refused a slot.
  */
@@ -302,11 +322,13 @@ std::shared_ptr<PeerType>
 makeCapturePeer(
     jtx::Env& env,
     std::optional<PublicKey> key = std::nullopt,
-    HttpRequestType request = {})
+    HttpRequestType request = {},
+    boost::asio::io_context* ioContext = nullptr)
 {
     auto& overlay = dynamic_cast<OverlayImpl&>(env.app().getOverlay());
     auto streamPtr = std::make_unique<CapturePeer::StreamType>(
-        CapturePeer::SocketType(env.app().getIOContext()), detail::capturePeerSslContext());
+        CapturePeer::SocketType(ioContext != nullptr ? *ioContext : env.app().getIOContext()),
+        detail::capturePeerSslContext());
 
     beast::ip::Endpoint const local(
         boost::asio::ip::make_address("172.1.1.1"), detail::kCapturePeerPort);

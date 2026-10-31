@@ -528,30 +528,30 @@ TxBatches::relayToLegacy(STTx const& tx, Slice raw)
     overlay_.relay(tx.getTransactionID(), msg, *toSkip);
 }
 
-std::optional<resource::Charge>
+TxBatches::Accepted
 TxBatches::acceptRelayed(std::shared_ptr<STTx const> const& tx, Peer::ID from)
 {
     auto const checked = checkWithoutApply(app_, *tx, j_);
     if (!checked)
-        return resource::kFeeUselessData;
+        return {.charge = resource::kFeeUselessData};
     switch (overlay_.seqRelay().admit(
         tx->getAccountID(sfAccount), tx->getSeqProxy(), tx->getTransactionID(), *checked, from))
     {
         case SeqRelayTracker::Verdict::Refuse:
-            return std::nullopt;
+            return {};
         case SeqRelayTracker::Verdict::Charge:
-            return resource::kFeeUselessData;
+            return {.charge = resource::kFeeUselessData};
         case SeqRelayTracker::Verdict::Pass:
             break;
     }
-    admit(tx);
+    bool const queued = admit(tx);
     if (hasLegacyPeers())
     {
         Serializer s;
         tx->add(s);
         relayToLegacy(*tx, s.slice());
     }
-    return std::nullopt;
+    return {.queued = queued};
 }
 
 TER
@@ -570,11 +570,11 @@ TxBatches::checkSubmit(std::shared_ptr<STTx const> const& tx)
     return terQUEUED;
 }
 
-void
+bool
 TxBatches::admit(std::shared_ptr<STTx const> const& tx)
 {
     if (!validatorPath())
-        return;
+        return false;
     auto const& id = tx->getTransactionID();
     // One batch per transaction on this node while a held batch carries it unresolved; once its
     // batch expires outside a ledger, a resubmit is batched again.
@@ -583,7 +583,7 @@ TxBatches::admit(std::shared_ptr<STTx const> const& tx)
     {
         std::scoped_lock const lock(sealMutex_);
         if (queued_.contains(id) || (flagged && store_.pending(id)))
-            return;
+            return false;
         queued_.insert(id);
         pending_.push_back(tx);
         full = pending_.size() >= sealTxs_;
@@ -595,6 +595,7 @@ TxBatches::admit(std::shared_ptr<STTx const> const& tx)
                 self->seal();
         });
     }
+    return true;
 }
 
 void

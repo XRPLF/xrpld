@@ -676,7 +676,12 @@ private:
     void
     doTransactions(std::shared_ptr<protocol::TMGetObjectByHash> const& packet);
 
-    void
+    /**
+     * Check a peer transaction on a job and apply, relay or batch it.
+     *
+     * @return true when the check-once path relayed or batched it as new
+     */
+    bool
     checkTransaction(
         HashRouterFlags flags,
         bool checkSignature,
@@ -684,6 +689,14 @@ private:
         bool batch,
         std::chrono::system_clock::time_point firstSeen,
         bool deferred);
+
+    /**
+     * @return true when a peer transaction is checked once and relayed or batched, never applied
+     *         here: a validator on the batch path, or a [tx_relay] mode=check node that does not
+     *         author batches
+     */
+    [[nodiscard]] bool
+    checksOnce() const;
 
     void
     checkPropose(

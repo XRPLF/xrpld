@@ -1443,6 +1443,8 @@ PeerImp::handleTransaction(
                 kMaxBack);
             auto const queuedAt = PeerTxStats::Clock::now();
             bool const deferred = m->has_deferred() && m->deferred();
+            // [tx_relay] free_valid: the job takes the receive charge unless it relays as new.
+            bool const freeIfRelayed = !batch && app_.config().txRelayFreeValid && checksOnce();
             bool const queued = app_.getJobQueue().addJob(
                 JtTransaction,
                 "RcvCheckTx",
@@ -1453,15 +1455,20 @@ PeerImp::handleTransaction(
                  stx,
                  firstSeen,
                  deferred,
+                 freeIfRelayed,
                  queuedAt] {
                     if (auto const peer = weak.lock())
                     {
                         peer->overlay_.peerTxStats().addSince(PeerTxStats::Check::Wait, queuedAt);
-                        peer->checkTransaction(
+                        bool const relayed = peer->checkTransaction(
                             flags, checkSignature, stx, batch, firstSeen, deferred);
+                        if (freeIfRelayed && !relayed)
+                            peer->charge(resource::kFeeTrivialPeer, "tx not relayed");
                     }
                 });
             stats.add(queued ? Receive::Queued : Receive::Unqueued, 1);
+            if (queued && freeIfRelayed)
+                fee_.fee = resource::Charge(0, "tx charged by its check");
         }
     }
     catch (std::exception const& ex)
@@ -3113,7 +3120,7 @@ PeerImp::doTransactions(std::shared_ptr<protocol::TMGetObjectByHash> const& pack
         send(std::make_shared<Message>(reply, protocol::mtTRANSACTIONS));
 }
 
-void
+bool
 PeerImp::checkTransaction(
     HashRouterFlags flags,
     bool checkSignature,
@@ -3157,7 +3164,7 @@ PeerImp::checkTransaction(
             JLOG(pJournal_.warn()) << "Ignoring Network relayed Tx containing "
                                       "tfInnerBatchTxn (checkSignature).";
             charge(resource::kFeeModerateBurdenPeer, "inner batch txn");
-            return;
+            return false;
         }
         // LCOV_EXCL_STOP
 
@@ -3169,7 +3176,7 @@ PeerImp::checkTransaction(
                                    << "as BAD because it's expired";
             app_.getHashRouter().setFlags(stx->getTransactionID(), HashRouterFlags::BAD);
             charge(resource::kFeeUselessData, "expired tx");
-            return;
+            return false;
         }
 
         if (isPseudoTx(*stx))
@@ -3202,7 +3209,7 @@ PeerImp::checkTransaction(
                     charge(resource::kFeeUselessData, "pseudo tx");
                 }
 
-                return;
+                return false;
             }
         }
 
@@ -3237,7 +3244,7 @@ PeerImp::checkTransaction(
                     app_.getHashRouter().setFlags(stx->getTransactionID(), HashRouterFlags::BAD);
                 }
                 charge(resource::kFeeInvalidSignature, "check transaction signature failure");
-                return;
+                return false;
             }
         }
         else
@@ -3258,7 +3265,7 @@ PeerImp::checkTransaction(
             }
             app_.getHashRouter().setFlags(stx->getTransactionID(), HashRouterFlags::BAD);
             charge(resource::kFeeInvalidSignature, "tx (impossible)");
-            return;
+            return false;
         }
 
         // A validator taking batches checks the transaction once and batches it; its open ledger
@@ -3267,10 +3274,11 @@ PeerImp::checkTransaction(
         {
             auto const processStart = PeerTxStats::Clock::now();
             stats.add(Check::Local, PeerTxStats::nanos(processStart - start) - sigNs);
-            if (auto const fee = batches.acceptRelayed(stx, id_))
-                charge(*fee, "tx fails batch check");
+            auto const accepted = batches.acceptRelayed(stx, id_);
+            if (accepted.charge)
+                charge(*accepted.charge, "tx fails batch check");
             stats.addSince(Check::Process, processStart);
-            return;
+            return accepted.queued;
         }
 
         // [tx_relay] mode=check, not a batch author: checked once and relayed, never applied here.
@@ -3279,6 +3287,7 @@ PeerImp::checkTransaction(
             auto const processStart = PeerTxStats::Clock::now();
             stats.add(Check::Local, PeerTxStats::nanos(processStart - start) - sigNs);
             auto const& id = stx->getTransactionID();
+            bool relayed = false;
             auto const checked = checkWithoutApply(app_, *stx, pJournal_);
             if (!checked)
             {
@@ -3307,9 +3316,10 @@ PeerImp::checkTransaction(
                     .toSkip = std::move(*toSkip),
                 });
                 app_.getOPs().relayTransactions(std::move(relays));
+                relayed = true;
             }
             stats.addSince(Check::Process, processStart);
-            return;
+            return relayed;
         }
 
         bool const trusted = any(flags & HashRouterFlags::TRUSTED);
@@ -3325,6 +3335,15 @@ PeerImp::checkTransaction(
         using namespace std::string_literals;
         charge(resource::kFeeInvalidData, "tx "s + ex.what());
     }
+    return false;
+}
+
+bool
+PeerImp::checksOnce() const
+{
+    auto const& batches = overlay_.txBatches();
+    return batches.validatorPath() ||
+        (app_.config().txRelayMode == TxRelayMode::Check && !batches.authoring());
 }
 
 // Called from our JobQueue
