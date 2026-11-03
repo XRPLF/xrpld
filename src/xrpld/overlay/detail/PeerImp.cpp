@@ -1431,8 +1431,7 @@ PeerImp::handleTransaction(
             }
         }
 
-        // [tx_relay] mode=check, not a batch author: one RcvCheckTxs job drains the overlay's
-        // queue.
+        // [tx_relay] mode=check, not a batch author: RcvCheckTxs jobs drain the overlay's queue.
         auto const& batches = overlay_.txBatches();
         bool const drained = batches.relayOnly();
         if (app_.getLedgerMaster().getValidatedLedgerAge() > 4min)

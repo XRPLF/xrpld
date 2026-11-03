@@ -71,7 +71,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -1226,15 +1225,15 @@ class TMTransaction_test : public beast::unit_test::Suite
         return release;
     }
 
-    // The ids of every transaction sent to `peer`.
-    static std::set<uint256>
+    // How many times each transaction id was sent to `peer`.
+    static std::map<uint256, std::size_t>
     relayedIds(CapturePeer const& peer)
     {
-        std::set<uint256> out;
+        std::map<uint256, std::size_t> out;
         for (auto const& sent : peer.sentTransactions())
         {
             SerialIter sit(makeSlice(sent.rawtransaction()));
-            out.insert(STTx{sit}.getTransactionID());
+            ++out[STTx{sit}.getTransactionID()];
         }
         return out;
     }
@@ -1263,11 +1262,14 @@ class TMTransaction_test : public beast::unit_test::Suite
         return out;
     }
 
+    // RcvCheckTxs jobs a check-mode node runs at once at most.
+    static constexpr std::uint64_t kMaxDrainJobs = 8;
+
     // Upper bound on the RcvCheckTxs jobs that check `count` transactions in passes of 256.
     static constexpr std::uint64_t
     drainJobs(std::size_t count)
     {
-        return ((count + 255) / 256) + 1;
+        return ((count + 255) / 256) + kMaxDrainJobs;
     }
 
     void
@@ -1296,6 +1298,79 @@ class TMTransaction_test : public beast::unit_test::Suite
         BEAST_EXPECTS(counts.at("queued") == kTxs, std::to_string(counts.at("queued")));
         BEAST_EXPECTS(counts.at("checked") == kTxs, std::to_string(counts.at("checked")));
         BEAST_EXPECTS(relayedCount(*other, txs) == kTxs, std::to_string(relayedCount(*other, txs)));
+    }
+
+    // A check-mode hub on [max_transactions] 1000, the rig's setting, Perf lines in `store`.
+    std::unique_ptr<Env>
+    makeRigHub(std::shared_ptr<PerfLines::Store> const& store)
+    {
+        auto cfg = envconfig();
+        cfg->loadFromString(std::string("[") + Sections::kMaxTransactions + "]\n1000");
+        cfg->txRelayMode = TxRelayMode::Check;
+        return makeFunded(std::move(cfg), store);
+    }
+
+    // RcvCheckTxs jobs queued while `count` peer transactions arrive with the job queue held, and
+    // how many of them were then checked and relayed exactly once.
+    struct HeldDrain
+    {
+        std::uint64_t held = 0;
+        std::uint64_t jobs = 0;
+        std::uint64_t checked = 0;
+        std::size_t relayedOnce = 0;
+    };
+
+    HeldDrain
+    drainHeld(std::size_t count)
+    {
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeRigHub(store);
+        BEAST_EXPECT(env->app().config().maxTransactions == 1'000);
+        auto const txs = validFlood(*env, count);
+        auto const from = makeCapturePeer(*env);
+        auto const other = makeCapturePeer(*env);
+        takePeerTx(*env);
+        auto const jobsBefore = transactionJobs(*env);
+
+        auto release = holdJobQueue(*env);
+        for (auto const& stx : txs)
+            from->onMessage(txMessage(*stx));
+        HeldDrain out;
+        out.held = transactionJobs(*env) - jobsBefore;
+        release.set_value();
+        env->app().getJobQueue().rendezvous();
+
+        out.jobs = transactionJobs(*env) - jobsBefore;
+        out.checked = takePeerTx(*env).at("checked");
+        auto const relayed = relayedIds(*other);
+        out.relayedOnce = std::ranges::count_if(txs, [&relayed](auto const& tx) {
+            auto const it = relayed.find(tx->getTransactionID());
+            return it != relayed.end() && it->second == 1;
+        });
+        return out;
+    }
+
+    void
+    testCheckDrainParallel()
+    {
+        testcase("tx_relay check: 1,000 queued peer transactions are checked on 8 jobs");
+        constexpr std::size_t kTxs = 1'000;
+        auto const drain = drainHeld(kTxs);
+        BEAST_EXPECTS(drain.held == kMaxDrainJobs, std::to_string(drain.held));
+        BEAST_EXPECTS(drain.jobs <= drainJobs(kTxs), std::to_string(drain.jobs));
+        BEAST_EXPECTS(drain.checked == kTxs, std::to_string(drain.checked));
+        BEAST_EXPECTS(drain.relayedOnce == kTxs, std::to_string(drain.relayedOnce));
+    }
+
+    void
+    testCheckDrainLight()
+    {
+        testcase("tx_relay check: 20 queued peer transactions are checked on one job");
+        constexpr std::size_t kTxs = 20;
+        auto const drain = drainHeld(kTxs);
+        BEAST_EXPECTS(drain.held == 1, std::to_string(drain.held));
+        BEAST_EXPECTS(drain.checked == kTxs, std::to_string(drain.checked));
+        BEAST_EXPECTS(drain.relayedOnce == kTxs, std::to_string(drain.relayedOnce));
     }
 
     void
@@ -1409,6 +1484,8 @@ class TMTransaction_test : public beast::unit_test::Suite
         testFreeValidChargesRefused();
         testFreeValidChargesDuplicate();
         testCheckDrainBatches();
+        testCheckDrainParallel();
+        testCheckDrainLight();
         testCheckDrainPeerGone();
         testCheckDrainOverflow();
     }

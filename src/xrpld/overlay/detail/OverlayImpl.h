@@ -158,12 +158,16 @@ private:
     // Active peers that negotiated transaction batches; guarded by mutex_.
     std::set<Peer::ID> txBatchPeerIds_;
 
-    // Peer transactions a check-mode node checks on one RcvCheckTxs job instead of one job each.
+    // Peer transactions a check-mode node checks per RcvCheckTxs pass instead of one job each.
     static constexpr std::size_t kCheckPass = 256;
+    // RcvCheckTxs jobs queued or running at once, so checks spread over job queue threads.
+    static constexpr std::size_t kMaxCheckJobs = 8;
+    // Waiting entries per job above which another starts; kMaxCheckJobs fit under max_transactions.
+    static constexpr std::size_t kCheckSpawnPer = 32;
     std::mutex checkMutex_;
     std::deque<CheckEntry> checkQueue_;
-    // A RcvCheckTxs job is queued or running; guarded by checkMutex_.
-    bool checkJob_ = false;
+    // RcvCheckTxs jobs queued or running; guarded by checkMutex_.
+    std::size_t checkJobs_ = 0;
 
     reduce_relay::Slots<UptimeClock> slots_;
 
@@ -411,10 +415,12 @@ public:
     }
 
     /**
-     * Queues a peer transaction for the RcvCheckTxs job, scheduling the job when none is queued
-     * or running. A full queue counts a job queue overflow.
+     * Queues a peer transaction for the RcvCheckTxs jobs, scheduling another while more than
+     * `kCheckSpawnPer` entries wait per queued or running job and fewer than `kMaxCheckJobs` are.
+     * A full queue counts a job queue overflow.
      *
-     * @return false when more than `maxTransactions` entries wait, or the job queue refused the job
+     * @return false when more than `maxTransactions` entries wait, or no job is queued or running
+     *         and the job queue refused one
      */
     bool
     queueCheck(CheckEntry entry);

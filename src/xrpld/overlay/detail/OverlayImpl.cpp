@@ -1466,12 +1466,17 @@ OverlayImpl::queueCheck(CheckEntry entry)
         return false;
     }
     checkQueue_.push_back(std::move(entry));
-    if (checkJob_)
-        return true;
-    checkJob_ = app_.getJobQueue().addJob(JtTransaction, "RcvCheckTxs", [this] { drainChecks(); });
-    if (!checkJob_)
+    if (checkJobs_ < kMaxCheckJobs && checkQueue_.size() > kCheckSpawnPer * checkJobs_ &&
+        app_.getJobQueue().addJob(JtTransaction, "RcvCheckTxs", [this] { drainChecks(); }))
+    {
+        ++checkJobs_;
+    }
+    if (checkJobs_ == 0)
+    {
         checkQueue_.pop_back();
-    return checkJob_;
+        return false;
+    }
+    return true;
 }
 
 void
@@ -1491,9 +1496,13 @@ OverlayImpl::drainChecks()
         if (auto const peer = entry.peer.lock())
             peer->runCheck(entry);
     }
+    // The job keeps its place in checkJobs_ while it reschedules itself.
     std::scoped_lock const lock(checkMutex_);
-    checkJob_ = !checkQueue_.empty() &&
-        app_.getJobQueue().addJob(JtTransaction, "RcvCheckTxs", [this] { drainChecks(); });
+    if (checkQueue_.empty() ||
+        !app_.getJobQueue().addJob(JtTransaction, "RcvCheckTxs", [this] { drainChecks(); }))
+    {
+        --checkJobs_;
+    }
 }
 
 //------------------------------------------------------------------------------
