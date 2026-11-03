@@ -3302,6 +3302,9 @@ PeerImp::checkTransaction(
             auto const& id = stx->getTransactionID();
             bool relayed = false;
             auto const checked = checkWithoutApply(app_, *stx, pJournal_);
+            // Cached so acquiring a consensus set finds its leaf; this node's position is empty.
+            if (checked)
+                app_.getMasterTransaction().canonicalize(&tx);
             if (!checked)
             {
                 JLOG(pJournal_.debug())

@@ -12,6 +12,8 @@
 #include <test/overlay/CapturePeer.h>
 
 #include <xrpld/app/consensus/RCLConsensus.h>
+#include <xrpld/app/ledger/ConsensusTransSetSF.h>
+#include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/Transaction.h>
 #include <xrpld/app/misc/TxQ.h>
@@ -22,6 +24,8 @@
 #include <xrpld/overlay/SeqRelayTracker.h>
 #include <xrpld/overlay/detail/Handshake.h>
 
+#include <xrpl/basics/Blob.h>
+#include <xrpl/basics/SHAMapHash.h>
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/strHex.h>
@@ -33,6 +37,7 @@
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STTx.h>
@@ -534,6 +539,67 @@ class TMTransaction_test : public beast::unit_test::Suite
     {
         return std::ranges::any_of(
             peer.charges(), [](auto const& c) { return c == resource::kFeeUselessData; });
+    }
+
+    // The transaction-set leaf `env` serves for `stx` while acquiring a consensus set, if any.
+    static std::optional<Blob>
+    servedLeaf(Env& env, STTx const& stx)
+    {
+        ConsensusTransSetSF const sf(env.app(), env.app().getTempNodeCache());
+        return sf.getNode(SHAMapHash{stx.getTransactionID()});
+    }
+
+    // The wire data of the transaction-set leaf that holds `stx`.
+    static Blob
+    leafData(STTx const& stx)
+    {
+        Serializer s;
+        s.add32(HashPrefix::TransactionId);
+        stx.add(s);
+        return s.peekData();
+    }
+
+    void
+    testCheckModeCachesChecked()
+    {
+        testcase(
+            "tx_relay check: a hub serves the set leaf of a transaction that passed its check");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store);
+        auto const from = makeCapturePeer(*env);
+        auto const second = makeCapturePeer(*env);
+        auto const other = makeCapturePeer(*env);
+        auto const seq = env->seq(Account{"alice"});
+        auto const first = payAt(*env, seq, 40, 1);
+        auto const taken = payAt(*env, seq, 40, 2);
+
+        sendFrom(*env, *from, *first);
+        BEAST_EXPECT(relaysOf(*other, first->getTransactionID()).size() == 1);
+        BEAST_EXPECT(env->app().getMasterTransaction().fetchFromCache(first->getTransactionID()));
+        BEAST_EXPECT(servedLeaf(*env, *first) == std::optional<Blob>{leafData(*first)});
+
+        // Passed the check but not relayed, as its sequence is taken: still in a set it may reach.
+        sendFrom(*env, *second, *taken);
+        BEAST_EXPECT(relaysOf(*other, taken->getTransactionID()).empty());
+        BEAST_EXPECT(servedLeaf(*env, *taken) == std::optional<Blob>{leafData(*taken)});
+        BEAST_EXPECT(!env->current()->txExists(first->getTransactionID()));
+    }
+
+    void
+    testCheckModeRefusedNotCached()
+    {
+        testcase("tx_relay check: a hub does not cache a transaction its check refused");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store);
+        Account const carol{"carol"};
+        env->memoize(carol);
+        auto const from = makeCapturePeer(*env);
+        auto const unfunded = env->jt(pay(carol, Account{"bob"}, XRP(1)), Seq(1)).stx;
+
+        sendFrom(*env, *from, *unfunded);
+        BEAST_EXPECT(
+            !env->app().getMasterTransaction().fetchFromCache(unfunded->getTransactionID()));
+        BEAST_EXPECT(!servedLeaf(*env, *unfunded));
     }
 
     void
@@ -1122,6 +1188,8 @@ class TMTransaction_test : public beast::unit_test::Suite
         testCheckModeRefuses();
         testCheckModeRelaysAhead();
         testApplyModeIsStock();
+        testCheckModeCachesChecked();
+        testCheckModeRefusedNotCached();
         testSeqBoundRefusesSameSequence();
         testSeqBoundReplaces();
         testSeqBoundExpires();

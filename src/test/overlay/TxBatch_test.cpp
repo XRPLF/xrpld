@@ -9,7 +9,9 @@
 #include <test/overlay/CapturePeer.h>
 
 #include <xrpld/app/ledger/BuildLedger.h>
+#include <xrpld/app/ledger/ConsensusTransSetSF.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
+#include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/Transaction.h>
 #include <xrpld/core/Config.h>
@@ -23,6 +25,7 @@
 
 #include <xrpl/basics/Blob.h>
 #include <xrpl/basics/ByteUtilities.h>
+#include <xrpl/basics/SHAMapHash.h>
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/strHex.h>
@@ -1867,6 +1870,33 @@ public:
         BEAST_EXPECTS(applyModifies >= 1, std::to_string(applyModifies));
     }
 
+    void
+    testCheckModeHubCachesHeld()
+    {
+        testcase("tx_relay check: a hub serves the set leaves of a batch it holds");
+        auto const author = makeKeys();
+        auto cfg = batchConfig(false, {author.pk});
+        cfg->txRelayMode = TxRelayMode::Check;
+        Env env{*this, std::move(cfg)};
+        auto const txs = payments(env, 2);
+        auto const peer = makeBatchPeer(env);
+        auto const m = makeWireBatch(
+            author, 1, env.current()->seq(), {serialized(*txs[0]), serialized(*txs[1])});
+        peer->onMessage(m);
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(env.app().getOverlay().txBatches().store().held(digestOf(*m)));
+
+        ConsensusTransSetSF const sf(env.app(), env.app().getTempNodeCache());
+        for (auto const& tx : txs)
+        {
+            auto const id = tx->getTransactionID();
+            BEAST_EXPECT(env.app().getMasterTransaction().fetchFromCache(id));
+            auto const leaf = sf.getNode(SHAMapHash{id});
+            BEAST_EXPECT(leaf && sha512Half(makeSlice(*leaf)) == id);
+            BEAST_EXPECT(!env.current()->txExists(id));
+        }
+    }
+
     // alice pays bob `amount` drops at Sequence `seq`, paying `fee` drops.
     static std::shared_ptr<STTx const>
     payAt(Env& env, std::uint32_t seq, std::uint64_t fee, std::int64_t amount)
@@ -2011,6 +2041,7 @@ public:
         testValidatorFreeValid();
         testBatchedNotAppliedAgain();
         testCheckModeHubSkipsBatchApply();
+        testCheckModeHubCachesHeld();
         testValidatorSeqBoundRelayed();
         testValidatorSeqBoundSubmit();
         testValidatorSeqBoundCharges();

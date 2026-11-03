@@ -385,7 +385,8 @@ TxBatches::receive(
     auto& master = app_.getMasterTransaction();
     auto& ops = app_.getOPs();
     // A validator or a mode=check node holds it unapplied; others apply it, which relays it.
-    bool const hold = validatorPath() || relayOnly();
+    bool const checkOnly = relayOnly();
+    bool const hold = validatorPath() || checkOnly;
     bool const legacy = hold && hasLegacyPeers();
     for (std::size_t i = 0; i < batch->txs.size(); ++i)
     {
@@ -401,6 +402,14 @@ TxBatches::receive(
         {
             if (legacy)
                 relayToLegacy(*tx, makeSlice(m->transactions(static_cast<int>(i))));
+            // A mode=check node caches it so acquiring a consensus set finds its leaf.
+            if (checkOnly)
+            {
+                std::string reason;
+                auto transaction = std::make_shared<Transaction>(tx, reason, app_);
+                if (transaction->getStatus() != TransStatus::INVALID)
+                    master.canonicalize(&transaction);
+            }
             continue;
         }
         // A transaction this node already processed, from a client or a peer, is not redone.
