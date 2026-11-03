@@ -31,6 +31,7 @@ class ProtocolMessage_test : public beast::unit_test::Suite
         int endCount = 0;
         int unknownCount = 0;
         std::uint16_t lastType = 0;
+        std::string lastRawTransaction;
 
         [[nodiscard]] bool
         compressionEnabled() const
@@ -62,6 +63,13 @@ class ProtocolMessage_test : public beast::unit_test::Suite
         onMessage(std::shared_ptr<T> const&)
         {
             ++messageCount;
+        }
+
+        void
+        onMessage(std::shared_ptr<protocol::TMTransaction> const& m)
+        {
+            ++messageCount;
+            lastRawTransaction = m->rawtransaction();
         }
 
         void
@@ -282,12 +290,61 @@ class ProtocolMessage_test : public beast::unit_test::Suite
     }
 
     void
+    testBackToBackMessages()
+    {
+        testcase("back-to-back messages parse one at a time");
+
+        auto const makeTx = [](char fill) {
+            protocol::TMTransaction tx;
+            tx.set_status(protocol::tsNEW);
+            tx.set_rawtransaction(std::string(200, fill));
+            return Message{tx, protocol::mtTRANSACTION}.getBuffer(compression::Compressed::Off);
+        };
+        auto const first = makeTx('a');
+        auto const second = makeTx('b');
+        std::vector<std::uint8_t> wire = first;
+        wire.insert(wire.end(), second.begin(), second.end());
+
+        // Each message is parsed from its own bytes, whether the sequence is one buffer or is
+        // cut inside the first payload and inside the second header.
+        auto const runLocalTest = [&](std::vector<std::size_t> const& cuts) {
+            std::vector<boost::asio::const_buffer> seq;
+            std::size_t from = 0;
+            for (auto const cut : cuts)
+            {
+                seq.emplace_back(wire.data() + from, cut - from);
+                from = cut;
+            }
+            seq.emplace_back(wire.data() + from, wire.size() - from);
+
+            auto handler = TestHandler{};
+            auto hint = 0uz;
+            auto const [bytes, ec] = invokeProtocolMessage(seq, handler, hint);
+            BEAST_EXPECT(!ec);
+            BEAST_EXPECT(bytes == first.size());
+            BEAST_EXPECT(handler.messageCount == 1);
+            BEAST_EXPECT(handler.lastRawTransaction == std::string(200, 'a'));
+
+            auto const rest = std::array<boost::asio::const_buffer, 1>{
+                boost::asio::buffer(wire.data() + first.size(), second.size())};
+            auto const [restBytes, restEc] = invokeProtocolMessage(rest, handler, hint);
+            BEAST_EXPECT(!restEc);
+            BEAST_EXPECT(restBytes == second.size());
+            BEAST_EXPECT(handler.messageCount == 2);
+            BEAST_EXPECT(handler.lastRawTransaction == std::string(200, 'b'));
+        };
+        runLocalTest({});
+        runLocalTest({first.size() / 2, first.size() + 3});
+    }
+
+    void
     run() override
     {
         testOversizedPingRejected();
         testOversizedPingRejectedFromHeaderAlone();
         testNormalPingDispatched();
         testPingWithSmallUnknownFieldDispatched();
+        testBackToBackMessages();
     }
 };
 

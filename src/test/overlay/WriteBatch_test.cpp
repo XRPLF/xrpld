@@ -7,8 +7,10 @@
 #include <xrpld/overlay/Compression.h>
 #include <xrpld/overlay/Message.h>
 #include <xrpld/overlay/Peer.h>
+#include <xrpld/overlay/detail/Handshake.h>
 #include <xrpld/overlay/detail/OverlayImpl.h>
 #include <xrpld/overlay/detail/PeerImp.h>
+#include <xrpld/overlay/detail/ProtocolMessage.h>
 #include <xrpld/overlay/detail/ProtocolVersion.h>
 #include <xrpld/overlay/detail/SendBatch.h>
 #include <xrpld/overlay/detail/Tuning.h>
@@ -20,10 +22,12 @@
 #include <xrpl/server/Handoff.h>
 
 #include <boost/asio/buffer.hpp>
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/stream_base.hpp>
+#include <boost/beast/core/multi_buffer.hpp>
 #include <boost/system/error_code.hpp>
 
 #include <xrpl.pb.h>
@@ -34,8 +38,11 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -175,17 +182,175 @@ class WriteBatch_test : public beast::unit_test::Suite
             tuning::kWriteBatchMaxBytes / (2 * kKiB)));
     }
 
-    void
-    testDelivery(std::size_t writeBatch)
+    static std::string
+    encodeIndex(std::uint32_t index, std::size_t bytes)
     {
-        testcase("delivery: in order with write_batch " + std::to_string(writeBatch));
+        std::string out(std::max(bytes, kIndexBytes), '\0');
+        for (std::size_t i = 0; i < kIndexBytes; ++i)
+            out[i] = static_cast<char>((index >> (8 * (kIndexBytes - 1 - i))) & 0xFF);
+        return out;
+    }
+
+    static std::uint32_t
+    decodeIndex(std::string const& bytes)
+    {
+        std::uint32_t index = 0;
+        for (std::size_t i = 0; i < kIndexBytes && i < bytes.size(); ++i)
+            index = (index << 8) | static_cast<std::uint8_t>(bytes[i]);
+        return index;
+    }
+
+    // A TMLedgerData message carrying one node of `bytes` bytes, its sequence `index`.
+    static std::shared_ptr<Message>
+    makeLedgerData(std::uint32_t index, std::size_t bytes)
+    {
+        protocol::TMLedgerData data;
+        data.set_ledgerhash(std::string(32, 'h'));
+        data.set_ledgerseq(index);
+        data.set_type(protocol::liAS_NODE);
+        data.add_nodes()->set_nodedata(std::string(bytes, static_cast<char>('a' + (index % 26))));
+        return std::make_shared<Message>(data, protocol::mtLEDGER_DATA);
+    }
+
+    // A TMProposeSet message, its sequence `index`.
+    static std::shared_ptr<Message>
+    makeProposal(std::uint32_t index)
+    {
+        protocol::TMProposeSet propose;
+        propose.set_proposeseq(index);
+        propose.set_currenttxhash(std::string(32, 'c'));
+        propose.set_nodepubkey(std::string(33, 'k'));
+        propose.set_closetime(index);
+        propose.set_signature(std::string(72, 's'));
+        propose.set_previousledger(std::string(32, 'p'));
+        return std::make_shared<Message>(propose, protocol::mtPROPOSE_LEDGER);
+    }
+
+    // A TMValidation message whose serialized validation is led by `index`.
+    static std::shared_ptr<Message>
+    makeValidation(std::uint32_t index)
+    {
+        protocol::TMValidation validation;
+        validation.set_validation(encodeIndex(index, 300));
+        return std::make_shared<Message>(validation, protocol::mtVALIDATION);
+    }
+
+    // Message `index` of a delivery: all 300-byte transactions, or a cycle of types and sizes
+    // up to 70 KiB.
+    static std::shared_ptr<Message>
+    makeDeliveryMessage(std::uint32_t index, bool mixed)
+    {
+        if (!mixed)
+            return makeMessage(300, index);
+        switch (index % 5)
+        {
+            case 0:
+                return makeMessage(300, index);
+            case 1:
+                return makeLedgerData(index, 20 * kKiB);
+            case 2:
+                return makeProposal(index);
+            case 3:
+                return makeValidation(index);
+            default:
+                return makeLedgerData(index, 70 * kKiB);
+        }
+    }
+
+    // Records the index each received message carries, as `PeerImp` would receive it.
+    struct IndexReceiver
+    {
+        bool compression = false;
+        std::vector<std::uint32_t> indexes;
+        std::size_t unexpected = 0;
+
+        [[nodiscard]] bool
+        compressionEnabled() const
+        {
+            return compression;
+        }
+
+        [[nodiscard]] static std::size_t
+        maxManifestsMessageSize()
+        {
+            return std::numeric_limits<std::size_t>::max();
+        }
+
+        void
+        onMessageUnknown(std::uint16_t)
+        {
+            ++unexpected;
+        }
+
+        void
+        onMessageBegin(
+            std::uint16_t,
+            std::shared_ptr<::google::protobuf::Message> const&,
+            std::size_t,
+            std::size_t,
+            bool)
+        {
+        }
+
+        void
+        onMessageEnd(std::uint16_t, std::shared_ptr<::google::protobuf::Message> const&)
+        {
+        }
+
+        template <class T>
+        void
+        onMessage(std::shared_ptr<T> const&)
+        {
+            ++unexpected;
+        }
+
+        void
+        onMessage(std::shared_ptr<protocol::TMTransaction> const& m)
+        {
+            indexes.push_back(decodeIndex(m->rawtransaction()));
+        }
+
+        void
+        onMessage(std::shared_ptr<protocol::TMLedgerData> const& m)
+        {
+            indexes.push_back(m->ledgerseq());
+        }
+
+        void
+        onMessage(std::shared_ptr<protocol::TMProposeSet> const& m)
+        {
+            indexes.push_back(m->proposeseq());
+        }
+
+        void
+        onMessage(std::shared_ptr<protocol::TMValidation> const& m)
+        {
+            indexes.push_back(decodeIndex(m->validation()));
+        }
+    };
+
+    struct Delivery
+    {
+        std::size_t writeBatch = 1;
+        bool compression = false;
+        bool mixed = false;
+        std::size_t threads = 1;
+    };
+
+    void
+    testDelivery(Delivery const& d)
+    {
+        testcase(
+            "delivery: write_batch " + std::to_string(d.writeBatch) + ", compression " +
+            (d.compression ? "on" : "off") + ", " + (d.mixed ? "mixed" : "300-byte") +
+            " messages, " + std::to_string(d.threads) + " sending thread(s)");
         using namespace jtx;
 
         constexpr std::uint32_t kMessages = 200;
-        constexpr std::size_t kBytes = 300;
 
-        Env env{*this, envconfig([writeBatch](std::unique_ptr<Config> cfg) {
-                    cfg->overlayWriteBatch = writeBatch;
+        Env env{*this, envconfig([&d](std::unique_ptr<Config> cfg) {
+                    cfg->overlayWriteBatch = d.writeBatch;
+                    cfg->compression = d.compression;
                     return cfg;
                 })};
 
@@ -211,61 +376,112 @@ class WriteBatch_test : public beast::unit_test::Suite
         if (!BEAST_EXPECT(!serverEc && !clientEc))
             return;
 
-        auto const peer = makeCapturePeerOnStream<WirePeer>(env, std::move(senderStream));
+        HttpRequestType request;
+        request.insert(
+            "X-Protocol-Ctl", makeFeaturesRequestHeader(d.compression, false, false, false));
+        auto const peer = makeCapturePeerOnStream<WirePeer>(
+            env, std::move(senderStream), std::nullopt, std::move(request));
+        BEAST_EXPECT(peer->compressionEnabled() == d.compression);
 
-        // Every send waits on the peer's strand until the sender's context runs, so each write
-        // after the first finds many messages queued.
+        auto const mode = d.compression ? compression::Compressed::On : kOff;
+        std::vector<std::shared_ptr<Message>> messages;
+        std::size_t largestMessage = 0;
         for (std::uint32_t i = 0; i < kMessages; ++i)
-            peer->send(makeMessage(kBytes, i));
-        std::thread sender([&] { senderContext.run(); });
+        {
+            messages.push_back(makeDeliveryMessage(i, d.mixed));
+            largestMessage = std::max(largestMessage, messages.back()->getBuffer(mode).size());
+        }
 
-        std::vector<std::uint8_t> received;
-        std::vector<std::uint8_t> chunk(64 * kKiB);
+        // One thread queues every send before the sender's context runs, so each write after the
+        // first finds many messages queued; several threads send while writes are in flight.
+        std::thread sender;
+        if (d.threads == 1)
+        {
+            for (auto const& m : messages)
+                peer->send(m);
+            sender = std::thread([&] { senderContext.run(); });
+        }
+        else
+        {
+            auto work = boost::asio::make_work_guard(senderContext);
+            sender = std::thread([&] { senderContext.run(); });
+            std::vector<std::thread> senders;
+            senders.reserve(d.threads);
+            auto const perThread = kMessages / d.threads;
+            senders.reserve(d.threads);
+            for (std::size_t t = 0; t < d.threads; ++t)
+            {
+                senders.emplace_back([&, t] {
+                    for (auto i = t * perThread; i < (t + 1) * perThread; ++i)
+                        peer->send(messages[i]);
+                });
+            }
+            for (auto& t : senders)
+                t.join();
+            work.reset();
+        }
+
+        // Reads and parses as `PeerImp::onReadMessage` does.
+        IndexReceiver handler{.compression = d.compression};
+        boost::beast::multi_buffer readBuffer;
+        auto hint = tuning::kReadBufferBytes;
         std::size_t largestRead = 0;
+        boost::system::error_code parseEc;
         std::function<void(boost::system::error_code const&, std::size_t)> onRead;
         onRead = [&](boost::system::error_code const& ec, std::size_t n) {
             if (ec)
                 return;
             largestRead = std::max(largestRead, n);
-            received.insert(
-                received.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(n));
-            if (received.size() < kMessages * kBytes)
-                receiver.async_read_some(boost::asio::buffer(chunk), onRead);
+            readBuffer.commit(n);
+            hint = tuning::kReadBufferBytes;
+            while (readBuffer.size() > 0)
+            {
+                auto const [consumed, invokeEc] =
+                    invokeProtocolMessage(readBuffer.data(), handler, hint);
+                if (invokeEc)
+                {
+                    parseEc = invokeEc;
+                    return;
+                }
+                if (consumed == 0)
+                    break;
+                readBuffer.consume(consumed);
+            }
+            if (handler.indexes.size() < kMessages)
+            {
+                receiver.async_read_some(
+                    readBuffer.prepare(std::max(tuning::kReadBufferBytes, hint)), onRead);
+            }
         };
-        receiver.async_read_some(boost::asio::buffer(chunk), onRead);
+        receiver.async_read_some(readBuffer.prepare(tuning::kReadBufferBytes), onRead);
         receiverContext.run_for(std::chrono::seconds{30});
+
+        // Closing the far end fails any write still waiting, so the sender's context stops.
+        boost::system::error_code closeEc;
+        receiver.next_layer().socket().close(closeEc);
         sender.join();
 
-        std::vector<std::uint32_t> indexes;
-        std::size_t offset = 0;
-        while (offset + compression::kHeaderBytes <= received.size())
-        {
-            auto const* const header = received.data() + offset;
-            std::size_t const size = (std::size_t{header[0]} << 24) |
-                (std::size_t{header[1]} << 16) | (std::size_t{header[2]} << 8) | header[3];
-            auto const type = (header[4] << 8) | header[5];
-            if (type != protocol::mtTRANSACTION ||
-                offset + compression::kHeaderBytes + size > received.size())
-                break;
+        BEAST_EXPECTS(!parseEc, parseEc.message());
+        BEAST_EXPECT(handler.unexpected == 0);
+        BEAST_EXPECT(handler.indexes.size() == kMessages);
 
-            protocol::TMTransaction tx;
-            if (!tx.ParseFromArray(header + compression::kHeaderBytes, static_cast<int>(size)) ||
-                tx.rawtransaction().size() < kIndexBytes)
-                break;
-            std::uint32_t index = 0;
-            for (std::size_t i = 0; i < kIndexBytes; ++i)
-                index = (index << 8) | static_cast<std::uint8_t>(tx.rawtransaction()[i]);
-            indexes.push_back(index);
-            offset += compression::kHeaderBytes + size;
+        // Each thread's messages arrive in the order it sent them, and every message arrives.
+        auto const perThread = kMessages / d.threads;
+        for (std::size_t t = 0; t < d.threads; ++t)
+        {
+            std::vector<std::uint32_t> fromThread;
+            std::ranges::copy_if(handler.indexes, std::back_inserter(fromThread), [&](auto i) {
+                return i / perThread == t;
+            });
+            std::vector<std::uint32_t> expected(perThread);
+            std::ranges::iota(expected, static_cast<std::uint32_t>(t * perThread));
+            BEAST_EXPECT(fromThread == expected);
         }
 
-        std::vector<std::uint32_t> expected(kMessages);
-        std::ranges::iota(expected, 0u);
-        BEAST_EXPECT(offset == received.size());
-        BEAST_EXPECT(indexes == expected);
-
-        // A read longer than one message comes from one TLS record, so one write, of several.
-        BEAST_EXPECT((largestRead > kBytes) == (writeBatch > 1));
+        // A read longer than any one message comes from one TLS record, so one write, of
+        // several.
+        if (d.threads == 1 && !d.mixed)
+            BEAST_EXPECT((largestRead > largestMessage) == (d.writeBatch > 1));
     }
 
 public:
@@ -274,8 +490,14 @@ public:
     {
         testGatherCount();
         testGatherBytes();
-        testDelivery(1);
-        testDelivery(64);
+        testDelivery({.writeBatch = 1});
+        testDelivery({.writeBatch = 64});
+        testDelivery({.writeBatch = 64, .compression = true});
+        testDelivery({.writeBatch = 64, .mixed = true});
+        testDelivery({.writeBatch = 64, .compression = true, .mixed = true});
+        testDelivery({.writeBatch = 64, .threads = 4});
+        testDelivery({.writeBatch = 1, .compression = true, .mixed = true, .threads = 4});
+        testDelivery({.writeBatch = 64, .compression = true, .mixed = true, .threads = 4});
     }
 };
 

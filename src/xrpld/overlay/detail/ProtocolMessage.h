@@ -264,6 +264,7 @@ parseMessageContent(MessageHeader const& header, Buffers const& buffers)
     ZeroCopyInputStream<Buffers> stream(buffers);
     stream.Skip(header.headerSize);
 
+    // Both branches read only this payload, since the buffers can hold the messages after it.
     if (header.algorithm != compression::Algorithm::None)
     {
         std::vector<std::uint8_t> payload;
@@ -279,7 +280,7 @@ parseMessageContent(MessageHeader const& header, Buffers const& buffers)
         if (payloadSize == 0 || !m->ParseFromArray(payload.data(), payloadSize))
             return {};
     }
-    else if (!m->ParseFromZeroCopyStream(&stream))
+    else if (!m->ParseFromBoundedZeroCopyStream(&stream, static_cast<int>(header.payloadWireSize)))
     {
         return {};
     }
