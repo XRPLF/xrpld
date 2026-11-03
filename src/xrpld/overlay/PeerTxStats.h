@@ -33,7 +33,7 @@ public:
         Dup,       ///< copies dropped by HashRouter::shouldProcess as already seen
         DupTime,   ///< handleTransaction time of those copies
         Queued,    ///< copies queued for checkTransaction
-        Unqueued,  ///< new copies not queued: not synced, or the job queue is full
+        Unqueued,  ///< new copies not queued: not synced, or the job or check queue is full
         Size
     };
 
@@ -41,8 +41,8 @@ public:
      * Counters of `PeerImp::checkTransaction`, added on the job queue threads.
      */
     enum class Check : std::uint8_t {
-        Checked,    ///< checkTransaction jobs run
-        Wait,       ///< time from addJob to the job starting
+        Checked,    ///< checkTransaction calls
+        Wait,       ///< time from queueing to the check starting
         Sigs,       ///< checkValidity calls
         Sig,        ///< time in checkValidity
         Local,      ///< time in the other checks of transactions passed to processTransaction

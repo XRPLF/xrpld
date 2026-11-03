@@ -39,6 +39,8 @@
 #include <xrpl/config/BasicConfig.h>
 #include <xrpl/config/Constants.h>
 #include <xrpl/core/HashRouter.h>
+#include <xrpl/core/Job.h>
+#include <xrpl/core/JobQueue.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/peerfinder/Config.h>
 #include <xrpl/peerfinder/Slot.h>
@@ -84,6 +86,7 @@
 #include <format>
 #include <functional>
 #include <iomanip>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1450,6 +1453,47 @@ OverlayImpl::relay(
             p->addTxQueue(hash);
         }
     }
+}
+
+bool
+OverlayImpl::queueCheck(CheckEntry entry)
+{
+    std::scoped_lock const lock(checkMutex_);
+    if (checkQueue_.size() > static_cast<std::size_t>(app_.config().maxTransactions))
+    {
+        incJqTransOverflow();
+        JLOG(journal_.info()) << "Transaction queue is full";
+        return false;
+    }
+    checkQueue_.push_back(std::move(entry));
+    if (checkJob_)
+        return true;
+    checkJob_ = app_.getJobQueue().addJob(JtTransaction, "RcvCheckTxs", [this] { drainChecks(); });
+    if (!checkJob_)
+        checkQueue_.pop_back();
+    return checkJob_;
+}
+
+void
+OverlayImpl::drainChecks()
+{
+    std::vector<CheckEntry> pass;
+    {
+        std::scoped_lock const lock(checkMutex_);
+        auto const end = checkQueue_.begin() +
+            static_cast<std::ptrdiff_t>(std::min(checkQueue_.size(), kCheckPass));
+        pass.assign(std::make_move_iterator(checkQueue_.begin()), std::make_move_iterator(end));
+        checkQueue_.erase(checkQueue_.begin(), end);
+    }
+    // An entry whose peer is gone is dropped unchecked and uncharged.
+    for (auto const& entry : pass)
+    {
+        if (auto const peer = entry.peer.lock())
+            peer->runCheck(entry);
+    }
+    std::scoped_lock const lock(checkMutex_);
+    checkJob_ = !checkQueue_.empty() &&
+        app_.getJobQueue().addJob(JtTransaction, "RcvCheckTxs", [this] { drainChecks(); });
 }
 
 //------------------------------------------------------------------------------

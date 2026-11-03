@@ -21,6 +21,7 @@
 #include <xrpld/overlay/CheckWithoutApply.h>
 #include <xrpld/overlay/Overlay.h>
 #include <xrpld/overlay/Peer.h>
+#include <xrpld/overlay/PeerTxStats.h>
 #include <xrpld/overlay/SeqRelayTracker.h>
 #include <xrpld/overlay/detail/Handshake.h>
 
@@ -33,7 +34,10 @@
 #include <xrpl/config/Constants.h>
 #include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/core/HashRouter.h>
+#include <xrpl/core/Job.h>
 #include <xrpl/core/JobQueue.h>
+#include <xrpl/core/JobTypes.h>
+#include <xrpl/core/PerfLog.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/protocol/AccountID.h>
@@ -62,8 +66,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
+#include <latch>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -997,13 +1006,13 @@ class TMTransaction_test : public beast::unit_test::Suite
     // Sequences each flood account signs, all within the check's 10-ahead window.
     static constexpr std::size_t kFloodSeqs = 10;
 
-    // kFloodTxs distinct payments to bob that pass the check, kFloodSeqs from each funded account.
+    // `count` distinct payments to bob that pass the check, kFloodSeqs from each funded account.
     static std::vector<std::shared_ptr<STTx const>>
-    validFlood(Env& env)
+    validFlood(Env& env, std::size_t count = kFloodTxs)
     {
         Account const bob{"bob"};
         std::vector<Account> senders;
-        for (std::size_t i = 0; i < kFloodTxs / kFloodSeqs; ++i)
+        for (std::size_t i = 0; i < (count + kFloodSeqs - 1) / kFloodSeqs; ++i)
         {
             senders.emplace_back("flood" + std::to_string(i), KeyType::Ed25519);
             env.fund(XRP(1'000), senders.back());
@@ -1014,11 +1023,11 @@ class TMTransaction_test : public beast::unit_test::Suite
         env.close();
         env.app().getJobQueue().rendezvous();
         std::vector<std::shared_ptr<STTx const>> out;
-        out.reserve(kFloodTxs);
+        out.reserve(count);
         for (auto const& sender : senders)
         {
             auto const seq = env.seq(sender);
-            for (std::uint32_t k = 0; k < kFloodSeqs; ++k)
+            for (std::uint32_t k = 0; k < kFloodSeqs && out.size() < count; ++k)
                 out.push_back(env.jt(pay(sender, bob, drops(1)), Seq(seq + k), Fee(10)).stx);
         }
         return out;
@@ -1173,6 +1182,198 @@ class TMTransaction_test : public beast::unit_test::Suite
             BEAST_EXPECT(both.back() == resource::kFeeTrivialPeer);
     }
 
+    // A TMTransaction message carrying `stx`.
+    static std::shared_ptr<protocol::TMTransaction>
+    txMessage(STTx const& stx)
+    {
+        Serializer s;
+        stx.add(s);
+        auto msg = std::make_shared<protocol::TMTransaction>();
+        msg->set_status(protocol::tsNEW);
+        msg->set_rawtransaction(s.data(), s.size());
+        return msg;
+    }
+
+    // JtTransaction jobs queued since the application started, from the PerfLog counters.
+    static std::uint64_t
+    transactionJobs(Env& env)
+    {
+        auto const jobs = env.app().getPerfLog().countersJson()[jss::job_queue];
+        auto const name = JobTypes::name(JtTransaction);
+        if (!jobs.isMember(name))
+            return 0;
+        return std::stoull(jobs[name][jss::queued].asString());
+    }
+
+    // Occupies every job queue thread until the returned promise is set, so jobs queued meanwhile
+    // wait for it.
+    static std::promise<void>
+    holdJobQueue(Env& env)
+    {
+        auto& jobQueue = env.app().getJobQueue();
+        auto const threads = jobQueue.getJson()["threads"].asInt();
+        std::promise<void> release;
+        auto const held = release.get_future().share();
+        auto const started = std::make_shared<std::latch>(threads);
+        for (int i = 0; i < threads; ++i)
+        {
+            jobQueue.addJob(JtClient, "HoldJobQueue", [started, held] {
+                started->count_down();
+                held.wait();
+            });
+        }
+        started->wait();
+        return release;
+    }
+
+    // The ids of every transaction sent to `peer`.
+    static std::set<uint256>
+    relayedIds(CapturePeer const& peer)
+    {
+        std::set<uint256> out;
+        for (auto const& sent : peer.sentTransactions())
+        {
+            SerialIter sit(makeSlice(sent.rawtransaction()));
+            out.insert(STTx{sit}.getTransactionID());
+        }
+        return out;
+    }
+
+    // How many of `txs` were sent to `peer`.
+    static std::size_t
+    relayedCount(CapturePeer const& peer, std::vector<std::shared_ptr<STTx const>> const& txs)
+    {
+        auto const ids = relayedIds(peer);
+        return std::ranges::count_if(
+            txs, [&ids](auto const& tx) { return ids.contains(tx->getTransactionID()); });
+    }
+
+    // The counters of the peertx Perf line since the previous take, reset by this read.
+    static std::map<std::string, std::uint64_t>
+    takePeerTx(Env& env)
+    {
+        std::map<std::string, std::uint64_t> out;
+        std::istringstream in(env.app().getOverlay().peerTxStats().take());
+        std::string token;
+        while (in >> token)
+        {
+            auto const eq = token.find('=');
+            out[token.substr(0, eq)] = std::stoull(token.substr(eq + 1));
+        }
+        return out;
+    }
+
+    // Upper bound on the RcvCheckTxs jobs that check `count` transactions in passes of 256.
+    static constexpr std::uint64_t
+    drainJobs(std::size_t count)
+    {
+        return ((count + 255) / 256) + 1;
+    }
+
+    void
+    testCheckDrainBatches()
+    {
+        testcase("tx_relay check: 1,000 peer transactions are checked in passes of 256");
+        constexpr std::size_t kTxs = 1'000;
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store);
+        env->app().config().maxTransactions = Config::kMaxJobQueueTx;
+        auto const txs = validFlood(*env, kTxs);
+        auto const from = makeCapturePeer(*env);
+        auto const other = makeCapturePeer(*env);
+        takePeerTx(*env);
+        auto const jobsBefore = transactionJobs(*env);
+
+        auto release = holdJobQueue(*env);
+        for (auto const& stx : txs)
+            from->onMessage(txMessage(*stx));
+        release.set_value();
+        env->app().getJobQueue().rendezvous();
+
+        auto const jobs = transactionJobs(*env) - jobsBefore;
+        BEAST_EXPECTS(jobs <= drainJobs(kTxs), std::to_string(jobs));
+        auto const counts = takePeerTx(*env);
+        BEAST_EXPECTS(counts.at("queued") == kTxs, std::to_string(counts.at("queued")));
+        BEAST_EXPECTS(counts.at("checked") == kTxs, std::to_string(counts.at("checked")));
+        BEAST_EXPECTS(relayedCount(*other, txs) == kTxs, std::to_string(relayedCount(*other, txs)));
+    }
+
+    void
+    testCheckDrainPeerGone()
+    {
+        testcase(
+            "tx_relay check: a queued transaction from a disconnected peer is dropped uncharged");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store, true);
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        boost::asio::io_context ioContext;
+        auto gone = makeCapturePeer(*env, std::nullopt, {}, &ioContext);
+        auto const live = makeCapturePeer(*env);
+        auto const other = makeCapturePeer(*env);
+        auto const address = gone->getRemoteAddress();
+        // Charged kFeeInvalidSignature by its check, were its peer still connected.
+        auto const bad =
+            badSignatures({env->jt(pay(alice, bob, XRP(1)), Seq(env->seq(alice) + 1)).stx}).front();
+        auto const good = env->jt(pay(alice, bob, XRP(1))).stx;
+        auto const jobsBefore = transactionJobs(*env);
+
+        auto release = holdJobQueue(*env);
+        gone->receive(protocol::mtTRANSACTION, txMessage(*bad));
+        live->receive(protocol::mtTRANSACTION, txMessage(*good));
+        // Runs the receive charge, which holds the peer until it runs.
+        ioContext.poll();
+        std::weak_ptr<CapturePeer> const weak = gone;
+        gone.reset();
+        BEAST_EXPECT(weak.expired());
+        release.set_value();
+        env->app().getJobQueue().rendezvous();
+
+        auto const jobs = transactionJobs(*env) - jobsBefore;
+        BEAST_EXPECTS(jobs == 1, std::to_string(jobs));
+        BEAST_EXPECT(relaysOf(*other, good->getTransactionID()).size() == 1);
+        BEAST_EXPECT(relaysOf(*other, bad->getTransactionID()).empty());
+        BEAST_EXPECT(!any(
+            env->app().getHashRouter().getFlags(bad->getTransactionID()) & HashRouterFlags::BAD));
+        auto usage = env->app().getResourceManager().newInboundEndpoint(address);
+        BEAST_EXPECTS(usage.balance() == 0, std::to_string(usage.balance()));
+    }
+
+    void
+    testCheckDrainOverflow()
+    {
+        testcase("tx_relay check: a full check queue drops and counts the overflow as unqueued");
+        auto const store = std::make_shared<PerfLines::Store>();
+        auto env = makeHub(TxRelayMode::Check, store);
+        auto const limit = static_cast<std::size_t>(env->app().config().maxTransactions);
+        constexpr std::size_t kOver = 10;
+        auto const txs = validFlood(*env, limit + kOver);
+        auto const from = makeCapturePeer(*env);
+        auto const other = makeCapturePeer(*env);
+        auto& overlay = env->app().getOverlay();
+        takePeerTx(*env);
+        auto const jobsBefore = transactionJobs(*env);
+        auto const overflowBefore = overlay.getJqTransOverflow();
+
+        auto release = holdJobQueue(*env);
+        for (auto const& stx : txs)
+            from->onMessage(txMessage(*stx));
+        release.set_value();
+        env->app().getJobQueue().rendezvous();
+
+        // Queued while at most `limit` wait, as the job count test admits.
+        auto const admitted = limit + 1;
+        auto const counts = takePeerTx(*env);
+        BEAST_EXPECTS(counts.at("queued") == admitted, std::to_string(counts.at("queued")));
+        BEAST_EXPECTS(
+            counts.at("unqueued") == txs.size() - admitted, std::to_string(counts.at("unqueued")));
+        BEAST_EXPECT(overlay.getJqTransOverflow() - overflowBefore == txs.size() - admitted);
+        BEAST_EXPECTS(
+            relayedCount(*other, txs) == admitted, std::to_string(relayedCount(*other, txs)));
+        auto const jobs = transactionJobs(*env) - jobsBefore;
+        BEAST_EXPECTS(jobs <= drainJobs(admitted), std::to_string(jobs));
+    }
+
     void
     run() override
     {
@@ -1207,6 +1408,9 @@ class TMTransaction_test : public beast::unit_test::Suite
         testFreeValidFlood(false);
         testFreeValidChargesRefused();
         testFreeValidChargesDuplicate();
+        testCheckDrainBatches();
+        testCheckDrainPeerGone();
+        testCheckDrainOverflow();
     }
 };
 

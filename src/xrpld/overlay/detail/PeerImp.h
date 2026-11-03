@@ -682,6 +682,13 @@ private:
     doTransactions(std::shared_ptr<protocol::TMGetObjectByHash> const& packet);
 
     /**
+     * Runs `checkTransaction` for a queued peer transaction: records its queue wait, then takes
+     * the receive charge `[tx_relay] free_valid` deferred when the check does not relay it.
+     */
+    void
+    runCheck(OverlayImpl::CheckEntry const& entry);
+
+    /**
      * Check a peer transaction on a job and apply, relay or batch it.
      *
      * @return true when the check-once path relayed or batched it as new

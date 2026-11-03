@@ -1431,12 +1431,18 @@ PeerImp::handleTransaction(
             }
         }
 
+        // [tx_relay] mode=check, not a batch author: one RcvCheckTxs job drains the overlay's
+        // queue.
+        auto const& batches = overlay_.txBatches();
+        bool const drained = batches.relayOnly();
         if (app_.getLedgerMaster().getValidatedLedgerAge() > 4min)
         {
             stats.add(Receive::Unqueued, 1);
             JLOG(pJournal_.trace()) << "No new transactions until synchronized";
         }
-        else if (app_.getJobQueue().getJobCount(JtTransaction) > app_.config().maxTransactions)
+        else if (
+            !drained &&
+            app_.getJobQueue().getJobCount(JtTransaction) > app_.config().maxTransactions)
         {
             stats.add(Receive::Unqueued, 1);
             overlay_.incJqTransOverflow();
@@ -1452,33 +1458,27 @@ PeerImp::handleTransaction(
                     ? std::optional{txSeenFromMs(m->firstseen())}
                     : std::nullopt,
                 kMaxBack);
-            auto const queuedAt = PeerTxStats::Clock::now();
-            bool const deferred = m->has_deferred() && m->deferred();
-            // [tx_relay] free_valid: the job takes the receive charge unless it relays as new.
-            auto const& batches = overlay_.txBatches();
-            bool const freeIfRelayed = !batch && app_.config().txRelayFreeValid &&
-                (batches.validatorPath() || batches.relayOnly());
-            bool const queued = app_.getJobQueue().addJob(
-                JtTransaction,
-                "RcvCheckTx",
-                [weak = std::weak_ptr<PeerImp>(shared_from_this()),
-                 flags,
-                 checkSignature,
-                 batch,
-                 stx,
-                 firstSeen,
-                 deferred,
-                 freeIfRelayed,
-                 queuedAt] {
-                    if (auto const peer = weak.lock())
-                    {
-                        peer->overlay_.peerTxStats().addSince(PeerTxStats::Check::Wait, queuedAt);
-                        bool const relayed = peer->checkTransaction(
-                            flags, checkSignature, stx, batch, firstSeen, deferred);
-                        if (freeIfRelayed && !relayed)
-                            peer->charge(resource::kFeeTrivialPeer, "tx not relayed");
-                    }
-                });
+            // [tx_relay] free_valid: the check takes the receive charge unless it relays as new.
+            bool const freeIfRelayed =
+                !batch && app_.config().txRelayFreeValid && (batches.validatorPath() || drained);
+            OverlayImpl::CheckEntry entry{
+                .peer = weak_from_this(),
+                .stx = stx,
+                .flags = flags,
+                .checkSignature = checkSignature,
+                .batch = batch,
+                .firstSeen = firstSeen,
+                .deferred = m->has_deferred() && m->deferred(),
+                .freeIfRelayed = freeIfRelayed,
+                .queuedAt = PeerTxStats::Clock::now(),
+            };
+            bool const queued = drained
+                ? overlay_.queueCheck(std::move(entry))
+                : app_.getJobQueue().addJob(
+                      JtTransaction, "RcvCheckTx", [entry = std::move(entry)] {
+                          if (auto const peer = entry.peer.lock())
+                              peer->runCheck(entry);
+                      });
             stats.add(queued ? Receive::Queued : Receive::Unqueued, 1);
             if (queued && freeIfRelayed)
                 fee_.fee = resource::Charge(0, "tx charged by its check");
@@ -3131,6 +3131,16 @@ PeerImp::doTransactions(std::shared_ptr<protocol::TMGetObjectByHash> const& pack
 
     if (reply.transactions_size() > 0)
         send(std::make_shared<Message>(reply, protocol::mtTRANSACTIONS));
+}
+
+void
+PeerImp::runCheck(OverlayImpl::CheckEntry const& entry)
+{
+    overlay_.peerTxStats().addSince(PeerTxStats::Check::Wait, entry.queuedAt);
+    bool const relayed = checkTransaction(
+        entry.flags, entry.checkSignature, entry.stx, entry.batch, entry.firstSeen, entry.deferred);
+    if (entry.freeIfRelayed && !relayed)
+        charge(resource::kFeeTrivialPeer, "tx not relayed");
 }
 
 bool

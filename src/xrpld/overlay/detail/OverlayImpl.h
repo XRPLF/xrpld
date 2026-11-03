@@ -26,9 +26,11 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/PropertyStream.h>
 #include <xrpl/beast/utility/instrumentation.h>
+#include <xrpl/core/HashRouter.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/peerfinder/PeerfinderManager.h>
 #include <xrpl/peerfinder/Slot.h>
+#include <xrpl/protocol/STTx.h>
 #include <xrpl/resource/ResourceManager.h>
 #include <xrpl/server/Handoff.h>
 #include <xrpl/server/Writer.h>
@@ -47,6 +49,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -83,6 +86,23 @@ public:
         virtual ~Child();
         virtual void
         stop() = 0;
+    };
+
+    /**
+     * A peer transaction waiting for `PeerImp::checkTransaction`, with what its check needs.
+     */
+    struct CheckEntry
+    {
+        std::weak_ptr<PeerImp> peer;
+        std::shared_ptr<STTx const> stx;
+        HashRouterFlags flags = HashRouterFlags::UNDEFINED;
+        bool checkSignature = true;
+        bool batch = false;
+        std::chrono::system_clock::time_point firstSeen;
+        bool deferred = false;
+        // [tx_relay] free_valid: the receive charge was deferred to the check.
+        bool freeIfRelayed = false;
+        PeerTxStats::Clock::time_point queuedAt;
     };
 
 private:
@@ -137,6 +157,13 @@ private:
     SeqRelayTracker seqRelay_;
     // Active peers that negotiated transaction batches; guarded by mutex_.
     std::set<Peer::ID> txBatchPeerIds_;
+
+    // Peer transactions a check-mode node checks on one RcvCheckTxs job instead of one job each.
+    static constexpr std::size_t kCheckPass = 256;
+    std::mutex checkMutex_;
+    std::deque<CheckEntry> checkQueue_;
+    // A RcvCheckTxs job is queued or running; guarded by checkMutex_.
+    bool checkJob_ = false;
 
     reduce_relay::Slots<UptimeClock> slots_;
 
@@ -383,6 +410,15 @@ public:
         return peerTxStats_;
     }
 
+    /**
+     * Queues a peer transaction for the RcvCheckTxs job, scheduling the job when none is queued
+     * or running. A full queue counts a job queue overflow.
+     *
+     * @return false when more than `maxTransactions` entries wait, or the job queue refused the job
+     */
+    bool
+    queueCheck(CheckEntry entry);
+
     void
     incJqTransOverflow() override
     {
@@ -481,6 +517,10 @@ public:
     }
 
 private:
+    // Checks up to kCheckPass queued peer transactions, then reschedules itself while any remain.
+    void
+    drainChecks();
+
     void
     squelch(PublicKey const& validator, Peer::ID const id, std::uint32_t squelchDuration)
         const override;
