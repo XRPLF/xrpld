@@ -47,11 +47,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <queue>
 #include <shared_mutex>
 #include <string>
 #include <type_traits>
@@ -193,7 +193,8 @@ private:
     HttpRequestType request_;
     HttpResponseType response_;
     boost::beast::http::fields const& headers_;
-    std::queue<std::shared_ptr<Message>> sendQueue_;
+    // Messages wait here until their write completes, so the buffers being written stay alive.
+    std::deque<std::shared_ptr<Message>> sendQueue_;
     bool gracefulClose_ = false;
     int largeSendq_ = 0;
     std::unique_ptr<LoadEvent> loadEvent_;
@@ -539,9 +540,13 @@ private:
     void
     onReadMessage(ErrorCode ec, std::size_t bytesTransferred);
 
-    // Called when protocol messages bytes are sent
+    // Writes up to [overlay] write_batch messages from the front of the send queue
     void
-    onWriteMessage(ErrorCode ec, std::size_t bytesTransferred);
+    writeSendQueue();
+
+    // Called when a write completes; it carried the first `count` queued messages
+    void
+    onWriteMessage(ErrorCode ec, std::size_t bytesTransferred, std::size_t count);
 
     /**
      * Called from onMessage(TMTransaction(s)).

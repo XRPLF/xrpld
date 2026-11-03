@@ -379,6 +379,10 @@ public:
     static constexpr std::size_t kMinManifestCount = 50;
     static constexpr std::size_t kMaxManifestCount = 1000;
 
+    // [overlay] write_batch: the most queued messages one peer write carries; 1 writes each alone
+    std::size_t overlayWriteBatch = 1;
+    static constexpr std::size_t kMaxOverlayWriteBatch = 256;
+
     // Enable the beta API version
     bool betaRpcApi = false;
 

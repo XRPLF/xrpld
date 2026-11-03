@@ -23,6 +23,7 @@
 #include <xrpld/overlay/detail/OverlayImpl.h>
 #include <xrpld/overlay/detail/ProtocolMessage.h>
 #include <xrpld/overlay/detail/ProtocolVersion.h>
+#include <xrpld/overlay/detail/SendBatch.h>
 #include <xrpld/overlay/detail/TrafficCount.h>
 #include <xrpld/overlay/detail/Tuning.h>
 
@@ -335,18 +336,35 @@ PeerImp::send(std::shared_ptr<Message> const& m)
             sink << n << " sendq: " << sendqSize;
         }
 
-        self->sendQueue_.push(m);
+        self->sendQueue_.push_back(m);
 
         if (sendqSize != 0)
             return;
 
-        boost::asio::async_write(
-            self->stream_,
-            boost::asio::buffer(self->sendQueue_.front()->getBuffer(self->compressionEnabled_)),
-            bind_executor(self->strand_, [self](ErrorCode const& ec, std::size_t bytesTransferred) {
-                self->onWriteMessage(ec, bytesTransferred);
-            }));
+        self->writeSendQueue();
     });
+}
+
+void
+PeerImp::writeSendQueue()
+{
+    XRPL_ASSERT(
+        strand_.running_in_this_thread(), "xrpl::PeerImp::writeSendQueue : strand in this thread");
+    auto const batch = gatherSendBuffers(
+        sendQueue_,
+        app_.config().overlayWriteBatch,
+        tuning::kWriteBatchMaxBytes,
+        compressionEnabled_);
+    XRPL_ASSERT(batch.count != 0, "xrpl::PeerImp::writeSendQueue : gathered a message");
+    boost::asio::async_write(
+        stream_,
+        batch.buffers,
+        bind_executor(
+            strand_,
+            [self = shared_from_this(), count = batch.count](
+                ErrorCode const& ec, std::size_t bytesTransferred) {
+                self->onWriteMessage(ec, bytesTransferred, count);
+            }));
 }
 
 void
@@ -1003,7 +1021,7 @@ PeerImp::onReadMessage(ErrorCode ec, std::size_t bytesTransferred)
 }
 
 void
-PeerImp::onWriteMessage(ErrorCode ec, std::size_t bytesTransferred)
+PeerImp::onWriteMessage(ErrorCode ec, std::size_t bytesTransferred, std::size_t count)
 {
     if (!socket_.is_open())
         return;
@@ -1024,19 +1042,12 @@ PeerImp::onWriteMessage(ErrorCode ec, std::size_t bytesTransferred)
 
     metrics_.sent.addMessage(bytesTransferred);
 
-    XRPL_ASSERT(!sendQueue_.empty(), "xrpl::PeerImp::onWriteMessage : non-empty send buffer");
-    sendQueue_.pop();
+    XRPL_ASSERT(
+        sendQueue_.size() >= count, "xrpl::PeerImp::onWriteMessage : written messages are queued");
+    sendQueue_.erase(sendQueue_.begin(), sendQueue_.begin() + static_cast<std::ptrdiff_t>(count));
     if (!sendQueue_.empty())
     {
-        // Timeout on writes only
-        boost::asio::async_write(
-            stream_,
-            boost::asio::buffer(sendQueue_.front()->getBuffer(compressionEnabled_)),
-            bind_executor(
-                strand_,
-                [self = shared_from_this()](ErrorCode const& ec, std::size_t bytesTransferred) {
-                    self->onWriteMessage(ec, bytesTransferred);
-                }));
+        writeSendQueue();
         return;
     }
 

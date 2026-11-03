@@ -1754,6 +1754,34 @@ r.ripple.com:51235
             BEAST_EXPECT(!c.maxUntrustedCount);
             BEAST_EXPECT(!c.maxTrustedCount);
         }
+
+        testcase("overlay: write batch");
+
+        auto const writeBatch = [](std::string const& text) -> std::optional<std::size_t> {
+            try
+            {
+                Config c;
+                c.loadFromString(text);
+                return c.overlayWriteBatch;
+            }
+            catch (std::runtime_error const&)
+            {
+                return {};
+            }
+        };
+
+        BEAST_EXPECT(Config{}.overlayWriteBatch == 1);
+        BEAST_EXPECT(writeBatch("") == 1);
+        BEAST_EXPECT(writeBatch("[overlay]\nip_limit=64") == 1);
+        BEAST_EXPECT(writeBatch("[overlay]\nwrite_batch=1") == 1);
+        BEAST_EXPECT(writeBatch("[overlay]\nwrite_batch=64") == 64);
+        BEAST_EXPECT(writeBatch("[overlay]\nwrite_batch=256") == 256);
+
+        BEAST_EXPECT(!writeBatch("[overlay]\nwrite_batch=0"));
+        BEAST_EXPECT(!writeBatch("[overlay]\nwrite_batch=257"));
+        BEAST_EXPECT(!writeBatch("[overlay]\nwrite_batch=many"));
+        BEAST_EXPECT(!writeBatch("[overlay]\nwrite_batch=-1"));
+        BEAST_EXPECT(!writeBatch("[overlay]\nwrite_batch=6.4"));
     }
 
     void

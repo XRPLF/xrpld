@@ -1055,6 +1055,34 @@ Config::loadFromString(std::string const& fileContents)
 
         maxUntrustedCount = manifestCount(Keys::kMaxUntrustedCount);
         maxTrustedCount = manifestCount(Keys::kMaxTrustedCount);
+
+        if (auto val = sec.get(Keys::kWriteBatch))
+        {
+            std::size_t writeBatch = 0;
+            try
+            {
+                writeBatch = beast::lexicalCastThrow<std::size_t>(*val);
+            }
+            catch (...)
+            {
+                Throw<std::runtime_error>(std::format(
+                    "Invalid value '{}' in {}: must be of the form '<number>' representing a count "
+                    "of messages.",
+                    Keys::kWriteBatch,
+                    Sections::kOverlay));
+            }
+
+            if (writeBatch < 1 || writeBatch > kMaxOverlayWriteBatch)
+            {
+                Throw<std::runtime_error>(std::format(
+                    "Invalid value '{}' in {}: the count must be between 1 and {}, inclusive.",
+                    Keys::kWriteBatch,
+                    Sections::kOverlay,
+                    kMaxOverlayWriteBatch));
+            }
+
+            overlayWriteBatch = writeBatch;
+        }
     }
 
     if (getSingleSection(secConfig, Sections::kAmendmentMajorityTime, strTemp, j_))

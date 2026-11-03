@@ -303,32 +303,28 @@ capturePeerSslContext()
 }  // namespace detail
 
 /**
- * Build an active `CapturePeer` and register it with the overlay.
+ * Build an active test peer on a given stream and register it with the overlay.
  *
- * @tparam PeerType  The peer class to build; must derive from `CapturePeer` and
- *                   inherit its constructor.
- * @param env      The environment owning the overlay.
- * @param key      The peer's node public key, or unseated for a fresh random
- *                 one.
- * @param request  The handshake request. `PeerImp` reads its `X-Protocol-Ctl`
- *                 header in the constructor to negotiate features.
- * @param ioContext  The io_context the peer's socket and strand run on, or null for the
- *                   application's. A test that runs its own decides when the peer's charges apply.
+ * @tparam PeerType  The peer class to build; must derive from `PeerImp` and take
+ *                   `CapturePeer`'s constructor arguments.
+ * @param env        The environment owning the overlay.
+ * @param streamPtr  The connection's ssl stream; its socket and executor become the peer's.
+ * @param key        The peer's node public key, or unseated for a fresh random
+ *                   one.
+ * @param request    The handshake request. `PeerImp` reads its `X-Protocol-Ctl`
+ *                   header in the constructor to negotiate features.
  * @return The peer, already registered with the overlay. Throws if the peer
  *         finder refused a slot.
  */
 template <class PeerType = CapturePeer>
 std::shared_ptr<PeerType>
-makeCapturePeer(
+makeCapturePeerOnStream(
     jtx::Env& env,
+    std::unique_ptr<CapturePeer::StreamType> streamPtr,
     std::optional<PublicKey> key = std::nullopt,
-    HttpRequestType request = {},
-    boost::asio::io_context* ioContext = nullptr)
+    HttpRequestType request = {})
 {
     auto& overlay = dynamic_cast<OverlayImpl&>(env.app().getOverlay());
-    auto streamPtr = std::make_unique<CapturePeer::StreamType>(
-        CapturePeer::SocketType(ioContext != nullptr ? *ioContext : env.app().getIOContext()),
-        detail::capturePeerSslContext());
 
     beast::ip::Endpoint const local(
         boost::asio::ip::make_address("172.1.1.1"), detail::kCapturePeerPort);
@@ -362,6 +358,36 @@ makeCapturePeer(
 
     overlay.addActive(peer);
     return peer;
+}
+
+/**
+ * Build an active `CapturePeer` on an unconnected socket and register it with the overlay.
+ *
+ * @tparam PeerType  The peer class to build; must derive from `CapturePeer` and
+ *                   inherit its constructor.
+ * @param env      The environment owning the overlay.
+ * @param key      The peer's node public key, or unseated for a fresh random
+ *                 one.
+ * @param request  The handshake request. `PeerImp` reads its `X-Protocol-Ctl`
+ *                 header in the constructor to negotiate features.
+ * @param ioContext  The io_context the peer's socket and strand run on, or null for the
+ *                   application's. A test that runs its own decides when the peer's charges apply.
+ * @return The peer, already registered with the overlay. Throws if the peer
+ *         finder refused a slot.
+ */
+template <class PeerType = CapturePeer>
+std::shared_ptr<PeerType>
+makeCapturePeer(
+    jtx::Env& env,
+    std::optional<PublicKey> key = std::nullopt,
+    HttpRequestType request = {},
+    boost::asio::io_context* ioContext = nullptr)
+{
+    auto streamPtr = std::make_unique<CapturePeer::StreamType>(
+        CapturePeer::SocketType(ioContext != nullptr ? *ioContext : env.app().getIOContext()),
+        detail::capturePeerSslContext());
+    return makeCapturePeerOnStream<PeerType>(
+        env, std::move(streamPtr), std::move(key), std::move(request));
 }
 
 }  // namespace xrpl::test

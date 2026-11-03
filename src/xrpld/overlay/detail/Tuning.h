@@ -45,6 +45,12 @@ static constexpr auto kDropSendQueue = 192;
 static constexpr auto kTargetSendQueue = 128;
 
 /**
+ * The most bytes one peer write gathers from the send queue, beyond its first
+ * message
+ */
+static constexpr std::size_t kWriteBatchMaxBytes = 256 * 1024;
+
+/**
  * How often to log send queue size
  */
 static constexpr auto kSendQueueLogFreq = 64;

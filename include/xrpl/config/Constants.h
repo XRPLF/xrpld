@@ -199,6 +199,7 @@ struct Keys
     static constexpr auto kVpBaseSquelchMaxSelectedPeers = "vp_base_squelch_max_selected_peers";
     static constexpr auto kVpEnable = "vp_enable";
     static constexpr auto kWorkers = "workers";
+    static constexpr auto kWriteBatch = "write_batch";
 };
 
 }  // namespace xrpl
