@@ -894,6 +894,108 @@ class TxBatch_test : public beast::unit_test::Suite
         BEAST_EXPECT(routed.size() == 2);
     }
 
+    // The value of `key` in a `txbatches` Perf line.
+    static std::uint64_t
+    statOf(std::string const& stats, std::string const& key)
+    {
+        auto const at = stats.find(key + '=');
+        if (at == std::string::npos)
+            return 0;
+        return std::stoull(stats.substr(at + key.size() + 1));
+    }
+
+    // What a node did with two valid acknowledgements certifying a batch it does not hold.
+    struct AckOutcome
+    {
+        std::uint64_t acksReceived = 0;
+        bool certified = false;
+        std::size_t asks = 0;
+        // The input of RCLConsensus::Adaptor::positionPending, K10's close wait.
+        std::size_t unheld = 0;
+        bool heldOnPush = false;
+    };
+
+    AckOutcome
+    ackUnheld(Env& env, KeyPair const& author, KeyPair const& v2)
+    {
+        auto const txs = payments(env, 1);
+        auto& batches = env.app().getOverlay().txBatches();
+        auto const authorPeer = makeBatchPeer(env);
+        auto const ackPeer = makeBatchPeer(env);
+        auto const m = makeWireBatch(author, 1, env.current()->seq(), {serialized(*txs[0])});
+        auto const digest = digestOf(*m);
+        batches.takeStats();
+
+        authorPeer->onMessage(makeAck(author, digest, m->ledgerseq()));
+        ackPeer->onMessage(makeAck(v2, digest, m->ledgerseq()));
+        BEAST_EXPECT(authorPeer->feeCharge() == resource::kFeeTrivialPeer);
+        BEAST_EXPECT(ackPeer->feeCharge() == resource::kFeeTrivialPeer);
+        AckOutcome out{
+            .acksReceived = statOf(batches.takeStats(), "acks_recv"),
+            .certified = batches.store().certified(digest),
+            .asks =
+                sentOf<protocol::TMGetTxBatches>(*authorPeer, protocol::mtGET_TX_BATCHES).size() +
+                sentOf<protocol::TMGetTxBatches>(*ackPeer, protocol::mtGET_TX_BATCHES).size(),
+            .unheld = batches.store().unheld(m->ledgerseq() + 1)};
+
+        authorPeer->onMessage(m);
+        env.app().getJobQueue().rendezvous();
+        out.heldOnPush = batches.store().held(digest);
+        return out;
+    }
+
+    void
+    testCheckModeIgnoresAcks()
+    {
+        testcase("tx_relay check: a non-author ignores acknowledgements and holds pushed batches");
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        auto cfg = batchConfig(false, {author.pk, v2.pk});
+        cfg->txRelayMode = TxRelayMode::Check;
+        Env env{*this, std::move(cfg)};
+        auto const out = ackUnheld(env, author, v2);
+        BEAST_EXPECTS(out.acksReceived == 0, std::to_string(out.acksReceived));
+        BEAST_EXPECT(!out.certified);
+        BEAST_EXPECTS(out.asks == 0, std::to_string(out.asks));
+        // No certified batch it lacks, so its close never waits for one.
+        BEAST_EXPECTS(out.unheld == 0, std::to_string(out.unheld));
+        BEAST_EXPECT(out.heldOnPush);
+    }
+
+    void
+    testApplyModeTakesAcks()
+    {
+        testcase("tx_relay apply: a non-author counts acknowledgements and fetches the batch");
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        auto cfg = batchConfig(false, {author.pk, v2.pk});
+        cfg->txRelayMode = TxRelayMode::Apply;
+        Env env{*this, std::move(cfg)};
+        auto const out = ackUnheld(env, author, v2);
+        BEAST_EXPECTS(out.acksReceived == 2, std::to_string(out.acksReceived));
+        BEAST_EXPECT(out.certified);
+        BEAST_EXPECTS(out.asks == 1, std::to_string(out.asks));
+        BEAST_EXPECTS(out.unheld == 1, std::to_string(out.unheld));
+        BEAST_EXPECT(out.heldOnPush);
+    }
+
+    void
+    testAuthorTakesAcks()
+    {
+        testcase("tx_relay check: an author counts acknowledgements and fetches the batch");
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        auto cfg = batchConfig(true, {author.pk, v2.pk});
+        cfg->txRelayMode = TxRelayMode::Check;
+        Env env{*this, std::move(cfg)};
+        auto const out = ackUnheld(env, author, v2);
+        BEAST_EXPECTS(out.acksReceived == 2, std::to_string(out.acksReceived));
+        BEAST_EXPECT(out.certified);
+        BEAST_EXPECTS(out.asks == 1, std::to_string(out.asks));
+        BEAST_EXPECTS(out.unheld == 1, std::to_string(out.unheld));
+        BEAST_EXPECT(out.heldOnPush);
+    }
+
     void
     testNoFetchWhileCheckQueued()
     {
@@ -2016,6 +2118,9 @@ public:
         testAckOnReceive();
         testRejected();
         testFetchOnMiss();
+        testCheckModeIgnoresAcks();
+        testApplyModeTakesAcks();
+        testAuthorTakesAcks();
         testNoFetchWhileCheckQueued();
         testFetchChunks();
         testServeFetch();

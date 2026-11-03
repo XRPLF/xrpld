@@ -97,7 +97,8 @@ public:
     onBatch(std::shared_ptr<Peer> const& peer, std::shared_ptr<protocol::TMTxBatch> const& m);
 
     /**
-     * An acknowledgement from `peer`.
+     * An acknowledgement from `peer`; ignored unchecked when relayOnly(), whose open ledger holds
+     * no batched transaction for a position or a close wait to take.
      *
      * @return the charge for `peer`
      */

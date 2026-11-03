@@ -446,6 +446,9 @@ TxBatches::acknowledge(uint256 const& digest, LedgerIndex ledgerSeq)
 resource::Charge
 TxBatches::onAck(std::shared_ptr<Peer> const& peer, protocol::TMBatchAck const& m)
 {
+    // A check-mode non-author never positions from batches, so certification is unused there.
+    if (relayOnly())
+        return resource::kFeeTrivialPeer;
     if (!digestSized(m.digest()) || !publicKeyType(makeSlice(m.validatorkey())) ||
         !signatureSized(m.signature()))
         return resource::kFeeMalformedRequest;
