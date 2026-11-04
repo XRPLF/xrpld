@@ -133,7 +133,9 @@ TxBatches::TxBatches(Application& app, Overlay& overlay)
     , j_(app.getJournal("TxBatches"))
     , enabled_(app.config().txBatchEnable)
     , sealTxs_(app.config().txBatchSealTxs)
-    , store_(app.config().txBatchCertifyAcks != 0 ? app.config().txBatchCertifyAcks : 2)
+    , store_(
+          app.config().txBatchCertifyAcks != 0 ? app.config().txBatchCertifyAcks : 2,
+          app.config().txBatchMaxPositionTxs)
     , nextSeq_(firstSequence())
 {
     if (enabled_)

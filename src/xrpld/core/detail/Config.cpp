@@ -879,6 +879,19 @@ Config::loadFromString(std::string const& fileContents)
         txBatchSealInterval = std::chrono::milliseconds{sealMs};
         txBatchSealTxs = static_cast<std::size_t>(sealTxs);
         txBatchCertifyAcks = static_cast<std::size_t>(certifyAcks);
+        // 0 is unbounded; a bound takes at least one full batch.
+        auto const maxPositionTxs = sec.valueOr<std::int64_t>(Keys::kMaxPositionTxs, 0);
+        if (maxPositionTxs != 0 &&
+            (std::cmp_less(maxPositionTxs, kTxBatchMinPositionTxs) ||
+             std::cmp_greater(maxPositionTxs, kTxBatchMaxPositionTxs)))
+        {
+            Throw<std::runtime_error>(std::format(
+                "Invalid {}, max_position_txs must be 0 or from {} to {}",
+                Sections::kTxBatch,
+                kTxBatchMinPositionTxs,
+                kTxBatchMaxPositionTxs));
+        }
+        txBatchMaxPositionTxs = static_cast<std::size_t>(maxPositionTxs);
     }
 
     if (exists(Sections::kTxRelay))

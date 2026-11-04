@@ -54,7 +54,8 @@ txBatchAckDigest(uint256 const& batchDigest, LedgerIndex ledgerSeq)
     return sha512Half(HashPrefix::TxBatchAck, batchDigest, ledgerSeq);
 }
 
-TxBatchStore::TxBatchStore(std::size_t certifyAcks) : certifyAcks_(certifyAcks)
+TxBatchStore::TxBatchStore(std::size_t certifyAcks, std::size_t maxPositionTxs)
+    : certifyAcks_(certifyAcks), maxPositionTxs_(maxPositionTxs)
 {
 }
 
@@ -63,6 +64,7 @@ TxBatchStore::setCertifyAcks(std::size_t certifyAcks)
 {
     std::scoped_lock const lock(mutex_);
     certifyAcks_ = certifyAcks;
+    ++generation_;
 }
 
 std::size_t
@@ -70,6 +72,12 @@ TxBatchStore::certifyAcks() const
 {
     std::scoped_lock const lock(mutex_);
     return certifyAcks_;
+}
+
+std::size_t
+TxBatchStore::maxPositionTxs() const
+{
+    return maxPositionTxs_;
 }
 
 TxBatchStore::Claim
@@ -102,6 +110,7 @@ TxBatchStore::add(std::shared_ptr<TxBatch const> batch, Clock::time_point now)
     for (auto const& tx : batch->txs)
         txBatches_[tx->getTransactionID()].push_back(batch->digest);
     e.batch = std::move(batch);
+    ++generation_;
     return Added::New;
 }
 
@@ -134,7 +143,10 @@ TxBatchStore::addAck(
     auto [it, inserted] = entries_.try_emplace(digest);
     if (inserted)
         it->second.created = now;
-    return addAckLocked(it->second, validator, from, sealedIn);
+    bool const certified = addAckLocked(it->second, validator, from, sealedIn);
+    if (certified)
+        ++generation_;
+    return certified;
 }
 
 bool
@@ -153,7 +165,10 @@ TxBatchStore::arrived(
     e.checking = true;
     // The author's signature over the digest covers its sealing ledger.
     e.sealedIn = sealedIn;
-    return addAckLocked(e, author, from, sealedIn);
+    bool const certified = addAckLocked(e, author, from, sealedIn);
+    if (certified)
+        ++generation_;
+    return certified;
 }
 
 bool
@@ -246,6 +261,53 @@ TxBatchStore::uncertified(PublicKey const& author, Clock::time_point now, Clock:
     return out;
 }
 
+bool
+TxBatchStore::positionCandidateLocked(Entry const& e, LedgerIndex closingSeq) const
+{
+    if (!e.batch || e.batch->ledgerSeq >= closingSeq || !certifiedLocked(e))
+        return false;
+    return std::ranges::any_of(e.batch->txs, [&](auto const& tx) {
+        auto const& id = tx->getTransactionID();
+        return !e.batch->excluded.contains(id) && !resolved_.contains(id);
+    });
+}
+
+TxBatchStore::Selection const&
+TxBatchStore::selectionLocked(LedgerIndex closingSeq) const
+{
+    if (selection_ && selection_->closingSeq == closingSeq && selection_->generation == generation_)
+        return *selection_;
+
+    std::vector<std::pair<LedgerIndex, uint256>> candidates;
+    for (auto const& [digest, e] : entries_)
+    {
+        if (positionCandidateLocked(e, closingSeq))
+            candidates.emplace_back(e.batch->ledgerSeq, digest);
+    }
+    std::ranges::sort(candidates);
+
+    // A prefix of one total order, so validators holding the same batches cut at the same one.
+    Selection out{.closingSeq = closingSeq, .generation = generation_};
+    HashSet<uint256> counted;
+    for (auto const& [_, digest] : candidates)
+    {
+        auto const& batch = *entries_.at(digest).batch;
+        for (auto const& tx : batch.txs)
+        {
+            auto const& id = tx->getTransactionID();
+            if (!batch.excluded.contains(id) && !resolved_.contains(id))
+                counted.insert(id);
+        }
+        if (counted.size() > maxPositionTxs_)
+            break;
+        out.batches.push_back(digest);
+        out.chosen.insert(digest);
+    }
+    out.skipped = candidates.size() - out.batches.size();
+    selection_ = std::move(out);
+    return *selection_;
+}
+
 void
 TxBatchStore::forEachPositionTx(
     LedgerIndex closingSeq,
@@ -253,6 +315,22 @@ TxBatchStore::forEachPositionTx(
 {
     HashSet<uint256> seen;
     std::scoped_lock const lock(mutex_);
+    if (maxPositionTxs_ != 0)
+    {
+        // The capped selection, in its order.
+        for (auto const& digest : selectionLocked(closingSeq).batches)
+        {
+            auto const& batch = *entries_.at(digest).batch;
+            for (auto const& tx : batch.txs)
+            {
+                auto const& id = tx->getTransactionID();
+                if (!batch.excluded.contains(id) && !resolved_.contains(id) &&
+                    seen.insert(id).second)
+                    f(tx);
+            }
+        }
+        return;
+    }
     for (auto const& [_, e] : entries_)
     {
         if (!e.batch || e.batch->ledgerSeq >= closingSeq || !certifiedLocked(e))
@@ -274,6 +352,14 @@ TxBatchStore::positionTx(uint256 const& txId, LedgerIndex closingSeq) const
     auto const digests = txBatches_.find(txId);
     if (digests == txBatches_.end() || resolved_.contains(txId))
         return false;
+    if (maxPositionTxs_ != 0)
+    {
+        // Only a batch of the capped selection puts a transaction in the position.
+        auto const& chosen = selectionLocked(closingSeq).chosen;
+        return std::ranges::any_of(digests->second, [&](uint256 const& digest) {
+            return chosen.contains(digest) && !entries_.at(digest).batch->excluded.contains(txId);
+        });
+    }
     return std::ranges::any_of(digests->second, [&](uint256 const& digest) {
         auto const it = entries_.find(digest);
         if (it == entries_.end())
@@ -282,6 +368,20 @@ TxBatchStore::positionTx(uint256 const& txId, LedgerIndex closingSeq) const
         return e.batch && e.batch->ledgerSeq < closingSeq && certifiedLocked(e) &&
             !e.batch->excluded.contains(txId);
     });
+}
+
+TxBatchStore::PositionBatches
+TxBatchStore::positionBatches(LedgerIndex closingSeq) const
+{
+    std::scoped_lock const lock(mutex_);
+    if (maxPositionTxs_ != 0)
+    {
+        auto const& selection = selectionLocked(closingSeq);
+        return {.selected = selection.batches.size(), .skipped = selection.skipped};
+    }
+    auto const selected = std::ranges::count_if(
+        entries_, [&](auto const& kv) { return positionCandidateLocked(kv.second, closingSeq); });
+    return {.selected = static_cast<std::size_t>(selected), .skipped = 0};
 }
 
 std::size_t
@@ -318,6 +418,7 @@ void
 TxBatchStore::resolve(LedgerIndex builtSeq, std::span<uint256 const> txIds, Clock::time_point now)
 {
     std::scoped_lock const lock(mutex_);
+    ++generation_;
     lastBuilt_ = std::max(lastBuilt_, builtSeq);
     for (auto const& id : txIds)
         resolved_[id] = builtSeq;

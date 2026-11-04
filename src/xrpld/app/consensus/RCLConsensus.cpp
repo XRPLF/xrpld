@@ -535,6 +535,9 @@ RCLConsensus::Adaptor::onClose(
             ledger.closeTimeResolution(), ledger.closeAgree(), ledger.seq() + 1);
         // Certified batches peers may propose that this node does not hold yet.
         auto const unheld = batches.enabled() ? batches.store().unheld(ledger.seq() + 1) : 0;
+        // The batches the position took and those max_position_txs left for later ledgers.
+        auto const posBatches = fromBatches ? batches.store().positionBatches(ledger.seq() + 1)
+                                            : TxBatchStore::PositionBatches{};
         JLOG(perfJ_.info()) << "close seq=" << ledger.seq() + 1 << " close_ms="
                             << std::chrono::duration_cast<std::chrono::milliseconds>(
                                    closeWall.time_since_epoch())
@@ -543,8 +546,9 @@ RCLConsensus::Adaptor::onClose(
                             << " close_resolution_s=" << closeResolution.count()
                             << " young_deferred=" << youngDeferred
                             << " pos_batch=" << positionBatched
-                            << " pos_fallback=" << positionFallback
-                            << " unheld_eligible=" << unheld;
+                            << " pos_fallback=" << positionFallback << " unheld_eligible=" << unheld
+                            << " pos_batches=" << posBatches.selected
+                            << " pos_skipped=" << posBatches.skipped;
     }
 
     // The peer transaction receive totals since the previous close; taking them resets them.

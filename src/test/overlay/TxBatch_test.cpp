@@ -62,12 +62,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <future>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
-#include <stdexcept>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -248,6 +249,44 @@ class TxBatch_test : public beast::unit_test::Suite
         env.app().getOverlay().txBatches().tick();
         env.app().getJobQueue().rendezvous();
         return out;
+    }
+
+    // `n` unsigned payments with sequences from `first`; the store reads only their IDs.
+    static std::vector<std::shared_ptr<STTx const>>
+    unsignedPayments(std::uint32_t first, std::size_t n)
+    {
+        std::vector<std::shared_ptr<STTx const>> out;
+        out.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i)
+        {
+            out.push_back(std::make_shared<STTx const>(ttPAYMENT, [seq = first + i](STObject& tx) {
+                tx.setFieldU32(sfSequence, seq);
+            }));
+        }
+        return out;
+    }
+
+    // The IDs of the transactions of `batches`, in batch order.
+    static std::vector<uint256>
+    batchTxIds(std::span<std::shared_ptr<TxBatch const> const> batches)
+    {
+        std::vector<uint256> ids;
+        for (auto const& b : batches)
+        {
+            for (auto const& tx : b->txs)
+                ids.push_back(tx->getTransactionID());
+        }
+        return ids;
+    }
+
+    // Every transaction forEachPositionTx yields for `closingSeq`, in yield order.
+    static std::vector<uint256>
+    positionIds(TxBatchStore const& store, LedgerIndex closingSeq)
+    {
+        std::vector<uint256> ids;
+        store.forEachPositionTx(
+            closingSeq, [&ids](auto const& tx) { ids.push_back(tx->getTransactionID()); });
+        return ids;
     }
 
     //--------------------------------------------------------------------------
@@ -494,6 +533,124 @@ class TxBatch_test : public beast::unit_test::Suite
     }
 
     void
+    testPositionCap()
+    {
+        testcase("A capped position takes whole batches in sealing ledger and digest order");
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        auto const now = Clock::now();
+        constexpr std::size_t kBatches = 30;
+        constexpr std::uint32_t kPerBatch = 1'000;
+        // Sealed in ledgers 3 to 5, so the sealing ledger and then the digest order them.
+        std::vector<std::shared_ptr<TxBatch const>> batches;
+        batches.reserve(kBatches);
+        for (std::uint32_t i = 0; i < kBatches; ++i)
+        {
+            batches.push_back(makeStoreBatch(
+                author, i + 1, 5 - (i % 3), unsignedPayments(i * kPerBatch, kPerBatch)));
+        }
+        auto ordered = batches;
+        std::ranges::sort(ordered, [](auto const& a, auto const& b) {
+            return std::pair{a->ledgerSeq, a->digest} < std::pair{b->ledgerSeq, b->digest};
+        });
+        auto const fill = [&](TxBatchStore& store) {
+            for (auto const& b : batches)
+            {
+                store.add(b, now);
+                store.addAck(b->digest, author.pk, std::nullopt, now, b->ledgerSeq);
+                store.addAck(b->digest, v2.pk, 1, now, b->ledgerSeq);
+            }
+        };
+        auto const firstTx = [&ordered](std::size_t i) {
+            return ordered[i]->txs.front()->getTransactionID();
+        };
+        std::span<std::shared_ptr<TxBatch const> const> const all{ordered};
+
+        // Unbounded, as before the cap: every transaction of every batch.
+        TxBatchStore unbounded{2};
+        fill(unbounded);
+        auto const every = positionIds(unbounded, 6);
+        BEAST_EXPECTS(every.size() == kBatches * kPerBatch, std::to_string(every.size()));
+
+        TxBatchStore store{2, 25'000};
+        fill(store);
+        auto const first = positionIds(store, 6);
+        BEAST_EXPECTS(first.size() == 25'000, std::to_string(first.size()));
+        BEAST_EXPECT(first == batchTxIds(all.first(25)));
+        auto const counts = store.positionBatches(6);
+        BEAST_EXPECTS(
+            counts.selected == 25 && counts.skipped == 5,
+            std::to_string(counts.selected) + " " + std::to_string(counts.skipped));
+        // Batch 25 is in the position, batch 26 is not, so mustInclude never forces it in.
+        BEAST_EXPECT(store.positionTx(firstTx(24), 6));
+        BEAST_EXPECT(!store.positionTx(firstTx(25), 6));
+        BEAST_EXPECT(!store.positionTx(ordered.back()->txs.back()->getTransactionID(), 6));
+
+        // The next closing ledger, with the first 25 batches resolved, takes the other 5.
+        store.resolve(6, first, now);
+        auto const second = positionIds(store, 7);
+        BEAST_EXPECTS(second.size() == 5'000, std::to_string(second.size()));
+        BEAST_EXPECT(second == batchTxIds(all.subspan(25)));
+        BEAST_EXPECT(store.positionTx(firstTx(25), 7));
+        BEAST_EXPECT(!store.positionTx(firstTx(24), 7));
+        auto const next = store.positionBatches(7);
+        BEAST_EXPECTS(
+            next.selected == 5 && next.skipped == 0,
+            std::to_string(next.selected) + " " + std::to_string(next.skipped));
+
+        // [tx_batch] max_position_txs reaches the node's store.
+        auto cfg = batchConfig(true, {});
+        cfg->txBatchMaxPositionTxs = 25'000;
+        Env env{*this, std::move(cfg)};
+        BEAST_EXPECT(env.app().getOverlay().txBatches().store().maxPositionTxs() == 25'000);
+    }
+
+    void
+    testPositionCapRecomputes()
+    {
+        testcase("A capped position's selection follows certification and resolution");
+        auto const author = makeKeys();
+        auto const v2 = makeKeys();
+        auto const now = Clock::now();
+        TxBatchStore store{2, 2'000};
+        auto const a = makeStoreBatch(author, 1, 4, unsignedPayments(0, 1'000));
+        auto const b = makeStoreBatch(author, 2, 4, unsignedPayments(1'000, 1'000));
+        // Sealed before both, so it leads the selection once certified.
+        auto const early = makeStoreBatch(author, 3, 3, unsignedPayments(2'000, 1'000));
+        for (auto const& batch : {a, b, early})
+        {
+            store.add(batch, now);
+            store.addAck(batch->digest, author.pk, std::nullopt, now, batch->ledgerSeq);
+        }
+        for (auto const& batch : {a, b})
+            store.addAck(batch->digest, v2.pk, 1, now, batch->ledgerSeq);
+        auto const idOf = [](std::shared_ptr<TxBatch const> const& batch) {
+            return batch->txs.front()->getTransactionID();
+        };
+        BEAST_EXPECT(store.positionTx(idOf(a), 5) && store.positionTx(idOf(b), 5));
+        BEAST_EXPECT(!store.positionTx(idOf(early), 5));
+        BEAST_EXPECT(positionIds(store, 5).size() == 2'000);
+
+        // Certifying the earlier batch moves the later of the other two out.
+        auto const later = a->digest < b->digest ? b : a;
+        auto const kept = later == a ? b : a;
+        store.addAck(early->digest, v2.pk, 1, now, early->ledgerSeq);
+        BEAST_EXPECT(store.positionTx(idOf(early), 5));
+        BEAST_EXPECT(store.positionTx(idOf(kept), 5));
+        BEAST_EXPECT(!store.positionTx(idOf(later), 5));
+        auto const withEarly = positionIds(store, 5);
+        std::vector<std::shared_ptr<TxBatch const>> const expected{early, kept};
+        BEAST_EXPECT(withEarly == batchTxIds(expected));
+
+        // Resolving half the selection's transactions makes room for the left-out batch.
+        std::vector<uint256> const applied = batchTxIds(std::span{&early, 1});
+        store.resolve(4, applied, now);
+        BEAST_EXPECT(store.positionTx(idOf(later), 5));
+        BEAST_EXPECT(!store.positionTx(idOf(early), 5));
+        BEAST_EXPECT(positionIds(store, 5).size() == 2'000);
+    }
+
+    void
     testUnheldCount()
     {
         testcase("Certified batches not held count by the sealing ledger their acks name");
@@ -611,19 +768,29 @@ class TxBatch_test : public beast::unit_test::Suite
         BEAST_EXPECT(c.txBatchCertifyAcks == 3);
         Config const d;
         BEAST_EXPECT(!d.txBatchEnable && d.txBatchSealTxs == kTxBatchMaxTxs);
+        BEAST_EXPECT(d.txBatchMaxPositionTxs == 0);
+        for (std::size_t const good : {0UZ, 2'000UZ, 25'000UZ, 1'000'000UZ})
+        {
+            auto const e = parse("max_position_txs=" + std::to_string(good) + "\n");
+            BEAST_EXPECT(e.txBatchMaxPositionTxs == good);
+        }
         for (auto const* bad :
              {"seal_ms=0\n",
               "seal_ms=1001\n",
               "seal_txs=0\n",
               "seal_txs=2001\n",
-              "certify_acks=-1\n"})
+              "certify_acks=-1\n",
+              "max_position_txs=1999\n",
+              "max_position_txs=1000001\n",
+              "max_position_txs=-1\n",
+              "max_position_txs=many\n"})
         {
             bool threw = false;
             try
             {
                 parse(bad);
             }
-            catch (std::runtime_error const&)
+            catch (std::exception const&)
             {
                 threw = true;
             }
@@ -2109,6 +2276,8 @@ public:
         testUncertifiedResend();
         testPositionTxs();
         testPositionTxLookup();
+        testPositionCap();
+        testPositionCapRecomputes();
         testUnheldCount();
         testSealLedgerFromAuthor();
         testNoFetchWhileChecking();

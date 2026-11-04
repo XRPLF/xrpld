@@ -101,13 +101,32 @@ public:
         Stale,      ///< sealed too long before the last built ledger to enter a position
     };
 
-    explicit TxBatchStore(std::size_t certifyAcks);
+    /**
+     * Batches of a position: those it takes and those left for later ledgers by the cap.
+     */
+    struct PositionBatches
+    {
+        std::size_t selected = 0;
+        std::size_t skipped = 0;
+    };
+
+    /**
+     * @param certifyAcks the acknowledgements that certify a batch
+     * @param maxPositionTxs the most transactions a position takes from batches; 0 is unbounded
+     */
+    explicit TxBatchStore(std::size_t certifyAcks, std::size_t maxPositionTxs = 0);
 
     void
     setCertifyAcks(std::size_t certifyAcks);
 
     [[nodiscard]] std::size_t
     certifyAcks() const;
+
+    /**
+     * @return the most transactions a position takes from batches; 0 is unbounded
+     */
+    [[nodiscard]] std::size_t
+    maxPositionTxs() const;
 
     /**
      * Record that `authorMaster` signed `digest` as its batch `seq`.
@@ -196,7 +215,9 @@ public:
 
     /**
      * Call `f` once for each unresolved transaction of the certified batches this node holds that
-     * were sealed before ledger `closingSeq` opened.
+     * were sealed before ledger `closingSeq` opened. With a cap of N transactions, only the
+     * batches of the position selection: whole batches in (`ledgerSeq`, digest) order up to the
+     * first whose unresolved transactions would take the count past N, yielded in that order.
      */
     void
     forEachPositionTx(
@@ -208,6 +229,13 @@ public:
      */
     [[nodiscard]] bool
     positionTx(uint256 const& txId, LedgerIndex closingSeq) const;
+
+    /**
+     * @return the batches with an unresolved transaction that the position of `closingSeq` takes,
+     *         and those the cap leaves out
+     */
+    [[nodiscard]] PositionBatches
+    positionBatches(LedgerIndex closingSeq) const;
 
     /**
      * @return the certified batches sealed before ledger `closingSeq` opened, recent enough to
@@ -259,8 +287,27 @@ private:
         bool checking = false;
     };
 
+    // The batches a capped position takes for one closing ledger at one store generation.
+    struct Selection
+    {
+        LedgerIndex closingSeq = 0;
+        std::uint64_t generation = 0;
+        // In (ledgerSeq, digest) order.
+        std::vector<uint256> batches;
+        HashSet<uint256> chosen;
+        std::size_t skipped = 0;
+    };
+
     bool
     certifiedLocked(Entry const& e) const;
+
+    // A held certified batch sealed before `closingSeq` with a transaction still to propose.
+    bool
+    positionCandidateLocked(Entry const& e, LedgerIndex closingSeq) const;
+
+    // The capped selection for `closingSeq`, recomputed only after the store changed.
+    Selection const&
+    selectionLocked(LedgerIndex closingSeq) const;
 
     bool
     addAckLocked(
@@ -271,6 +318,7 @@ private:
 
     mutable std::mutex mutex_;
     std::size_t certifyAcks_;
+    std::size_t const maxPositionTxs_;
     HashMap<uint256, Entry> entries_;
     std::map<std::pair<PublicKey, std::uint64_t>, uint256> claims_;
     // Transactions a built ledger resolved, by the sequence of that ledger.
@@ -278,6 +326,9 @@ private:
     // Digests of the held batches that carry each transaction.
     HashMap<uint256, std::vector<uint256>> txBatches_;
     LedgerIndex lastBuilt_ = 0;
+    // Bumped when a batch is added, certified or dropped, or a transaction resolved.
+    std::uint64_t generation_ = 0;
+    mutable std::optional<Selection> selection_;
 };
 
 }  // namespace xrpl

@@ -99,6 +99,10 @@ struct FeeSetup
 // The most transactions one TMTxBatch may carry.
 inline constexpr std::size_t kTxBatchMaxTxs = 2000;
 
+// [tx_batch] max_position_txs bounds, above 0: at least one full batch, at most a million.
+inline constexpr std::size_t kTxBatchMinPositionTxs = kTxBatchMaxTxs;
+inline constexpr std::size_t kTxBatchMaxPositionTxs = 1'000'000;
+
 // [tx_relay] mode: how a node that is not a batch author handles a peer transaction.
 enum class TxRelayMode : std::uint8_t {
     // Apply it to the open ledger and relay it if it applied or queued, as a stock server does.
@@ -338,6 +342,8 @@ public:
     std::size_t txBatchSealTxs = 2000;
     // Validator acknowledgements that certify a batch; 0 takes n - q + 1 from the UNL
     std::size_t txBatchCertifyAcks = 0;
+    // The most transactions a position takes from certified batches; 0 is unbounded
+    std::size_t txBatchMaxPositionTxs = 0;
 
     // [tx_relay] mode
     TxRelayMode txRelayMode = TxRelayMode::Apply;

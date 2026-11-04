@@ -517,7 +517,9 @@ class PerfJournal_test : public beast::unit_test::Suite
                  "young_deferred",
                  "pos_batch",
                  "pos_fallback",
-                 "unheld_eligible"}));
+                 "unheld_eligible",
+                 "pos_batches",
+                 "pos_skipped"}));
             BEAST_EXPECT(fl.at("seq") == seq);
             BEAST_EXPECT(fl.at("txs") == "3");
             // Standalone closes take every open transaction.

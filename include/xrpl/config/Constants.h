@@ -133,6 +133,7 @@ struct Keys
     static constexpr auto kMaxDeferredObjects = "max_deferred_objects";
     static constexpr auto kMaxDivergedTime = "max_diverged_time";
     static constexpr auto kMaxLedgerCountsToStore = "max_ledger_counts_to_store";
+    static constexpr auto kMaxPositionTxs = "max_position_txs";
     static constexpr auto kMaxTrustedCount = "max_trusted_count";
     static constexpr auto kMaxUnknownTime = "max_unknown_time";
     static constexpr auto kMaxUntrustedCount = "max_untrusted_count";
