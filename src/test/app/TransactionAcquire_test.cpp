@@ -653,7 +653,7 @@ struct TransactionAcquire_test : public beast::unit_test::Suite
      * @param seed Varies every leaf, so no other set in the suite shares one.
      * @return The set, immutable.
      */
-    [[nodiscard]] static std::shared_ptr<SHAMap>
+    [[nodiscard]] std::shared_ptr<SHAMap>
     makeTxSet(jtx::Env& env, std::uint32_t count, unsigned int seed)
     {
         auto set = std::make_shared<SHAMap>(SHAMapType::TRANSACTION, env.app().getNodeFamily());
@@ -670,7 +670,7 @@ struct TransactionAcquire_test : public beast::unit_test::Suite
                 makeShamapitem(
                     sha512Half(HashPrefix::TransactionId, payload.slice()), payload.slice()));
         }
-        set->setImmutable();
+        BEAST_EXPECT(set->setImmutable());
         return set;
     }
 
