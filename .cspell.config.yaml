@@ -340,6 +340,7 @@ words:
   - txn
   - txns
   - txs
+  - txset
   - ubsan
   - UBSAN
   - ufdio

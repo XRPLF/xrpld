@@ -1807,6 +1807,34 @@ r.ripple.com:51235
         BEAST_EXPECT(!sendPriority("[overlay]\nsend_priority=2"));
         BEAST_EXPECT(!sendPriority("[overlay]\nsend_priority=yes"));
         BEAST_EXPECT(!sendPriority("[overlay]\nsend_priority=-1"));
+
+        testcase("overlay: txset request nodes");
+
+        auto const requestNodes = [](std::string const& text) -> std::optional<std::size_t> {
+            try
+            {
+                Config c;
+                c.loadFromString(text);
+                return c.overlayTxSetRequestNodes;
+            }
+            catch (std::runtime_error const&)
+            {
+                return {};
+            }
+        };
+
+        BEAST_EXPECT(Config{}.overlayTxSetRequestNodes == 256);
+        BEAST_EXPECT(requestNodes("") == 256);
+        BEAST_EXPECT(requestNodes("[overlay]\nip_limit=64") == 256);
+        BEAST_EXPECT(requestNodes("[overlay]\ntxset_request_nodes=256") == 256);
+        BEAST_EXPECT(requestNodes("[overlay]\ntxset_request_nodes=4096") == 4096);
+        BEAST_EXPECT(requestNodes("[overlay]\ntxset_request_nodes=8192") == 8192);
+
+        BEAST_EXPECT(!requestNodes("[overlay]\ntxset_request_nodes=255"));
+        BEAST_EXPECT(!requestNodes("[overlay]\ntxset_request_nodes=8193"));
+        BEAST_EXPECT(!requestNodes("[overlay]\ntxset_request_nodes=many"));
+        BEAST_EXPECT(!requestNodes("[overlay]\ntxset_request_nodes=-1"));
+        BEAST_EXPECT(!requestNodes("[overlay]\ntxset_request_nodes=1e3"));
     }
 
     void

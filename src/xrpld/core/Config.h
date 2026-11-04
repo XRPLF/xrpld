@@ -386,6 +386,11 @@ public:
     // [overlay] send_priority: queue messages other than transactions ahead of queued transactions
     bool overlaySendPriority = false;
 
+    // [overlay] txset_request_nodes: the most missing nodes one consensus-set request asks for
+    std::size_t overlayTxSetRequestNodes = 256;
+    static constexpr std::size_t kMinOverlayTxSetRequestNodes = 256;
+    static constexpr std::size_t kMaxOverlayTxSetRequestNodes = 8192;
+
     // Enable the beta API version
     bool betaRpcApi = false;
 

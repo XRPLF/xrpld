@@ -193,6 +193,7 @@ struct Keys
     static constexpr auto kTxMetrics = "tx_metrics";
     static constexpr auto kTxMinPeers = "tx_min_peers";
     static constexpr auto kTxRelayPercentage = "tx_relay_percentage";
+    static constexpr auto kTxsetRequestNodes = "txset_request_nodes";
     static constexpr auto kType = "type";
     static constexpr auto kUniversalCompaction = "universal_compaction";
     static constexpr auto kUnl = "unl";

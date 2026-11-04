@@ -4,6 +4,7 @@
 #include <xrpld/app/ledger/InboundTransactions.h>
 #include <xrpld/app/ledger/detail/TimeoutCounter.h>
 #include <xrpld/app/main/Application.h>
+#include <xrpld/core/Config.h>
 #include <xrpld/overlay/PeerSet.h>
 
 #include <xrpl/basics/Log.h>
@@ -148,7 +149,9 @@ TransactionAcquire::trigger(std::shared_ptr<Peer> const& peer)
     else
     {
         ConsensusTransSetSF sf(app_, app_.getTempNodeCache());
-        auto const nodes = map_->getMissingNodes(256, &sf);
+        // [overlay] txset_request_nodes per request; a peer answers up to 8192 in one reply.
+        auto const nodes =
+            map_->getMissingNodes(static_cast<int>(app_.config().overlayTxSetRequestNodes), &sf);
 
         if (nodes.empty())
         {

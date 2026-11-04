@@ -1095,6 +1095,36 @@ Config::loadFromString(std::string const& fileContents)
             }
             overlaySendPriority = *val == "1";
         }
+
+        if (auto val = sec.get(Keys::kTxsetRequestNodes))
+        {
+            std::size_t requestNodes = 0;
+            try
+            {
+                requestNodes = beast::lexicalCastThrow<std::size_t>(*val);
+            }
+            catch (...)
+            {
+                Throw<std::runtime_error>(std::format(
+                    "Invalid value '{}' in {}: must be of the form '<number>' representing a count "
+                    "of nodes.",
+                    Keys::kTxsetRequestNodes,
+                    Sections::kOverlay));
+            }
+
+            if (requestNodes < kMinOverlayTxSetRequestNodes ||
+                requestNodes > kMaxOverlayTxSetRequestNodes)
+            {
+                Throw<std::runtime_error>(std::format(
+                    "Invalid value '{}' in {}: the count must be between {} and {}, inclusive.",
+                    Keys::kTxsetRequestNodes,
+                    Sections::kOverlay,
+                    kMinOverlayTxSetRequestNodes,
+                    kMaxOverlayTxSetRequestNodes));
+            }
+
+            overlayTxSetRequestNodes = requestNodes;
+        }
     }
 
     if (getSingleSection(secConfig, Sections::kAmendmentMajorityTime, strTemp, j_))
