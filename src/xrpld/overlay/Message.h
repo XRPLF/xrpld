@@ -119,6 +119,15 @@ public:
     }
 
     /**
+     * Get the protocol message type
+     */
+    protocol::MessageType
+    getType() const
+    {
+        return type_;
+    }
+
+    /**
      * Get the validator's key
      */
     std::optional<PublicKey> const&
@@ -131,6 +140,7 @@ private:
     std::vector<uint8_t> buffer_;
     std::vector<uint8_t> bufferCompressed_;
     std::size_t category_;
+    protocol::MessageType type_;
     std::once_flag onceFlag_;
     std::optional<PublicKey> validatorKey_;
 

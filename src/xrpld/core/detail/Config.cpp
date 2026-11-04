@@ -1083,6 +1083,18 @@ Config::loadFromString(std::string const& fileContents)
 
             overlayWriteBatch = writeBatch;
         }
+
+        if (auto val = sec.get(Keys::kSendPriority))
+        {
+            if (*val != "0" && *val != "1")
+            {
+                Throw<std::runtime_error>(std::format(
+                    "Invalid value '{}' in {}: must be 0 or 1.",
+                    Keys::kSendPriority,
+                    Sections::kOverlay));
+            }
+            overlaySendPriority = *val == "1";
+        }
     }
 
     if (getSingleSection(secConfig, Sections::kAmendmentMajorityTime, strTemp, j_))

@@ -336,7 +336,19 @@ PeerImp::send(std::shared_ptr<Message> const& m)
             sink << n << " sendq: " << sendqSize;
         }
 
-        self->sendQueue_.push_back(m);
+        if (self->app_.config().overlaySendPriority && m->getType() != protocol::mtTRANSACTION)
+        {
+            // Waiting messages run others then transactions; insert before the first transaction.
+            auto const firstTransaction = std::partition_point(
+                self->sendQueue_.begin() + static_cast<std::ptrdiff_t>(self->inFlight_),
+                self->sendQueue_.end(),
+                [](auto const& q) { return q->getType() != protocol::mtTRANSACTION; });
+            self->sendQueue_.insert(firstTransaction, m);
+        }
+        else
+        {
+            self->sendQueue_.push_back(m);
+        }
 
         if (sendqSize != 0)
             return;
@@ -356,6 +368,7 @@ PeerImp::writeSendQueue()
         tuning::kWriteBatchMaxBytes,
         compressionEnabled_);
     XRPL_ASSERT(batch.count != 0, "xrpl::PeerImp::writeSendQueue : gathered a message");
+    inFlight_ = batch.count;
     boost::asio::async_write(
         stream_,
         batch.buffers,
@@ -1045,6 +1058,7 @@ PeerImp::onWriteMessage(ErrorCode ec, std::size_t bytesTransferred, std::size_t 
     XRPL_ASSERT(
         sendQueue_.size() >= count, "xrpl::PeerImp::onWriteMessage : written messages are queued");
     sendQueue_.erase(sendQueue_.begin(), sendQueue_.begin() + static_cast<std::ptrdiff_t>(count));
+    inFlight_ = 0;
     if (!sendQueue_.empty())
     {
         writeSendQueue();

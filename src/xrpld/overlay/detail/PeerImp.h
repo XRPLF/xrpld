@@ -195,6 +195,8 @@ private:
     boost::beast::http::fields const& headers_;
     // Messages wait here until their write completes, so the buffers being written stay alive.
     std::deque<std::shared_ptr<Message>> sendQueue_;
+    // How many messages at the front of `sendQueue_` the write in flight carries.
+    std::size_t inFlight_ = 0;
     bool gracefulClose_ = false;
     int largeSendq_ = 0;
     std::unique_ptr<LoadEvent> loadEvent_;

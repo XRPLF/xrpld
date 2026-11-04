@@ -170,6 +170,7 @@ struct Keys
     static constexpr auto kSealMs = "seal_ms";
     static constexpr auto kSealTxs = "seal_txs";
     static constexpr auto kSecureGateway = "secure_gateway";
+    static constexpr auto kSendPriority = "send_priority";
     static constexpr auto kSendQueueLimit = "send_queue_limit";
     static constexpr auto kServer = "server";
     static constexpr auto kServerMaxWindowBits = "server_max_window_bits";

@@ -383,6 +383,9 @@ public:
     std::size_t overlayWriteBatch = 1;
     static constexpr std::size_t kMaxOverlayWriteBatch = 256;
 
+    // [overlay] send_priority: queue messages other than transactions ahead of queued transactions
+    bool overlaySendPriority = false;
+
     // Enable the beta API version
     bool betaRpcApi = false;
 

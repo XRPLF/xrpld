@@ -235,6 +235,18 @@ class WriteBatch_test : public beast::unit_test::Suite
         return std::make_shared<Message>(validation, protocol::mtVALIDATION);
     }
 
+    // A TMGetLedger message for a transaction set, its sequence `index`.
+    static std::shared_ptr<Message>
+    makeGetLedger(std::uint32_t index)
+    {
+        protocol::TMGetLedger get;
+        get.set_itype(protocol::liTS_CANDIDATE);
+        get.set_ledgerhash(std::string(32, 'g'));
+        get.set_ledgerseq(index);
+        get.add_nodeids(std::string(33, '\0'));
+        return std::make_shared<Message>(get, protocol::mtGET_LEDGER);
+    }
+
     // Message `index` of a delivery: all 300-byte transactions, or a cycle of types and sizes
     // up to 70 KiB.
     static std::shared_ptr<Message>
@@ -327,42 +339,27 @@ class WriteBatch_test : public beast::unit_test::Suite
         {
             indexes.push_back(decodeIndex(m->validation()));
         }
+
+        void
+        onMessage(std::shared_ptr<protocol::TMGetLedger> const& m)
+        {
+            indexes.push_back(m->ledgerseq());
+        }
     };
 
-    struct Delivery
+    // A `WirePeer` sending over loopback TLS to `receiver`, whose context the test runs.
+    std::shared_ptr<WirePeer>
+    connectWirePeer(
+        jtx::Env& env,
+        boost::asio::io_context& senderContext,
+        boost::asio::io_context& receiverContext,
+        CapturePeer::StreamType& receiver,
+        bool compression)
     {
-        std::size_t writeBatch = 1;
-        bool compression = false;
-        bool mixed = false;
-        std::size_t threads = 1;
-    };
-
-    void
-    testDelivery(Delivery const& d)
-    {
-        testcase(
-            "delivery: write_batch " + std::to_string(d.writeBatch) + ", compression " +
-            (d.compression ? "on" : "off") + ", " + (d.mixed ? "mixed" : "300-byte") +
-            " messages, " + std::to_string(d.threads) + " sending thread(s)");
-        using namespace jtx;
-
-        constexpr std::uint32_t kMessages = 200;
-
-        Env env{*this, envconfig([&d](std::unique_ptr<Config> cfg) {
-                    cfg->overlayWriteBatch = d.writeBatch;
-                    cfg->compression = d.compression;
-                    return cfg;
-                })};
-
-        boost::asio::io_context senderContext;
-        boost::asio::io_context receiverContext;
-        auto& sslContext = detail::capturePeerSslContext();
-
         boost::asio::ip::tcp::acceptor acceptor(
             receiverContext, {boost::asio::ip::address_v4::loopback(), 0});
         auto senderStream = std::make_unique<CapturePeer::StreamType>(
-            CapturePeer::SocketType(senderContext), sslContext);
-        CapturePeer::StreamType receiver(CapturePeer::SocketType(receiverContext), sslContext);
+            CapturePeer::SocketType(senderContext), detail::capturePeerSslContext());
         senderStream->next_layer().socket().connect(acceptor.local_endpoint());
         acceptor.accept(receiver.next_layer().socket());
 
@@ -374,14 +371,101 @@ class WriteBatch_test : public beast::unit_test::Suite
         senderStream->handshake(boost::asio::ssl::stream_base::client, clientEc);
         serverHandshake.join();
         if (!BEAST_EXPECT(!serverEc && !clientEc))
-            return;
+            return nullptr;
 
         HttpRequestType request;
         request.insert(
-            "X-Protocol-Ctl", makeFeaturesRequestHeader(d.compression, false, false, false));
-        auto const peer = makeCapturePeerOnStream<WirePeer>(
+            "X-Protocol-Ctl", makeFeaturesRequestHeader(compression, false, false, false));
+        auto peer = makeCapturePeerOnStream<WirePeer>(
             env, std::move(senderStream), std::nullopt, std::move(request));
-        BEAST_EXPECT(peer->compressionEnabled() == d.compression);
+        BEAST_EXPECT(peer->compressionEnabled() == compression);
+        return peer;
+    }
+
+    struct Received
+    {
+        boost::system::error_code parseEc;
+        std::size_t largestRead = 0;
+    };
+
+    // Reads and parses as `PeerImp::onReadMessage` does until `handler` holds `count` messages.
+    static Received
+    receive(
+        CapturePeer::StreamType& receiver,
+        boost::asio::io_context& receiverContext,
+        IndexReceiver& handler,
+        std::size_t count)
+    {
+        Received received;
+        boost::beast::multi_buffer readBuffer;
+        auto hint = tuning::kReadBufferBytes;
+        std::function<void(boost::system::error_code const&, std::size_t)> onRead;
+        onRead = [&](boost::system::error_code const& ec, std::size_t n) {
+            if (ec)
+                return;
+            received.largestRead = std::max(received.largestRead, n);
+            readBuffer.commit(n);
+            hint = tuning::kReadBufferBytes;
+            while (readBuffer.size() > 0)
+            {
+                auto const [consumed, invokeEc] =
+                    invokeProtocolMessage(readBuffer.data(), handler, hint);
+                if (invokeEc)
+                {
+                    received.parseEc = invokeEc;
+                    return;
+                }
+                if (consumed == 0)
+                    break;
+                readBuffer.consume(consumed);
+            }
+            if (handler.indexes.size() < count)
+            {
+                receiver.async_read_some(
+                    readBuffer.prepare(std::max(tuning::kReadBufferBytes, hint)), onRead);
+            }
+        };
+        receiver.async_read_some(readBuffer.prepare(tuning::kReadBufferBytes), onRead);
+        receiverContext.run_for(std::chrono::seconds{30});
+        return received;
+    }
+
+    struct Delivery
+    {
+        std::size_t writeBatch = 1;
+        bool compression = false;
+        bool mixed = false;
+        std::size_t threads = 1;
+        bool sendPriority = false;
+    };
+
+    void
+    testDelivery(Delivery const& d)
+    {
+        testcase(
+            "delivery: write_batch " + std::to_string(d.writeBatch) + ", compression " +
+            (d.compression ? "on" : "off") + ", " + (d.mixed ? "mixed" : "300-byte") +
+            " messages, " + std::to_string(d.threads) + " sending thread(s), send_priority " +
+            (d.sendPriority ? "1" : "0"));
+        using namespace jtx;
+
+        constexpr std::uint32_t kMessages = 200;
+
+        Env env{*this, envconfig([&d](std::unique_ptr<Config> cfg) {
+                    cfg->overlayWriteBatch = d.writeBatch;
+                    cfg->overlaySendPriority = d.sendPriority;
+                    cfg->compression = d.compression;
+                    return cfg;
+                })};
+
+        boost::asio::io_context senderContext;
+        boost::asio::io_context receiverContext;
+        CapturePeer::StreamType receiver(
+            CapturePeer::SocketType(receiverContext), detail::capturePeerSslContext());
+        auto const peer =
+            connectWirePeer(env, senderContext, receiverContext, receiver, d.compression);
+        if (!peer)
+            return;
 
         auto const mode = d.compression ? compression::Compressed::On : kOff;
         std::vector<std::shared_ptr<Message>> messages;
@@ -408,7 +492,6 @@ class WriteBatch_test : public beast::unit_test::Suite
             std::vector<std::thread> senders;
             senders.reserve(d.threads);
             auto const perThread = kMessages / d.threads;
-            senders.reserve(d.threads);
             for (std::size_t t = 0; t < d.threads; ++t)
             {
                 senders.emplace_back([&, t] {
@@ -421,67 +504,177 @@ class WriteBatch_test : public beast::unit_test::Suite
             work.reset();
         }
 
-        // Reads and parses as `PeerImp::onReadMessage` does.
         IndexReceiver handler{.compression = d.compression};
-        boost::beast::multi_buffer readBuffer;
-        auto hint = tuning::kReadBufferBytes;
-        std::size_t largestRead = 0;
-        boost::system::error_code parseEc;
-        std::function<void(boost::system::error_code const&, std::size_t)> onRead;
-        onRead = [&](boost::system::error_code const& ec, std::size_t n) {
-            if (ec)
-                return;
-            largestRead = std::max(largestRead, n);
-            readBuffer.commit(n);
-            hint = tuning::kReadBufferBytes;
-            while (readBuffer.size() > 0)
-            {
-                auto const [consumed, invokeEc] =
-                    invokeProtocolMessage(readBuffer.data(), handler, hint);
-                if (invokeEc)
-                {
-                    parseEc = invokeEc;
-                    return;
-                }
-                if (consumed == 0)
-                    break;
-                readBuffer.consume(consumed);
-            }
-            if (handler.indexes.size() < kMessages)
-            {
-                receiver.async_read_some(
-                    readBuffer.prepare(std::max(tuning::kReadBufferBytes, hint)), onRead);
-            }
-        };
-        receiver.async_read_some(readBuffer.prepare(tuning::kReadBufferBytes), onRead);
-        receiverContext.run_for(std::chrono::seconds{30});
+        auto const received = receive(receiver, receiverContext, handler, kMessages);
 
         // Closing the far end fails any write still waiting, so the sender's context stops.
         boost::system::error_code closeEc;
         receiver.next_layer().socket().close(closeEc);
         sender.join();
 
-        BEAST_EXPECTS(!parseEc, parseEc.message());
+        BEAST_EXPECTS(!received.parseEc, received.parseEc.message());
         BEAST_EXPECT(handler.unexpected == 0);
         BEAST_EXPECT(handler.indexes.size() == kMessages);
 
-        // Each thread's messages arrive in the order it sent them, and every message arrives.
+        // Each thread's messages arrive in the order it sent them, and every message arrives;
+        // with send_priority 1 that holds for its transactions and its other messages apart.
+        auto const isTransaction = [&d](std::uint32_t i) { return !d.mixed || i % 5 == 0; };
         auto const perThread = kMessages / d.threads;
         for (std::size_t t = 0; t < d.threads; ++t)
         {
-            std::vector<std::uint32_t> fromThread;
-            std::ranges::copy_if(handler.indexes, std::back_inserter(fromThread), [&](auto i) {
-                return i / perThread == t;
-            });
-            std::vector<std::uint32_t> expected(perThread);
-            std::ranges::iota(expected, static_cast<std::uint32_t>(t * perThread));
-            BEAST_EXPECT(fromThread == expected);
+            for (auto const transactions : {true, false})
+            {
+                auto const selected = [&](std::uint32_t i) {
+                    return i / perThread == t &&
+                        (!d.sendPriority || isTransaction(i) == transactions);
+                };
+                std::vector<std::uint32_t> arrived;
+                std::ranges::copy_if(handler.indexes, std::back_inserter(arrived), selected);
+                std::vector<std::uint32_t> expected(kMessages);
+                std::ranges::iota(expected, std::uint32_t{0});
+                std::erase_if(expected, [&](std::uint32_t i) { return !selected(i); });
+                BEAST_EXPECT(arrived == expected);
+            }
         }
 
         // A read longer than any one message comes from one TLS record, so one write, of
         // several.
         if (d.threads == 1 && !d.mixed)
-            BEAST_EXPECT((largestRead > largestMessage) == (d.writeBatch > 1));
+            BEAST_EXPECT((received.largestRead > largestMessage) == (d.writeBatch > 1));
+    }
+
+    static constexpr std::uint32_t kGetLedgerIndex = 1'000'000;
+    static constexpr std::uint32_t kProposalIndex = 1'000'001;
+
+    // The transactions in `indexes` are 0 to `count` - 1 once each in order, and the TMGetLedger
+    // arrives just before the proposal; returns how many transactions arrive before it.
+    std::optional<std::size_t>
+    checkPriorityOrder(std::vector<std::uint32_t> const& indexes, std::uint32_t count)
+    {
+        std::vector<std::uint32_t> transactions;
+        std::ranges::copy_if(
+            indexes, std::back_inserter(transactions), [&](auto i) { return i < count; });
+        std::vector<std::uint32_t> expected(count);
+        std::ranges::iota(expected, std::uint32_t{0});
+        BEAST_EXPECT(transactions == expected);
+        BEAST_EXPECT(indexes.size() == count + 2);
+
+        auto const getLedger = std::ranges::find(indexes, kGetLedgerIndex);
+        if (!BEAST_EXPECT(getLedger != indexes.end()) ||
+            !BEAST_EXPECT(
+                std::next(getLedger) != indexes.end() && *std::next(getLedger) == kProposalIndex))
+            return std::nullopt;
+        return static_cast<std::size_t>(std::distance(indexes.begin(), getLedger));
+    }
+
+    void
+    testPriorityQueued(bool sendPriority)
+    {
+        testcase(
+            std::string("priority: TMGetLedger behind 500 queued transactions, send_priority ") +
+            (sendPriority ? "1" : "0"));
+        using namespace jtx;
+
+        constexpr std::uint32_t kTransactions = 500;
+
+        Env env{*this, envconfig([sendPriority](std::unique_ptr<Config> cfg) {
+                    cfg->overlayWriteBatch = 64;
+                    cfg->overlaySendPriority = sendPriority;
+                    return cfg;
+                })};
+
+        boost::asio::io_context senderContext;
+        boost::asio::io_context receiverContext;
+        CapturePeer::StreamType receiver(
+            CapturePeer::SocketType(receiverContext), detail::capturePeerSslContext());
+        auto const peer = connectWirePeer(env, senderContext, receiverContext, receiver, false);
+        if (!peer)
+            return;
+
+        // Every send is queued before the sender's context runs, so the first transaction is
+        // written alone and the rest wait behind it.
+        for (std::uint32_t i = 0; i < kTransactions; ++i)
+            peer->send(makeMessage(300, i));
+        peer->send(makeGetLedger(kGetLedgerIndex));
+        peer->send(makeProposal(kProposalIndex));
+        std::thread sender([&] { senderContext.run(); });
+
+        IndexReceiver handler;
+        auto const received = receive(receiver, receiverContext, handler, kTransactions + 2);
+
+        boost::system::error_code closeEc;
+        receiver.next_layer().socket().close(closeEc);
+        sender.join();
+
+        BEAST_EXPECTS(!received.parseEc, received.parseEc.message());
+        BEAST_EXPECT(handler.unexpected == 0);
+        auto const before = checkPriorityOrder(handler.indexes, kTransactions);
+        BEAST_EXPECT(before == (sendPriority ? std::size_t{1} : std::size_t{kTransactions}));
+    }
+
+    void
+    testPriorityStalled(bool sendPriority)
+    {
+        testcase(
+            std::string("priority: TMGetLedger behind a stalled write, send_priority ") +
+            (sendPriority ? "1" : "0"));
+        using namespace jtx;
+
+        // 16 MiB of transactions, far more than the loopback socket buffers take unread.
+        constexpr std::uint32_t kTransactions = 4000;
+        constexpr std::size_t kTransactionBytes = 4 * kKiB;
+        constexpr std::uint32_t kQueuedBehind = 500;
+
+        Env env{*this, envconfig([sendPriority](std::unique_ptr<Config> cfg) {
+                    cfg->overlayWriteBatch = 64;
+                    cfg->overlaySendPriority = sendPriority;
+                    return cfg;
+                })};
+
+        boost::asio::io_context senderContext;
+        boost::asio::io_context receiverContext;
+        CapturePeer::StreamType receiver(
+            CapturePeer::SocketType(receiverContext), detail::capturePeerSslContext());
+        auto const peer = connectWirePeer(env, senderContext, receiverContext, receiver, false);
+        if (!peer)
+            return;
+
+        // Writes run until the unread socket is full, leaving a batch of 64 in flight; 500 more
+        // transactions and then the two control messages queue behind the rest.
+        for (std::uint32_t i = 0; i < kTransactions - kQueuedBehind; ++i)
+            peer->send(makeMessage(kTransactionBytes, i));
+        while (senderContext.poll() != 0)
+        {
+        }
+        for (std::uint32_t i = kTransactions - kQueuedBehind; i < kTransactions; ++i)
+            peer->send(makeMessage(kTransactionBytes, i));
+        peer->send(makeGetLedger(kGetLedgerIndex));
+        peer->send(makeProposal(kProposalIndex));
+        while (senderContext.poll() != 0)
+        {
+        }
+        std::thread sender([&] { senderContext.run(); });
+
+        IndexReceiver handler;
+        auto const received = receive(receiver, receiverContext, handler, kTransactions + 2);
+
+        boost::system::error_code closeEc;
+        receiver.next_layer().socket().close(closeEc);
+        sender.join();
+
+        BEAST_EXPECTS(!received.parseEc, received.parseEc.message());
+        BEAST_EXPECT(handler.unexpected == 0);
+        auto const before = checkPriorityOrder(handler.indexes, kTransactions);
+        if (!before)
+            return;
+        if (sendPriority)
+        {
+            BEAST_EXPECT(*before <= kTransactions - kQueuedBehind);
+        }
+        else
+        {
+            BEAST_EXPECT(*before == kTransactions);
+        }
     }
 
 public:
@@ -498,6 +691,16 @@ public:
         testDelivery({.writeBatch = 64, .threads = 4});
         testDelivery({.writeBatch = 1, .compression = true, .mixed = true, .threads = 4});
         testDelivery({.writeBatch = 64, .compression = true, .mixed = true, .threads = 4});
+        testDelivery(
+            {.writeBatch = 64,
+             .compression = true,
+             .mixed = true,
+             .threads = 4,
+             .sendPriority = true});
+        testPriorityQueued(false);
+        testPriorityQueued(true);
+        testPriorityStalled(false);
+        testPriorityStalled(true);
     }
 };
 

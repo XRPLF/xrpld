@@ -1782,6 +1782,31 @@ r.ripple.com:51235
         BEAST_EXPECT(!writeBatch("[overlay]\nwrite_batch=many"));
         BEAST_EXPECT(!writeBatch("[overlay]\nwrite_batch=-1"));
         BEAST_EXPECT(!writeBatch("[overlay]\nwrite_batch=6.4"));
+
+        testcase("overlay: send priority");
+
+        auto const sendPriority = [](std::string const& text) -> std::optional<bool> {
+            try
+            {
+                Config c;
+                c.loadFromString(text);
+                return c.overlaySendPriority;
+            }
+            catch (std::runtime_error const&)
+            {
+                return {};
+            }
+        };
+
+        BEAST_EXPECT(!Config{}.overlaySendPriority);
+        BEAST_EXPECT(sendPriority("") == false);
+        BEAST_EXPECT(sendPriority("[overlay]\nip_limit=64") == false);
+        BEAST_EXPECT(sendPriority("[overlay]\nsend_priority=0") == false);
+        BEAST_EXPECT(sendPriority("[overlay]\nsend_priority=1") == true);
+
+        BEAST_EXPECT(!sendPriority("[overlay]\nsend_priority=2"));
+        BEAST_EXPECT(!sendPriority("[overlay]\nsend_priority=yes"));
+        BEAST_EXPECT(!sendPriority("[overlay]\nsend_priority=-1"));
     }
 
     void
