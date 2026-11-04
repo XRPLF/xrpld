@@ -165,6 +165,8 @@ struct Keys
     static constexpr auto kReferenceFee = "reference_fee";
     static constexpr auto kRelayTime = "relay_time";
     static constexpr auto kRetrySequencePercent = "retry_sequence_percent";
+    static constexpr auto kRotationFilter = "rotation_filter";
+    static constexpr auto kRotationJitter = "rotation_jitter";
     static constexpr auto kRqBundle = "rq_bundle";
     static constexpr auto kSafetyLevel = "safety_level";
     static constexpr auto kSealMs = "seal_ms";

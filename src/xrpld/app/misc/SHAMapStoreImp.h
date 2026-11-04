@@ -11,7 +11,9 @@
 #include <xrpl/nodestore/Database.h>
 #include <xrpl/nodestore/DatabaseRotating.h>
 #include <xrpl/nodestore/Scheduler.h>
+#include <xrpl/nodestore/detail/KeyFilter.h>
 #include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/UintTypes.h>
 #include <xrpl/rdb/DatabaseCon.h>
 #include <xrpl/server/State.h>
 #include <xrpl/shamap/FullBelowCache.h>
@@ -27,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 
@@ -121,6 +124,13 @@ private:
      * making rotation progress before the process is aborted.
      */
     std::uint32_t maxWaitingLedgers_ = deleteBatch_;
+    // [node_db] rotation_jitter: rotate at this node's phase of deleteInterval_ / 4.
+    bool rotationJitter_ = false;
+
+    beast::Journal const perfJournal_;
+    // Cache keys freshenCaches() visited and fetched in the current rotation.
+    std::uint64_t freshenScanned_ = 0;
+    std::uint64_t freshenFetched_ = 0;
 
     // these do not exist upon SHAMapStore creation, but do exist
     // as of run() or before
@@ -142,6 +152,28 @@ public:
 
     std::unique_ptr<node_store::Database>
     makeNodeStore(int readThreads) override;
+
+    /**
+     * This node's rotation phase: the NodeID's first 4 bytes read big-endian,
+     * modulo deleteInterval / 4.
+     */
+    [[nodiscard]] static std::uint32_t
+    rotationPhase(NodeID const& nodeID, std::uint32_t deleteInterval);
+
+    /**
+     * Whether a rotation is due at validatedSeq.
+     *
+     * Without a phase, due from lastRotated + deleteInterval. With phase p,
+     * due from the first ledger s at or after lastRotated + deleteInterval with
+     * s % (deleteInterval / 4) == p, so at most deleteInterval / 4 - 1 ledgers
+     * later.
+     */
+    [[nodiscard]] static bool
+    rotationDue(
+        LedgerIndex validatedSeq,
+        LedgerIndex lastRotated,
+        std::uint32_t deleteInterval,
+        std::optional<std::uint32_t> phase);
 
     LedgerIndex
     setCanDelete(LedgerIndex seq) override
@@ -197,20 +229,35 @@ private:
     std::unique_ptr<node_store::Backend>
     makeBackendRotating(std::string path = std::string());
 
+    // Copies each cached key the archive may hold into the writable backend; true when stopped.
     template <class CacheInstance>
     bool
     freshenCache(CacheInstance& cache)
     {
+        // Taken once: a key it rejects was never written to the archive, so has nothing to copy.
+        auto const filter = dbRotating_->archiveFilter();
         std::uint64_t check = 0;
+        bool stopped = false;
 
-        for (auto const& key : cache.getKeys())
-        {
-            dbRotating_->fetchNodeObject(key, 0, node_store::FetchType::Synchronous, true);
-            if (!(++check % checkHealthInterval_) && healthWait() != HealthResult::KeepGoing)
-                return true;
-        }
+        cache.visitKeys([&](std::span<typename CacheInstance::key_type const> keys) {
+            for (auto const& key : keys)
+            {
+                ++freshenScanned_;
+                if (filter && !filter->mayContain(key))
+                    continue;
+                ++freshenFetched_;
+                dbRotating_->fetchNodeObject(key, 0, node_store::FetchType::Synchronous, true);
+                if (((++check % checkHealthInterval_) == 0u) &&
+                    healthWait() != HealthResult::KeepGoing)
+                {
+                    stopped = true;
+                    return false;
+                }
+            }
+            return true;
+        });
 
-        return false;
+        return stopped;
     }
 
     /**

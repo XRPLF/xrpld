@@ -22,7 +22,9 @@
 #include <xrpl/nodestore/Scheduler.h>
 #include <xrpl/nodestore/detail/DatabaseRotatingImp.h>
 #include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/Serializer.h>
+#include <xrpl/protocol/UintTypes.h>
 #include <xrpl/server/NetworkOPs.h>
 #include <xrpl/server/State.h>
 #include <xrpl/shamap/SHAMapMissingNode.h>
@@ -104,6 +106,7 @@ SHAMapStoreImp::SHAMapStoreImp(
     , journal_(journal)
     , working_(true)
     , canDelete_(std::numeric_limits<LedgerIndex>::max())
+    , perfJournal_(app.getJournal("Perf"))
 {
     Config& config{app.config()};
 
@@ -163,6 +166,15 @@ SHAMapStoreImp::SHAMapStoreImp(
             Throw<std::runtime_error>("recovery_wait_seconds must be at least 1 second");
 
         getIfExists(section, Keys::kAdvisoryDelete, advisoryDelete_);
+
+        // 0 or 1; any other value refuses to start.
+        auto const jitter = section.get(Keys::kRotationJitter);
+        if (jitter && *jitter != "0" && *jitter != "1")
+        {
+            Throw<std::runtime_error>(std::format(
+                "Invalid {}, {} must be 0 or 1", Sections::kNodeDatabase, Keys::kRotationJitter));
+        }
+        rotationJitter_ = jitter == "1";
 
         if (getIfExists(section, Keys::kMaxWaitingLedgers, temp))
         {
@@ -245,6 +257,35 @@ SHAMapStoreImp::makeNodeStore(int readThreads)
     return db;
 }
 
+std::uint32_t
+SHAMapStoreImp::rotationPhase(NodeID const& nodeID, std::uint32_t deleteInterval)
+{
+    auto const window = deleteInterval / 4;
+    if (window == 0)
+        return 0;
+    auto const* const p = nodeID.data();
+    auto const word = (static_cast<std::uint32_t>(p[0]) << 24) |
+        (static_cast<std::uint32_t>(p[1]) << 16) | (static_cast<std::uint32_t>(p[2]) << 8) |
+        static_cast<std::uint32_t>(p[3]);
+    return word % window;
+}
+
+bool
+SHAMapStoreImp::rotationDue(
+    LedgerIndex validatedSeq,
+    LedgerIndex lastRotated,
+    std::uint32_t deleteInterval,
+    std::optional<std::uint32_t> phase)
+{
+    auto const earliest = lastRotated + deleteInterval;
+    auto const window = deleteInterval / 4;
+    if (!phase || window == 0)
+        return validatedSeq >= earliest;
+    // The first ledger at or after `earliest` whose remainder is the phase.
+    auto const offset = ((*phase % window) + window - (earliest % window)) % window;
+    return validatedSeq >= earliest + offset;
+}
+
 void
 SHAMapStoreImp::onLedgerClosed(std::shared_ptr<Ledger const> const& ledger)
 {
@@ -324,6 +365,14 @@ SHAMapStoreImp::run()
     if (advisoryDelete_)
         canDelete_ = stateDb_.getCanDelete();
 
+    std::optional<std::uint32_t> phase;
+    if (rotationJitter_)
+    {
+        phase = rotationPhase(calcNodeID(app_.nodeIdentity().first), deleteInterval_);
+        JLOG(journal_.warn()) << "online_delete rotation phase " << *phase << " of "
+                              << deleteInterval_ / 4;
+    }
+
     while (true)
     {
         healthy_ = true;
@@ -358,7 +407,7 @@ SHAMapStoreImp::run()
         // We're starting a new cycle, so reset back to the default.
         lastSuccessfulHealthCheck_ = 0;
 
-        bool const readyToRotate = validatedSeq >= lastRotated + deleteInterval_ &&
+        bool const readyToRotate = rotationDue(validatedSeq, lastRotated, deleteInterval_, phase) &&
             canDelete_ >= lastRotated - 1 && healthWait() == HealthResult::KeepGoing;
 
         {
@@ -387,6 +436,16 @@ SHAMapStoreImp::run()
         // will delete up to (not including) lastRotated
         if (readyToRotate)
         {
+            using Clock = std::chrono::steady_clock;
+            auto const msSince = [](Clock::time_point start) {
+                return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start)
+                    .count();
+            };
+            auto const rotateStart = Clock::now();
+            auto const copiedForwardStart = dbRotating_->copiedForward();
+            freshenScanned_ = 0;
+            freshenFetched_ = 0;
+
             JLOG(journal_.warn()) << "rotating  validatedSeq " << validatedSeq << " lastRotated "
                                   << lastRotated << " deleteInterval " << deleteInterval_
                                   << " canDelete_ " << canDelete_ << " state "
@@ -395,6 +454,7 @@ SHAMapStoreImp::run()
                                   << "s. Complete ledgers: " << ledgerMaster_->getCompleteLedgers();
 
             clearPrior(lastRotated);
+            auto const clearPriorMs = msSince(rotateStart);
             switch (healthWait())
             {
                 case HealthResult::Stopping:
@@ -407,6 +467,7 @@ SHAMapStoreImp::run()
 
             JLOG(journal_.debug()) << "copying ledger " << validatedSeq;
             std::uint64_t nodeCount = 0;
+            auto const copyStart = Clock::now();
 
             try
             {
@@ -421,6 +482,7 @@ SHAMapStoreImp::run()
                     << "Missing node while copying ledger before rotate: " << e.what();
                 continue;
             }
+            auto const copyMs = msSince(copyStart);
 
             switch (healthWait())
             {
@@ -453,7 +515,9 @@ SHAMapStoreImp::run()
             dbRotating_->setRotationInFlight(true);
 
             JLOG(journal_.debug()) << "freshening caches";
+            auto const freshenStart = Clock::now();
             freshenCaches();
+            auto const freshenMs = msSince(freshenStart);
             switch (healthWait())
             {
                 case HealthResult::Stopping:
@@ -470,7 +534,9 @@ SHAMapStoreImp::run()
             auto newBackend = makeBackendRotating();
             JLOG(journal_.debug()) << validatedSeq << " new backend " << newBackend->getName();
 
+            auto const clearCachesStart = Clock::now();
             clearCaches(validatedSeq);
+            auto const clearCachesMs = msSince(clearCachesStart);
             switch (healthWait())
             {
                 case HealthResult::Stopping:
@@ -483,6 +549,7 @@ SHAMapStoreImp::run()
 
             lastRotated = validatedSeq;
 
+            auto const swapStart = Clock::now();
             dbRotating_->rotate(
                 std::move(newBackend),
                 [&](std::string const& writableName, std::string const& archiveName) {
@@ -494,10 +561,20 @@ SHAMapStoreImp::run()
 
                     clearCaches(validatedSeq);
                 });
+            auto const swapMs = msSince(swapStart);
 
+            auto const totalMs = msSince(rotateStart);
             JLOG(journal_.warn()) << "finished rotation. validatedSeq: " << validatedSeq
                                   << ", lastRotated: " << lastRotated
                                   << ". Complete ledgers: " << ledgerMaster_->getCompleteLedgers();
+            JLOG(perfJournal_.info())
+                << "rotate seq=" << validatedSeq << " clearprior_ms=" << clearPriorMs
+                << " copy_ms=" << copyMs << " copy_nodes=" << nodeCount
+                << " freshen_ms=" << freshenMs << " freshen_scanned=" << freshenScanned_
+                << " freshen_fetched=" << freshenFetched_ << " clearcaches_ms=" << clearCachesMs
+                << " swap_ms=" << swapMs
+                << " copied_forward=" << dbRotating_->copiedForward() - copiedForwardStart
+                << " total_ms=" << totalMs;
         }
     }
 }

@@ -5,11 +5,14 @@
 #include <xrpl/nodestore/Database.h>
 #include <xrpl/nodestore/Scheduler.h>
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 
 namespace xrpl::node_store {
+
+class KeyFilter;
 
 /* This class has two key-value store Backend objects for persisting SHAMap
  * records. This facilitates online deletion of data. New backends are
@@ -54,6 +57,24 @@ public:
      */
     virtual void
     setRotationInFlight(bool inFlight) = 0;
+
+    /**
+     * The filter of every key written to the archive backend while it was
+     * writable.
+     *
+     * A key it rejects is not in the archive. Null when the archive was not
+     * created by rotate() with [node_db] rotation_filter=1, or an import wrote
+     * to it; then every key may be in the archive.
+     */
+    [[nodiscard]] virtual std::shared_ptr<KeyFilter const>
+    archiveFilter() const = 0;
+
+    /**
+     * Objects fetchNodeObject() has copied from the archive into the
+     * writable backend since construction, duplicate or ordinary.
+     */
+    [[nodiscard]] virtual std::uint64_t
+    copiedForward() const = 0;
 };
 
 }  // namespace xrpl::node_store

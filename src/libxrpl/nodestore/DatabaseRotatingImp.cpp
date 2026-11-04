@@ -6,23 +6,46 @@
 #include <xrpl/basics/contract.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/BasicConfig.h>
+#include <xrpl/config/Constants.h>
 #include <xrpl/nodestore/Backend.h>
 #include <xrpl/nodestore/Database.h>
 #include <xrpl/nodestore/DatabaseRotating.h>
 #include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/nodestore/Scheduler.h>
 #include <xrpl/nodestore/Types.h>
+#include <xrpl/nodestore/detail/KeyFilter.h>
 
 #include <atomic>
 #include <cstdint>
 #include <exception>
+#include <format>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 
 namespace xrpl::node_store {
+
+namespace {
+
+// [node_db] rotation_filter: absent or 0 is off, 1 is on, anything else refuses to start.
+bool
+readRotationFilter(Section const& config)
+{
+    auto const value = config.get(Keys::kRotationFilter);
+    if (!value || *value == "0")
+        return false;
+    if (*value == "1")
+        return true;
+    Throw<std::runtime_error>(std::format(
+        "Invalid {}, {} must be 0 or 1", Sections::kNodeDatabase, Keys::kRotationFilter));
+}
+
+}  // namespace
 
 DatabaseRotatingImp::DatabaseRotatingImp(
     Scheduler& scheduler,
@@ -34,7 +57,9 @@ DatabaseRotatingImp::DatabaseRotatingImp(
     : DatabaseRotating(scheduler, readThreads, config, j)
     , writableBackend_(std::move(writableBackend))
     , archiveBackend_(std::move(archiveBackend))
+    , rotationFilter_(readRotationFilter(config))
 {
+    JLOG(j_.info()) << Keys::kRotationFilter << " " << (rotationFilter_ ? 1 : 0);
     if (writableBackend_)
         fdRequired_ += writableBackend_->fdRequired();
     if (archiveBackend_)
@@ -54,16 +79,22 @@ DatabaseRotatingImp::rotate(
     // deleted.
     std::shared_ptr<node_store::Backend> oldArchiveBackend;
     std::uint64_t copyForwards = 0;
+    // Allocated and released outside the lock; 16 MiB each.
+    auto newFilter = rotationFilter_ ? std::make_shared<KeyFilter>() : nullptr;
+    std::shared_ptr<KeyFilter> oldArchiveFilter;
     {
         std::scoped_lock const lock(mutex_);
 
         archiveBackend_->setDeletePath();
         oldArchiveBackend = std::move(archiveBackend_);
+        oldArchiveFilter = std::move(archiveFilter_);
 
         archiveBackend_ = std::move(writableBackend_);
+        archiveFilter_ = std::move(writableFilter_);
         newArchiveBackendName = archiveBackend_->getName();
 
         writableBackend_ = std::move(newBackend);
+        writableFilter_ = std::move(newFilter);
 
         copyForwards = copyForwardCount_.exchange(0, std::memory_order_relaxed);
     }
@@ -86,6 +117,26 @@ DatabaseRotatingImp::setRotationInFlight(bool inFlight)
                      << (inFlight ? "enabled" : "disabled");
 }
 
+std::shared_ptr<KeyFilter const>
+DatabaseRotatingImp::archiveFilter() const
+{
+    std::scoped_lock const lock(mutex_);
+    return archiveFilter_;
+}
+
+std::uint64_t
+DatabaseRotatingImp::copiedForward() const
+{
+    return copiedForward_.load(std::memory_order_relaxed);
+}
+
+std::pair<std::shared_ptr<Backend>, std::shared_ptr<KeyFilter>>
+DatabaseRotatingImp::writableWithFilter() const
+{
+    std::scoped_lock const lock(mutex_);
+    return {writableBackend_, writableFilter_};
+}
+
 std::string
 DatabaseRotatingImp::getName() const
 {
@@ -103,8 +154,10 @@ DatabaseRotatingImp::getWriteLoad() const
 void
 DatabaseRotatingImp::importDatabase(Database& source)
 {
+    // The import writes past the filter, so the backend's keys are no longer all recorded.
     auto const backend = [&] {
         std::scoped_lock const lock(mutex_);
+        writableFilter_.reset();
         return writableBackend_;
     }();
 
@@ -123,11 +176,9 @@ DatabaseRotatingImp::store(NodeObjectType type, Blob&& data, UInt256 const& hash
 {
     auto const nObj = NodeObject::createObject(type, std::move(data), hash);
 
-    auto const backend = [&] {
-        std::scoped_lock const lock(mutex_);
-        return writableBackend_;
-    }();
-
+    auto const [backend, filter] = writableWithFilter();
+    if (filter)
+        filter->insert(hash);
     backend->store(nObj);
     storeStats(1, nObj->getData().size());
 }
@@ -137,10 +188,12 @@ DatabaseRotatingImp::storeBatch(Batch const& batch, std::uint32_t)
 {
     // Each part goes to the backend that is writable when the part starts.
     forEachBackendBatch(batch, [this](Batch const& part) {
-        auto const backend = [&] {
-            std::scoped_lock const lock(mutex_);
-            return writableBackend_;
-        }();
+        auto const [backend, filter] = writableWithFilter();
+        if (filter)
+        {
+            for (auto const& obj : part)
+                filter->insert(obj->getHash());
+        }
         backend->storeBatch(part);
     });
     std::uint64_t bytes = 0;
@@ -207,11 +260,9 @@ DatabaseRotatingImp::fetchNodeObject(
         nodeObject = fetch(archive);
         if (nodeObject)
         {
-            {
-                // Refresh the writable backend pointer
-                std::scoped_lock const lock(mutex_);
-                writable = writableBackend_;
-            }
+            // Refresh the writable backend pointer, with its filter
+            std::shared_ptr<KeyFilter> filter;
+            std::tie(writable, filter) = writableWithFilter();
 
             // Update writable backend with data from the archive backend.
             // While a rotation is in flight, ordinary (duplicate == false)
@@ -223,6 +274,9 @@ DatabaseRotatingImp::fetchNodeObject(
             {
                 if (!duplicate)
                     copyForwardCount_.fetch_add(1, std::memory_order_relaxed);
+                copiedForward_.fetch_add(1, std::memory_order_relaxed);
+                if (filter)
+                    filter->insert(hash);
                 writable->store(nodeObject);
             }
         }

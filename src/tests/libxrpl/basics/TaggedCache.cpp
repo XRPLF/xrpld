@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -483,22 +484,25 @@ TEST_F(TaggedCacheTest, fetch_and_modify)
 
 namespace {
 
-// A recursive mutex that counts its lock() calls.
+// A recursive mutex that counts its lock() calls and the locks held now.
 class CountingRecursiveMutex
 {
 public:
     static inline std::atomic<std::size_t> locks{0};
+    static inline std::atomic<int> held{0};
 
     void
     lock()
     {
         mutex_.lock();
         ++locks;
+        ++held;
     }
 
     void
     unlock()
     {
+        --held;
         mutex_.unlock();
     }
 
@@ -583,6 +587,39 @@ TEST_F(CountingMutexTaggedCacheTest, get_keys_locks_once_per_partition)
     std::vector<Key> expected(entries);
     std::ranges::iota(expected, Key{0});
     EXPECT_EQ(keys, expected);
+}
+
+TEST_F(CountingMutexTaggedCacheTest, visit_keys_calls_back_once_per_partition_without_the_lock)
+{
+    constexpr Key entries = 1'000;
+    for (Key key = 0; key < entries; ++key)
+        insert(key, "value");
+
+    std::size_t callbacks = 0;
+    std::size_t lockedCallbacks = 0;
+    std::vector<Key> visited;
+    cache.visitKeys([&](std::span<Key const> keys) {
+        ++callbacks;
+        if (CountingRecursiveMutex::held.load() != 0)
+            ++lockedCallbacks;
+        visited.insert(visited.end(), keys.begin(), keys.end());
+        return true;
+    });
+    EXPECT_EQ(callbacks, mirror.partitions());
+    EXPECT_EQ(lockedCallbacks, 0u);
+
+    auto keys = cache.getKeys();
+    std::ranges::sort(keys);
+    std::ranges::sort(visited);
+    EXPECT_EQ(visited, keys);
+
+    // Returning false from the first callback ends the walk.
+    std::size_t stoppedCallbacks = 0;
+    cache.visitKeys([&](std::span<Key const>) {
+        ++stoppedCallbacks;
+        return false;
+    });
+    EXPECT_EQ(stoppedCallbacks, 1u);
 }
 
 namespace {

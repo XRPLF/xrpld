@@ -9,6 +9,7 @@
 #include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/nodestore/Scheduler.h>
 #include <xrpl/nodestore/Types.h>
+#include <xrpl/nodestore/detail/KeyFilter.h>
 
 #include <atomic>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 
 namespace xrpl::node_store {
 
@@ -77,10 +79,21 @@ public:
     void
     setRotationInFlight(bool inFlight) override;
 
+    [[nodiscard]] std::shared_ptr<KeyFilter const>
+    archiveFilter() const override;
+
+    [[nodiscard]] std::uint64_t
+    copiedForward() const override;
+
 private:
     std::shared_ptr<Backend> writableBackend_;
     std::shared_ptr<Backend> archiveBackend_;
+    // Keys written to each backend while it was writable; null when not recorded.
+    std::shared_ptr<KeyFilter> writableFilter_;
+    std::shared_ptr<KeyFilter> archiveFilter_;
     mutable std::mutex mutex_;
+    // [node_db] rotation_filter: rotate() gives each new writable backend a filter.
+    bool rotationFilter_ = false;
 
     // True between SHAMapStore starting the cache-freshen phase and the
     // completion of rotate(). While true, archive hits on ordinary
@@ -89,6 +102,12 @@ private:
     // summary line logged at swap.
     std::atomic<bool> rotationInFlight_{false};
     std::atomic<std::uint64_t> copyForwardCount_{0};
+    // Every archive-to-writable copy in fetchNodeObject(), duplicate or ordinary.
+    std::atomic<std::uint64_t> copiedForward_{0};
+
+    // The writable backend and its filter, taken together under mutex_.
+    [[nodiscard]] std::pair<std::shared_ptr<Backend>, std::shared_ptr<KeyFilter>>
+    writableWithFilter() const;
 
     std::shared_ptr<NodeObject>
     fetchNodeObject(UInt256 const& hash, std::uint32_t, FetchReport& fetchReport, bool duplicate)

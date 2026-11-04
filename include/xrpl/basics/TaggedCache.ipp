@@ -3,7 +3,6 @@
 #include <xrpl/basics/IntrusivePointer.ipp>
 #include <xrpl/basics/Log.h>  // IWYU pragma: keep
 #include <xrpl/basics/TaggedCache.h>
-#include <xrpl/basics/scope.h>
 #include <xrpl/beast/utility/instrumentation.h>
 
 #include <algorithm>
@@ -739,66 +738,47 @@ template <
     class Hash,
     class KeyEqual,
     class Mutex>
+template <class Callback>
+inline void
+TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash, KeyEqual, Mutex>::
+    visitKeys(Callback&& f) const
+{
+    std::vector<key_type> keys;
+    for (std::size_t p = 0; p < cache_.partitions(); ++p)
+    {
+        // Copies one partition under the lock, counted as a scan, then calls f without it.
+        {
+            ScanGuard const scan(scans_);
+            std::scoped_lock const lock(mutex_);
+            auto const& partition = cache_.map()[p];
+            keys.clear();
+            keys.reserve(partition.size());
+            for (auto const& entry : partition)
+                keys.push_back(entry.first);
+        }
+        if (!f(std::span<key_type const>(keys)))
+            return;
+    }
+}
+
+template <
+    class Key,
+    class T,
+    bool IsKeyCache,
+    class SharedWeakUnionPointer,
+    class SharedPointerType,
+    class Hash,
+    class KeyEqual,
+    class Mutex>
 inline auto
 TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash, KeyEqual, Mutex>::
     getKeys() const -> std::vector<key_type>
 {
-    ScanGuard const scan(scans_);
     std::vector<key_type> v;
-
-    // Caps the reserve retries; past the cap one reservation is made under the lock.
-    std::size_t allocationIterations = 0;
-    std::unique_lock lock(mutex_, std::defer_lock);
-
-    // Copies one partition per lock hold.
-    for (std::size_t p = 0; p < cache_.partitions(); ++p)
-    {
-        lock.lock();
-        auto const& partition = cache_.map()[p];
-
-        // Keys still to copy: this partition and every later one.
-        auto const needed = [&] {
-            std::size_t n = v.size();
-            for (std::size_t q = p; q < cache_.partitions(); ++q)
-                n += cache_.map()[q].size();
-            return n;
-        };
-
-        for (auto size = needed(); v.capacity() < size && allocationIterations < 20;
-             size = needed())
-        {
-            ScopeUnlock const unlock(lock);
-            if (allocationIterations > 0)
-            {
-                JLOG(journal_.info())
-                    << "getKeys(): Cache grew beyond allocated capacity after "
-                    << allocationIterations << " prior attempt(s). Have " << v.capacity()
-                    << ", need " << size << ". Retrying allocation";
-            }
-            // Reserves the needed size plus an extra that grows with each retry, up to double.
-            constexpr std::size_t baseShift = 5;
-            auto const bufferOffset = std::min(allocationIterations, std::size_t{baseShift});
-            auto const bufferShift = baseShift - bufferOffset;
-            size += (size >> bufferShift) + 1;
-            v.reserve(size);
-            ++allocationIterations;
-        }
-        if (v.capacity() < v.size() + partition.size())
-        {
-            // LCOV_EXCL_START
-            UNREACHABLE("xrpl::TaggedCache::getKeys(): failed to allocate sufficient capacity");
-            v.reserve(v.size() + partition.size());
-            // LCOV_EXCL_STOP
-        }
-        XRPL_ASSERT(lock.owns_lock(), "xrpl::TaggedCache::getKeys(): owns lock");
-        XRPL_ASSERT(
-            v.capacity() >= v.size() + partition.size(),
-            "xrpl::TaggedCache::getKeys(): sufficient capacity");
-        for (auto const& entry : partition)
-            v.push_back(entry.first);
-        lock.unlock();
-    }
-
+    visitKeys([&v](std::span<key_type const> keys) {
+        v.insert(v.end(), keys.begin(), keys.end());
+        return true;
+    });
     return v;
 }
 

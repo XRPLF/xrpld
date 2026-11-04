@@ -8,27 +8,40 @@
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/main/NodeStoreScheduler.h>
 #include <xrpld/app/misc/SHAMapStore.h>
+#include <xrpld/app/misc/SHAMapStoreImp.h>
 #include <xrpld/app/rdb/backend/SQLiteDatabase.h>
 #include <xrpld/core/Config.h>
 
+#include <xrpl/basics/Blob.h>
 #include <xrpl/basics/ByteUtilities.h>
+#include <xrpl/basics/IntrusivePointer.h>
 #include <xrpl/basics/Log.h>
+#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
+#include <xrpl/beast/utility/rngfill.h>
+#include <xrpl/beast/xor_shift_engine.h>
 #include <xrpl/config/BasicConfig.h>
 #include <xrpl/config/Constants.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/nodestore/Backend.h>
 #include <xrpl/nodestore/Manager.h>
+#include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/nodestore/detail/DatabaseRotatingImp.h>
 #include <xrpl/protocol/ErrorCodes.h>
 #include <xrpl/protocol/LedgerHeader.h>
 #include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/Serializer.h>
+#include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/protocol/jss.h>
 #include <xrpl/server/NetworkOPs.h>
+#include <xrpl/shamap/Family.h>
+#include <xrpl/shamap/SHAMapAccountStateLeafNode.h>
+#include <xrpl/shamap/SHAMapItem.h>
+#include <xrpl/shamap/SHAMapTreeNode.h>
 
 #include <algorithm>
 #include <atomic>
@@ -45,6 +58,7 @@
 #include <mutex>
 #include <optional>
 #include <ostream>
+#include <ranges>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -86,6 +100,8 @@ class SHAMapStore_test : public beast::unit_test::Suite
     static constexpr char const* kRotating = "rotating";
     static constexpr char const* kFinished = "finished rotation";
     static constexpr char const* kExpired = "unable to make progress";
+    // The Perf line logged once per completed rotation.
+    static constexpr char const* kRotateLine = "rotate seq=";
 
     // A Logs implementation that records every message the store's own
     // partition emits, keeping each message's severity alongside its text, and
@@ -160,15 +176,33 @@ class SHAMapStore_test : public beast::unit_test::Suite
         {
         }
 
-        // Only the store's own partition is logged at Trace; everything else
-        // is silenced, so that enabling trace for this one branch does not pay
-        // for formatting every trace message in the server.
+        // The store's own partition is logged at Trace and Perf at Info, for
+        // the rotate line; everything else is silenced, so that enabling trace
+        // for this one branch does not pay for formatting every trace message
+        // in the server.
         std::unique_ptr<beast::Journal::Sink>
         makeSink(std::string const& partition, beast::Severity) override
         {
-            return std::make_unique<Sink>(
-                partition == "SHAMapStore" ? beast::Severity::Trace : beast::Severity::Disabled,
-                *this);
+            auto const threshold = [&] {
+                if (partition == "SHAMapStore")
+                    return beast::Severity::Trace;
+                if (partition == "Perf")
+                    return beast::Severity::Info;
+                return beast::Severity::Disabled;
+            }();
+            return std::make_unique<Sink>(threshold, *this);
+        }
+
+        // The newest recorded message containing `text`, or empty if none.
+        [[nodiscard]] std::string
+        last(std::string const& text) const
+        {
+            std::scoped_lock const lock(mutex_);
+            auto const newestFirst = std::views::reverse(messages_);
+            auto const it = std::ranges::find_if(newestFirst, [&](auto const& message) {
+                return message.second.find(text) != std::string::npos;
+            });
+            return it == newestFirst.end() ? std::string{} : it->second;
         }
 
         // How many recorded messages were logged at `severity` and contain
@@ -252,6 +286,59 @@ class SHAMapStore_test : public beast::unit_test::Suite
         section.set(Keys::kBackOffMilliseconds, "100");
         section.set(Keys::kMaxWaitingLedgers, std::to_string(kMinWaitingLedgers));
         return cfg;
+    }
+
+    // onlineDelete() with [node_db] rotation_filter set.
+    static auto
+    filteredOnlineDelete(bool rotationFilter)
+    {
+        return [rotationFilter](std::unique_ptr<Config> cfg) {
+            cfg = onlineDelete(std::move(cfg));
+            cfg->section(Sections::kNodeDatabase)
+                .set(Keys::kRotationFilter, rotationFilter ? "1" : "0");
+            return cfg;
+        };
+    }
+
+    // The value of `name=` in a Perf line, or nullopt if absent.
+    static std::optional<std::uint64_t>
+    perfValue(std::string const& line, std::string const& name)
+    {
+        auto const key = " " + name + "=";
+        auto const pos = line.find(key);
+        if (pos == std::string::npos)
+            return std::nullopt;
+        return std::stoull(line.substr(pos + key.size()));
+    }
+
+    // Close ledgers until `rotations` more rotations have finished; false if they do not.
+    [[nodiscard]] bool
+    rotate(jtx::Env& env, StoreLogs const& log, std::size_t rotations)
+    {
+        auto const target = log.count(beast::Severity::Warning, kFinished) + rotations;
+        // Each rotation needs kDeleteInterval ledgers, plus slack for a dropped notification.
+        auto const maxCloses = rotations * (kDeleteInterval + 4);
+        for (std::size_t closes = 0; closes < maxCloses; ++closes)
+        {
+            if (log.count(beast::Severity::Warning, kFinished) >= target)
+                return true;
+            env.close();
+            if (!BEAST_EXPECT(syncStore(env)))
+                return false;
+        }
+        return BEAST_EXPECT(log.count(beast::Severity::Warning, kFinished) >= target);
+    }
+
+    // An account state leaf with a random key and payload, as the TreeNodeCache holds it.
+    static SHAMapTreeNodePtr
+    randomLeaf(beast::XorShiftEngine& rng)
+    {
+        uint256 key;
+        beast::rngfill(key.begin(), key.size(), rng);
+        Blob data(64);
+        beast::rngfill(data.data(), data.size(), rng);
+        return intr_ptr::makeShared<SHAMapAccountStateLeafNode>(
+            makeShamapitem(key, makeSlice(data)), 0);
     }
 
     static auto
@@ -1926,6 +2013,147 @@ public:
     }
 
     void
+    testRotationPhase()
+    {
+        testcase("rotation phase");
+
+        // Without a phase a rotation is due deleteInterval ledgers after the last.
+        BEAST_EXPECT(!SHAMapStoreImp::rotationDue(871, 616, 256, std::nullopt));
+        BEAST_EXPECT(SHAMapStoreImp::rotationDue(872, 616, 256, std::nullopt));
+
+        // 872 % 64 is 40, so phase 10 is first reached at 906.
+        BEAST_EXPECT(!SHAMapStoreImp::rotationDue(905, 616, 256, 10));
+        BEAST_EXPECT(SHAMapStoreImp::rotationDue(906, 616, 256, 10));
+
+        // Every phase is due within deleteInterval / 4 ledgers of the unphased ledger.
+        for (std::uint32_t phase = 0; phase < 64; ++phase)
+        {
+            LedgerIndex first = 616;
+            while (first < 2000 && !SHAMapStoreImp::rotationDue(first, 616, 256, phase))
+                ++first;
+            BEAST_EXPECTS(first >= 872 && first <= 935, std::to_string(phase));
+        }
+
+        // The phase is the NodeID's first 4 bytes, big-endian, modulo deleteInterval / 4.
+        NodeID nodeID;
+        nodeID.data()[2] = 0x01;
+        nodeID.data()[3] = 0x0A;
+        BEAST_EXPECT(SHAMapStoreImp::rotationPhase(nodeID, 256) == 266 % 64);
+
+        // Each switch is 0 or 1; anything else refuses to start.
+        for (auto const* key : {Keys::kRotationJitter, Keys::kRotationFilter})
+        {
+            auto const expected = std::string("Invalid node_db, ") + key + " must be 0 or 1";
+            for (auto const* value : {"2", "on"})
+            {
+                expectConfigRejected(expected, [key, value](Config& cfg) {
+                    cfg.section(Sections::kNodeDatabase).set(key, value);
+                });
+            }
+        }
+    }
+
+    void
+    testFreshenFilter()
+    {
+        testcase("freshen skips keys the archive filter rejects");
+
+        using namespace test::jtx;
+
+        constexpr std::size_t kLeaves = 5'000;
+
+        for (bool const rotationFilter : {true, false})
+        {
+            auto logs = std::make_unique<StoreLogs>();
+            auto const* const log = logs.get();
+            Env env{
+                *this,
+                envconfig(filteredOnlineDelete(rotationFilter)),
+                std::move(logs),
+                beast::Severity::Trace};
+
+            if (!rotate(env, *log, 3))
+                return;
+
+            // Cached nodes that no backend holds, so no archive filter holds them either.
+            auto& cache = *env.app().getNodeFamily().getTreeNodeCache();
+            beast::XorShiftEngine rng(7);
+            std::vector<SHAMapTreeNodePtr> held;
+            held.reserve(kLeaves);
+            for (std::size_t i = 0; i < kLeaves; ++i)
+            {
+                auto node = randomLeaf(rng);
+                cache.canonicalizeReplaceClient(node->getHash().asUInt256(), node);
+                held.push_back(std::move(node));
+            }
+
+            if (!rotate(env, *log, 1))
+                return;
+
+            auto const line = log->last(kRotateLine);
+            auto const scanned = perfValue(line, "freshen_scanned");
+            auto const fetched = perfValue(line, "freshen_fetched");
+            if (!BEAST_EXPECTS(scanned && fetched, line))
+                return;
+            BEAST_EXPECTS(*scanned >= kLeaves, line);
+            if (rotationFilter)
+            {
+                BEAST_EXPECTS(*fetched + (kLeaves - 100) <= *scanned, line);
+            }
+            else
+            {
+                BEAST_EXPECTS(*fetched == *scanned, line);
+            }
+        }
+    }
+
+    void
+    testFreshenCopiesArchiveOnlyNode()
+    {
+        testcase("freshen keeps a cached node held only by the archive");
+
+        using namespace test::jtx;
+
+        for (bool const rotationFilter : {false, true})
+        {
+            auto logs = std::make_unique<StoreLogs>();
+            auto const* const log = logs.get();
+            Env env{
+                *this,
+                envconfig(filteredOnlineDelete(rotationFilter)),
+                std::move(logs),
+                beast::Severity::Trace};
+
+            if (!rotate(env, *log, 2))
+                return;
+
+            // Stored before rotation r and cached, but reachable from no ledger.
+            beast::XorShiftEngine rng(11);
+            auto node = randomLeaf(rng);
+            auto const hash = node->getHash().asUInt256();
+            Serializer s;
+            node->serializeWithPrefix(s);
+            env.app().getNodeStore().store(
+                NodeObjectType::AccountNode, std::move(s.modData()), hash, 0);
+            env.app().getNodeFamily().getTreeNodeCache()->canonicalizeReplaceClient(hash, node);
+
+            // Rotation r moves the node into the archive.
+            if (!rotate(env, *log, 1))
+                return;
+
+            for (int next = 1; next <= 2; ++next)
+            {
+                if (!rotate(env, *log, 1))
+                    return;
+                BEAST_EXPECTS(
+                    env.app().getNodeStore().fetchNodeObject(hash) != nullptr,
+                    "rotation_filter " + std::to_string(rotationFilter) + " after r+" +
+                        std::to_string(next));
+            }
+        }
+    }
+
+    void
     run() override
     {
         testConfig();
@@ -1940,6 +2168,9 @@ public:
         testHealthWaitStop();
         testHealthWaitExpiredMidRotation();
         testHealthWaitStopMidRotation();
+        testRotationPhase();
+        testFreshenFilter();
+        testFreshenCopiesArchiveOnlyNode();
     }
 };
 

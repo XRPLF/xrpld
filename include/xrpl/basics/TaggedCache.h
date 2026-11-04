@@ -244,9 +244,9 @@ public:
     canonicalizeReplaceClientBatch(Callback&& f);
 
     /**
-     * canonicalizeReplaceClientBatch(f), except that while sweep() or
-     * getKeys() is walking the cache it only tries the lock, and returns at
-     * once without calling `f` if the lock is held.
+     * canonicalizeReplaceClientBatch(f), except that while sweep() walks the
+     * cache or visitKeys() copies a partition it only tries the lock, and
+     * returns at once without calling `f` if the lock is held.
      *
      * @param f A callable taking the canonicalize callable,
      *          (key_type const&, SharedPointerType&) -> bool.
@@ -285,6 +285,19 @@ public:
 
     std::vector<key_type>
     getKeys() const;
+
+    /**
+     * Call `f` with the keys of each partition in turn, without the lock.
+     *
+     * Each partition's keys are copied under the lock while a scan is
+     * counted, so the most keys held at once is one partition's.
+     *
+     * @param f Called as f(std::span<key_type const>) -> bool once per
+     *          partition; returning false ends the walk.
+     */
+    template <class Callback>
+    void
+    visitKeys(Callback&& f) const;
 
     // CachedSLEs functions.
     /**
@@ -480,7 +493,7 @@ private:
 
     // Number of items cached
     int cacheCount_{0};
-    // Number of sweep() and getKeys() calls walking the cache.
+    // Number of sweep() walks and visitKeys() partition copies under way.
     mutable std::atomic<int> scans_{0};
     CacheType cache_;  // Hold strong reference to recent objects
     std::uint64_t hits_{0};
