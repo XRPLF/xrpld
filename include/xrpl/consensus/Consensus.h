@@ -634,6 +634,16 @@ private:
     void
     updateDisputes(NodeIDT const& node, TxSetT const& other);
 
+    /**
+     * With ConsensusParms::observerAdopt, a node that is not proposing takes `txSet` as its
+     * position when at least minConsensusPct percent of the proposers hold it, keeping its close
+     * time, and compares the peer positions again so no dispute is against `txSet`.
+     *
+     * @return whether our position became `txSet`.
+     */
+    bool
+    adoptPeerSet(TxSetT const& txSet);
+
     // Revoke our outstanding proposal, if any, and cease proposing
     // until this round ends.
     void
@@ -972,7 +982,7 @@ Consensus<Adaptor>::peerProposalInternal(
                 JLOG(j_.debug()) << "Don't have tx set for peer";
             }
         }
-        else if (result_)
+        else if (result_ && !adoptPeerSet(ait->second))
         {
             updateDisputes(newPeerProp.nodeID(), ait->second);
         }
@@ -1046,6 +1056,8 @@ Consensus<Adaptor>::gotTxSet(NetClock::time_point const& now, TxSetT const& txSe
         XRPL_ASSERT(
             id != result_->position.position(),
             "xrpl::Consensus::gotTxSet : updated transaction set");
+        if (adoptPeerSet(txSet))
+            return;
         bool any = false;
         for (auto const& [nodeId, peerPos] : currPeerPositions_)
         {
@@ -1629,12 +1641,12 @@ Consensus<Adaptor>::closeLedger(std::unique_ptr<std::stringstream> const& clog)
     if (mode == ConsensusMode::Proposing)
         adaptor_.propose(result_->position);
 
-    // Create disputes with any peer positions we have transactions for
+    // Create disputes with any peer positions we have transactions for, unless we adopt one
     for (auto const& pit : currPeerPositions_)
     {
         auto const& pos = pit.second.proposal().position();
         auto const it = acquired_.find(pos);
-        if (it != acquired_.end())
+        if (it != acquired_.end() && !adoptPeerSet(it->second))
             createDisputes(it->second, clog);
     }
 }
@@ -2243,6 +2255,38 @@ Consensus<Adaptor>::updateDisputes(NodeIDT const& node, TxSetT const& other)
             peerUnchangedCounter_ = 0;
     }
     // NOLINTEND(bugprone-unchecked-optional-access)
+}
+
+template <class Adaptor>
+bool
+Consensus<Adaptor>::adoptPeerSet(TxSetT const& txSet)
+{
+    ConsensusParms const& parms = adaptor_.parms();
+    if (!parms.observerAdopt || !result_ || mode_.get() == ConsensusMode::Proposing ||
+        result_->position.position() == txSet.id())
+        return false;
+
+    auto const holders = static_cast<std::size_t>(std::ranges::count_if(
+        currPeerPositions_,
+        [&txSet](auto const& peer) { return peer.second.proposal().position() == txSet.id(); }));
+    auto const proposers = std::max(prevProposers_, currPeerPositions_.size());
+    if (holders == 0 || holders * 100 < proposers * parms.minConsensusPct)
+        return false;
+
+    JLOG(j_.info()) << "Adopting " << txSet.id() << ", the position of " << holders << " of "
+                    << proposers << " proposers";
+    result_->txns = txSet;
+    result_->position.changePosition(txSet.id(), result_->position.closeTime(), now_);
+    // The disputes compared our previous position, so compare each peer position with this one.
+    result_->disputes.clear();
+    result_->compares.clear();
+    for (auto const& [nodeId, peerPos] : currPeerPositions_)
+    {
+        auto const it = acquired_.find(peerPos.proposal().position());
+        if (it != acquired_.end())
+            updateDisputes(nodeId, it->second);
+    }
+    return true;
 }
 
 template <class Adaptor>

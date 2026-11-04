@@ -355,6 +355,9 @@ public:
     // [consensus] fast_rounds: the consensus timing changes of ConsensusParms::fastRounds
     bool consensusFastRounds = false;
 
+    // [consensus] observer_adopt: ConsensusParms::observerAdopt
+    bool consensusObserverAdopt = false;
+
     // These override the command line client settings
     std::optional<beast::ip::Endpoint> rpcIp;
 

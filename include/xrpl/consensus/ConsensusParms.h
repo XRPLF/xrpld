@@ -28,6 +28,13 @@ struct ConsensusParms
      */
     bool fastRounds = false;
 
+    /**
+     * [consensus] observer_adopt: a node that is not proposing takes as its position a set that at
+     * least minConsensusPct percent of the proposers hold, with no disputes against it. Off, the
+     * node disputes every transaction its own position lacks, as on develop.
+     */
+    bool observerAdopt = false;
+
     //-------------------------------------------------------------------------
     // Validation and proposal durations are relative to NetClock times, so use
     // second resolution

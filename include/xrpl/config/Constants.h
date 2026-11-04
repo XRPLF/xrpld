@@ -150,6 +150,7 @@ struct Keys
     static constexpr auto kMode = "mode";
     static constexpr auto kNormalConsensusIncreasePercent = "normal_consensus_increase_percent";
     static constexpr auto kNudbBlockSize = "nudb_block_size";
+    static constexpr auto kObserverAdopt = "observer_adopt";
     static constexpr auto kOnlineDelete = "online_delete";
     static constexpr auto kOpenFiles = "open_files";
     static constexpr auto kOptions = "options";

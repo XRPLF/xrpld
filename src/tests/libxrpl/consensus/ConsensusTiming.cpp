@@ -4,6 +4,7 @@
 #include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/consensus/ConsensusTypes.h>
 #include <xrpl/consensus/DisputedTx.h>
+#include <xrpl/json/json_value.h>
 
 #include <csf/Peer.h>
 #include <csf/PeerGroup.h>
@@ -1693,6 +1694,219 @@ TEST(ConsensusTimingTest, fast_rounds_on_position_counts_from_relayed_first_seen
     EXPECT_EQ(
         relayedFirstSeen(true),
         (RelayedFirstSeen{.seenBeforeArrival = 400ms, .atArrival = false, .after300ms = true}));
+}
+
+namespace {
+
+// Five validators and an observer that trusts and links to them, after one round that sets every
+// node's previous proposer count. `holders` of the validators get transactions [0, kTxCount) placed
+// straight in their open ledgers, so none relays to the observer, as on a submission node that
+// does not apply what it relays. The observer's heartbeat runs `observerPhase` after theirs.
+struct ObserverNet
+{
+    static constexpr std::uint32_t kTxCount = 200;
+
+    csf::Sim sim;
+    csf::PeerGroup holders;
+    csf::PeerGroup others;
+    csf::PeerGroup validators;
+    csf::PeerGroup observers;
+    csf::Peer& observer;
+
+    ObserverNet(std::size_t holderCount, bool adopt, csf::SimDuration observerPhase)
+        : holders{sim.createGroup(holderCount)}
+        , others{sim.createGroup(5 - holderCount)}
+        , validators{holders + others}
+        , observers{sim.createGroup(1)}
+        , observer{*observers[0]}
+    {
+        using namespace std::chrono_literals;
+        validators.trustAndConnect(validators, 20ms);
+        observers.trust(validators);
+        observers.connect(validators, 20ms);
+        observer.runAsValidator = false;
+        observer.consensusParms.observerAdopt = adopt;
+        observer.timerPhase = observerPhase;
+        sim.run(1);
+        for (csf::Peer* p : holders)
+        {
+            for (std::uint32_t i = 0; i < kTxCount; ++i)
+                p->openTxs.insert(csf::Tx{i});
+        }
+    }
+
+    // The id of the set the holders close on.
+    static csf::TxSet::ID
+    heldSetId()
+    {
+        csf::TxSetType txs;
+        for (std::uint32_t i = 0; i < kTxCount; ++i)
+            txs.insert(csf::Tx{i});
+        return csf::TxSet::calcID(txs);
+    }
+
+    // Starts one more round on every node, as Sim::run does, without stepping the scheduler.
+    void
+    startRound() const
+    {
+        for (csf::Peer* p : validators + observers)
+        {
+            p->targetLedgers = p->completedLedgers + 1;
+            p->start();
+        }
+    }
+};
+
+// The disputes the peer's last accepted round ended with.
+std::int64_t
+lastDisputes(csf::Peer const& p)
+{
+    if (p.consensusLines.empty())
+        return -1;
+    return asInt(parseConsensusLine(p.consensusLines.back()), "disputes");
+}
+
+// The observer's round after all five validators close on the 200 transactions it lacks.
+struct ObserverRound
+{
+    std::int64_t disputes = -1;
+    bool sameLedger = false;
+    std::size_t branches = 0;
+};
+
+ObserverRound
+observerRound(bool adopt, csf::SimDuration observerPhase)
+{
+    ObserverNet net{5, adopt, observerPhase};
+    net.sim.run(1);
+    auto const& lcl = net.validators[0]->lastClosedLedger;
+    return ObserverRound{
+        .disputes = lastDisputes(net.observer),
+        .sameLedger = net.observer.lastClosedLedger.id() == lcl.id() &&
+            lcl.txs().size() == ObserverNet::kTxCount,
+        .branches = net.sim.branches(),
+    };
+}
+
+}  // namespace
+
+// With observer_adopt off the observer disputes every transaction of the validators' set, as on
+// develop.
+TEST(ConsensusTimingTest, observer_adopt_off_disputes_every_transaction)
+{
+    auto const round = observerRound(false, csf::SimDuration{});
+    EXPECT_EQ(round.disputes, ObserverNet::kTxCount);
+    EXPECT_TRUE(round.sameLedger);
+    EXPECT_EQ(round.branches, 1u);
+}
+
+// With observer_adopt on the observer takes the set every proposer holds, with no disputes.
+TEST(ConsensusTimingTest, observer_adopt_on_takes_the_proposers_set)
+{
+    auto const round = observerRound(true, csf::SimDuration{});
+    EXPECT_EQ(round.disputes, 0);
+    EXPECT_TRUE(round.sameLedger);
+    EXPECT_EQ(round.branches, 1u);
+}
+
+// An observer that closes after it acquired the proposers' set takes it at close.
+TEST(ConsensusTimingTest, observer_adopt_on_takes_the_set_acquired_before_close)
+{
+    using namespace std::chrono_literals;
+    auto const round = observerRound(true, 500ms);
+    EXPECT_EQ(round.disputes, 0);
+    EXPECT_TRUE(round.sameLedger);
+    EXPECT_EQ(round.branches, 1u);
+}
+
+// An observer that already holds the positions of all five proposers takes their set as it
+// arrives. The proposals and the set are handed to it directly, the set last.
+TEST(ConsensusTimingTest, observer_adopt_on_takes_a_set_that_arrives_after_its_holders)
+{
+    using namespace std::chrono_literals;
+    csf::Sim sim;
+    csf::PeerGroup const validators = sim.createGroup(5);
+    csf::PeerGroup observers = sim.createGroup(1);
+    csf::Peer& observer = *observers[0];
+    observers.trust(validators);
+    observer.runAsValidator = false;
+    observer.consensusParms.observerAdopt = true;
+    observer.targetLedgers = 1;
+    observer.start();
+
+    csf::TxSetType txs;
+    for (std::uint32_t i = 0; i < ObserverNet::kTxCount; ++i)
+        txs.insert(csf::Tx{i});
+    csf::TxSet const set{txs};
+    for (csf::Peer const* v : validators)
+    {
+        EXPECT_TRUE(observer.handle(
+            csf::Proposal(
+                observer.lastClosedLedger.id(),
+                csf::Proposal::kSeqJoin,
+                set.id(),
+                observer.now(),
+                observer.now(),
+                v->id)));
+    }
+    sim.scheduler.stepFor(100ms);
+    ASSERT_EQ(observer.consensus.phase(), ConsensusPhase::Establish);
+
+    EXPECT_TRUE(observer.handle(set));
+    auto const state = observer.consensus.getJson(false);
+    EXPECT_EQ(state["our_position"]["transaction_hash"].asString(), std::to_string(set.id()));
+    EXPECT_FALSE(state.isMember("disputes"));
+}
+
+// A set three of five proposers hold is short of minConsensusPct, so the observer keeps its own
+// position and disputes, and reaches the set by its votes as the other two do.
+TEST(ConsensusTimingTest, observer_adopt_skips_a_set_three_of_five_hold)
+{
+    using namespace std::chrono_literals;
+    ObserverNet net{3, true, csf::SimDuration{}};
+    auto const setId = ObserverNet::heldSetId();
+    auto const prevLedger = net.observer.lastClosedLedger.id();
+    auto const threeHold = [&] {
+        if (net.observer.consensus.phase() != ConsensusPhase::Establish ||
+            !net.observer.txSets.contains(setId))
+            return false;
+        auto const it = net.observer.peerPositions.find(prevLedger);
+        if (it == net.observer.peerPositions.end())
+            return false;
+        std::set<csf::PeerID> holding;
+        for (auto const& proposal : it->second)
+        {
+            if (proposal.position() == setId)
+                holding.insert(proposal.nodeID());
+        }
+        return holding.size() == 3;
+    };
+
+    net.startRound();
+    auto const deadline = net.sim.scheduler.now() + 10s;
+    net.sim.scheduler.stepWhile([&] { return !threeHold() && net.sim.scheduler.now() < deadline; });
+    ASSERT_TRUE(threeHold());
+    auto const state = net.observer.consensus.getJson(false);
+    EXPECT_NE(state["our_position"]["transaction_hash"].asString(), std::to_string(setId));
+    EXPECT_EQ(state["disputes"].asUInt(), ObserverNet::kTxCount);
+
+    net.sim.scheduler.step();
+    EXPECT_EQ(net.observer.lastClosedLedger.id(), net.holders[0]->lastClosedLedger.id());
+    EXPECT_EQ(net.sim.branches(), 1u);
+}
+
+// A proposing node with observer_adopt on still disputes its way to the set four of its five
+// peers hold, so its round ends with a dispute for each transaction it lacked.
+TEST(ConsensusTimingTest, observer_adopt_never_applies_to_a_proposer)
+{
+    ObserverNet net{4, false, csf::SimDuration{}};
+    csf::Peer& proposer = *net.others[0];
+    proposer.consensusParms.observerAdopt = true;
+    net.sim.run(1);
+    EXPECT_EQ(lastDisputes(proposer), ObserverNet::kTxCount);
+    EXPECT_EQ(proposer.lastClosedLedger.id(), net.holders[0]->lastClosedLedger.id());
+    EXPECT_EQ(proposer.lastClosedLedger.txs().size(), ObserverNet::kTxCount);
+    EXPECT_EQ(net.sim.branches(), 1u);
 }
 
 }  // namespace xrpl::test

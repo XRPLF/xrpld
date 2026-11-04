@@ -133,6 +133,7 @@ RCLConsensus::Adaptor::Adaptor(
 {
     XRPL_ASSERT(valCookie_, "xrpl::RCLConsensus::Adaptor::Adaptor : nonzero cookie");
     parms_.fastRounds = app.config().consensusFastRounds;
+    parms_.observerAdopt = app.config().consensusObserverAdopt;
 
     JLOG(j_.info()) << "Consensus engine started (cookie: " + std::to_string(valCookie_) + ")";
 

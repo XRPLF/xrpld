@@ -1924,6 +1924,35 @@ r.ripple.com:51235
     }
 
     void
+    testConsensusObserverAdopt()
+    {
+        testcase("consensus: observer_adopt");
+
+        auto const observerAdopt = [](std::string const& text) -> std::optional<bool> {
+            try
+            {
+                Config c;
+                c.loadFromString(text);
+                return c.consensusObserverAdopt;
+            }
+            catch (std::exception const&)
+            {
+                return {};
+            }
+        };
+
+        BEAST_EXPECT(observerAdopt("") == false);
+        BEAST_EXPECT(observerAdopt("[consensus]\n") == false);
+        BEAST_EXPECT(observerAdopt("[consensus]\nobserver_adopt=0") == false);
+        BEAST_EXPECT(observerAdopt("[consensus]\nobserver_adopt=1") == true);
+        BEAST_EXPECT(observerAdopt("[consensus]\nfast_rounds=1\nobserver_adopt=1") == true);
+
+        BEAST_EXPECT(!observerAdopt("[consensus]\nobserver_adopt=2"));
+        BEAST_EXPECT(!observerAdopt("[consensus]\nobserver_adopt=-1"));
+        BEAST_EXPECT(!observerAdopt("[consensus]\nobserver_adopt=yes"));
+    }
+
+    void
     testTxRelayMode()
     {
         testcase("tx_relay: mode");
@@ -2056,6 +2085,7 @@ r.ripple.com:51235
         testToFees();
         testParallelApply();
         testConsensusFastRounds();
+        testConsensusObserverAdopt();
         testTxRelayMode();
         testTxRelaySubmit();
         testTxRelayFreeValid();

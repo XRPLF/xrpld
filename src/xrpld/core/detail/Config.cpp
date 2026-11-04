@@ -939,15 +939,19 @@ Config::loadFromString(std::string const& fileContents)
 
     if (exists(Sections::kConsensus))
     {
+        auto const& sec = section(Sections::kConsensus);
         // Signed, so a negative value is rejected instead of wrapping.
-        auto const fastRounds =
-            section(Sections::kConsensus).valueOr<std::int64_t>(Keys::kFastRounds, 0);
-        if (fastRounds != 0 && fastRounds != 1)
-        {
-            Throw<std::runtime_error>(
-                std::format("Invalid {}, fast_rounds must be 0 or 1", Sections::kConsensus));
-        }
-        consensusFastRounds = fastRounds == 1;
+        auto const flag = [&sec](char const* key) {
+            auto const value = sec.valueOr<std::int64_t>(key, 0);
+            if (value != 0 && value != 1)
+            {
+                Throw<std::runtime_error>(
+                    std::format("Invalid {}, {} must be 0 or 1", Sections::kConsensus, key));
+            }
+            return value == 1;
+        };
+        consensusFastRounds = flag(Keys::kFastRounds);
+        consensusObserverAdopt = flag(Keys::kObserverAdopt);
     }
 
     if (exists(Sections::kParallelApply))
