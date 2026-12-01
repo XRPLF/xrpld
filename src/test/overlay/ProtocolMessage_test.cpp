@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -133,16 +134,18 @@ class ProtocolMessage_test : public beast::unit_test::Suite
         if (!ping.SerializeToString(&payload))
             Throw<std::runtime_error>("Cannot serialize the ping message");
 
-        auto deflated = std::vector<std::uint8_t>{};
-        auto const deflatedSize = compression::compress(
-            payload.data(),
-            payload.size(),
-            [&](std::size_t sz) {
-                deflated.resize(sz);
-                return deflated.data();
-            },
-            compression::Algorithm::LZ4);
-        deflated.resize(deflatedSize);
+        auto const input =
+            std::span{reinterpret_cast<std::uint8_t const*>(payload.data()), payload.size()};
+
+        auto const bound = compression::compressBound(compression::Algorithm::LZ4, input.size());
+        if (!bound)
+            Throw<std::runtime_error>("makePingBuffer: no bound");
+
+        auto deflated = std::vector<std::uint8_t>(*bound);
+        auto unused = std::span<std::uint8_t>{deflated};
+        if (!compression::compress(compression::Algorithm::LZ4, input, unused))
+            Throw<std::runtime_error>("makePingBuffer: cannot compress");
+        deflated.resize(deflated.size() - unused.size());
 
         auto const type = static_cast<std::uint16_t>(protocol::mtPING);
         auto buffer = std::vector<std::uint8_t>{};
