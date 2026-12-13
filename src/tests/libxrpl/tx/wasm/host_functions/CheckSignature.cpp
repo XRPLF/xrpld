@@ -31,6 +31,20 @@ struct CheckSignatureWithoutShrincs : testing::Test, WasmLedger
     }
 };
 
+struct CheckSignatureWithoutSphincs : testing::Test, WasmLedger
+{
+    CheckSignatureWithoutSphincs() : WasmLedger(allFeatures() - featureQuantumSphincs)
+    {
+    }
+};
+
+struct CheckSignatureWithoutMLDSA65 : testing::Test, WasmLedger
+{
+    CheckSignatureWithoutMLDSA65() : WasmLedger(allFeatures() - featureQuantumMLDSA65)
+    {
+    }
+};
+
 TEST_F(CheckSignatureImpl, valid_signature)
 {
     auto const kp = generateKeyPair(KeyType::Secp256k1, randomSeed());
@@ -125,6 +139,42 @@ TEST_F(CheckSignatureImpl, shrincs_signature_with_quantum_shrincs)
 TEST_F(CheckSignatureWithoutShrincs, shrincs_key_without_quantum_shrincs)
 {
     auto const msg = signMessage("hello signature", KeyType::Shrincs);
+
+    auto const result = makeHost()->checkSignature(
+        makeSlice(msg.message), makeSlice(msg.signature), makeSlice(msg.publicKey));
+    expectError(result, HostFunctionError::InvalidParams);
+}
+
+TEST_F(CheckSignatureImpl, sphincs_signature_with_quantum_sphincs)
+{
+    auto const msg = signMessage("hello signature", KeyType::Sphincs);
+
+    auto const result = makeHost()->checkSignature(
+        makeSlice(msg.message), makeSlice(msg.signature), makeSlice(msg.publicKey));
+    expectValue(result, std::int32_t{1});
+}
+
+TEST_F(CheckSignatureWithoutSphincs, sphincs_key_without_quantum_sphincs)
+{
+    auto const msg = signMessage("hello signature", KeyType::Sphincs);
+
+    auto const result = makeHost()->checkSignature(
+        makeSlice(msg.message), makeSlice(msg.signature), makeSlice(msg.publicKey));
+    expectError(result, HostFunctionError::InvalidParams);
+}
+
+TEST_F(CheckSignatureImpl, mldsa65_signature_with_quantum_mldsa65)
+{
+    auto const msg = signMessage("hello signature", KeyType::MLDSA65);
+
+    auto const result = makeHost()->checkSignature(
+        makeSlice(msg.message), makeSlice(msg.signature), makeSlice(msg.publicKey));
+    expectValue(result, std::int32_t{1});
+}
+
+TEST_F(CheckSignatureWithoutMLDSA65, mldsa65_key_without_quantum_mldsa65)
+{
+    auto const msg = signMessage("hello signature", KeyType::MLDSA65);
 
     auto const result = makeHost()->checkSignature(
         makeSlice(msg.message), makeSlice(msg.signature), makeSlice(msg.publicKey));
