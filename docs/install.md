@@ -159,6 +159,16 @@ sudo apt -y install xrpld-clang-release-asan # APT removes xrpld itself
 
 A sanitizer build runs slower than `xrpld` and uses more memory.
 
+The binary of a sanitizer package keeps its debug symbols, and the package also installs the
+`llvm` package.
+The sanitizer needs both to name the functions and the source files in a report.
+To save disk space, install `llvm` first without the packages that it recommends:
+
+```bash
+sudo apt -y install --no-install-recommends llvm
+sudo apt -y install xrpld-clang-release-asan
+```
+
 The binary of a sanitizer package has the options and the suppressions that CI runs the tests with
 built in, so the service and a command from a shell both use them.
 With them, the UndefinedBehaviorSanitizer build stops at the first finding that is not suppressed.
@@ -171,6 +181,8 @@ journalctl -u xrpld.service
 ```
 
 See [Sanitizer Configuration for Xrpld](./build/sanitizers.md) for how to read a report.
+To see a report of the installed build, run `xrpld --sanitizer`, which causes one finding on purpose
+and then exits.
 
 To change an option, set the environment variable of the sanitizer:
 `ASAN_OPTIONS`, `LSAN_OPTIONS`, `UBSAN_OPTIONS` or `TSAN_OPTIONS`.
