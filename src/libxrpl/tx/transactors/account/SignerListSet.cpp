@@ -96,7 +96,7 @@ SignerListSet::preflight(PreflightContext const& ctx)
     if (ctx.tx.isFieldPresent(sfCounterpartySignature))
     {
         auto const counterSig = ctx.tx.getFieldObject(sfCounterpartySignature);
-        if (auto const ret = detail::preflightCheckSigningKey(counterSig, ctx.j))
+        if (auto const ret = detail::preflightCheckSigningKey(counterSig, ctx.rules, ctx.j))
             return ret;
         if (auto const ret = detail::preflightCheckCounterpartySigners(ctx.tx, counterSig, ctx.j))
             return ret;
