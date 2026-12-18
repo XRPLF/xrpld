@@ -711,6 +711,7 @@ trancheCoverageBreached(
  */
 [[nodiscard]] Number
 classTotalForWithdrawal(
+    ReadView const& view,
     SLE::ConstRef vault,
     VaultClass const& vaultClass,
     NetClock::time_point now,
