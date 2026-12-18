@@ -4,7 +4,6 @@
 #include <xrpl/basics/contract.h>
 #include <xrpl/beast/utility/Zero.h>
 
-#include <boost/multiprecision/cpp_int.hpp>
 #include <boost/operators.hpp>
 
 #include <cstdint>
@@ -151,29 +150,8 @@ to_string(MPTAmount const& amount)
     return std::to_string(amount.value());
 }
 
-inline MPTAmount
-mulRatio(MPTAmount const& amt, std::uint32_t num, std::uint32_t den, bool roundUp)
-{
-    using namespace boost::multiprecision;
-
-    if (den == 0u)
-        Throw<std::runtime_error>("division by zero");
-
-    int128_t const amt128(amt.value());
-    auto const neg = amt.value() < 0;
-    auto const m = amt128 * num;
-    auto r = m / den;
-    if (m % den)
-    {
-        if (!neg && roundUp)
-            r += 1;
-        if (neg && !roundUp)
-            r -= 1;
-    }
-    if (r > std::numeric_limits<MPTAmount::ValueType>::max())
-        Throw<std::overflow_error>("MPT mulRatio overflow");
-    return MPTAmount(r.convert_to<MPTAmount::ValueType>());
-}
+MPTAmount
+mulRatio(MPTAmount const& amt, std::uint32_t num, std::uint32_t den, bool roundUp);
 
 inline std::optional<MPTAmount>
 tryMulRatio(MPTAmount const& amt, std::uint32_t num, std::uint32_t den, bool roundUp)
