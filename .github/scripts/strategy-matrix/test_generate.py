@@ -93,6 +93,7 @@ WITH_VALIDATOR_KEYS = {"extra_cmake_args": g.VALIDATOR_KEYS_ARG}
 IMAGES = g.LinuxImages(
     build="ghcr.io/xrplf/xrpld/nix-{distro}:tag",
     package="ghcr.io/xrplf/xrpld/packaging-{distro}:tag",
+    install={"deb": ["debian:tag"], "rpm": ["rhel:tag"]},
 )
 
 
@@ -234,32 +235,54 @@ def test_sanitizer_build_packages_as_its_own_variant() -> None:
         "xrpld-clang-release-asan",
         "xrpld-clang-release-tsan",
     ]
-    # The install test reads the sanitizer of a package from this list.
-    assert g.packages_by_type(entries) == {
-        "deb": [
-            {
-                "package_name": "xrpld-clang-release-asan",
-                "sanitizer": "asan",
-                "xrpld_artifact_name": "xrpld-debian-clang-release-amd64-asan",
+    # The install test reads the sanitizer and the artifact of a package from
+    # this matrix.
+    assert g.install_matrix(linux, entries) == [
+        {
+            "package_type": "deb",
+            "package": {
+                "package_name": f"xrpld-{compiler}-release-{sanitizer}",
+                "sanitizer": sanitizer,
+                "xrpld_artifact_name": f"xrpld-debian-{compiler}-release-amd64-{sanitizer}",
             },
-            {
-                "package_name": "xrpld-clang-release-tsan",
-                "sanitizer": "tsan",
-                "xrpld_artifact_name": "xrpld-debian-clang-release-amd64-tsan",
-            },
-            {
-                "package_name": "xrpld-gcc-release-asan",
-                "sanitizer": "asan",
-                "xrpld_artifact_name": "xrpld-debian-gcc-release-amd64-asan",
-            },
-            {
-                "package_name": "xrpld-gcc-release-tsan",
-                "sanitizer": "tsan",
-                "xrpld_artifact_name": "xrpld-debian-gcc-release-amd64-tsan",
-            },
-        ],
-        "rpm": [],
-    }
+            "image": "debian:tag",
+        }
+        for compiler in ("clang", "gcc")
+        for sanitizer in ("asan", "tsan")
+    ]
+
+
+def test_install_matrix_has_each_package_in_every_image_of_its_format() -> None:
+    package = linux_config(package={}, **WITH_VALIDATOR_KEYS)
+    configs = {"debian": [package], "rhel": [package]}
+
+    def installs(install: dict[str, list[str]]) -> list[tuple[object, object]]:
+        linux = g.LinuxFile(
+            image=dataclasses.replace(IMAGES, install=install), configs=configs
+        )
+        entries = g.expand_linux_packaging(linux, g.Event.PUSH)
+        return [
+            (i["package_type"], i["image"]) for i in g.install_matrix(linux, entries)
+        ]
+
+    assert installs({"deb": ["debian:old", "debian:new"], "rpm": ["rhel:tag"]}) == [
+        ("deb", "debian:old"),
+        ("deb", "debian:new"),
+        ("rpm", "rhel:tag"),
+    ]
+    # A format that no image installs would get no install test.
+    for install in ({"deb": ["debian:tag"]}, {"deb": ["debian:tag"], "rpm": []}):
+        try:
+            installs(install)
+        except AssertionError:
+            continue
+        raise AssertionError(f"{install} is accepted.")
+
+
+def test_each_packaged_format_of_linux_json_has_install_images() -> None:
+    # install_matrix() rejects a format that has a package and no image.
+    for event in EVENTS:
+        g.install_matrix(LINUX, packaged(event))
 
 
 def test_package_names_are_unique_per_format() -> None:
@@ -476,10 +499,10 @@ def test_packaging_events_build_what_the_workflow_downloads() -> None:
 
 
 def test_packaging_events_build_a_plain_deb_and_every_format() -> None:
-    # The Docker job copies only the plain xrpld deb into its image context, and
-    # the install-test job of a format fails on an empty package list, so every
-    # event that packages anything packages the plain deb and at least one
-    # package of every format.
+    # The Docker job has no condition and copies only the plain xrpld deb into
+    # its image context, so every event that packages anything packages it.
+    # Such an event also packages every format, so that no format can drop out
+    # of a release without a failure here.
     for event in EVENTS:
         entries = packaged(event)
         if not entries:

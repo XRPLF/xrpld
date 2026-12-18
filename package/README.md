@@ -143,9 +143,8 @@ production package.
 Adding a variant is the flavour in `VARIANTS` in `build_pkg.py`, which is the
 list `--variant` accepts, plus a config in `linux.json` with the CMake arguments
 and a `package` map, which names the variant unless the config has a sanitizer,
-for one format or for both: `generate.py --packaging` emits the package names
-per format, and the `test-install-deb` and `test-install-rpm` jobs install what
-their own format produced.
+for one format or for both: `generate.py --packaging` emits an install matrix,
+and the `test-install` job installs each package in the images of its format.
 
 Operators switch between the flavours as described in
 [`docs/install.md`](../docs/install.md#optional-the-assert-enabled-build).
@@ -161,11 +160,12 @@ Caller workflows (`on-pr.yml`, `on-tag.yml`, `on-trigger.yml`) call
    signing in its packaging image, and uploading `<config>-pkg` alongside
    `<config>-pkg-debug` for the much larger debug symbols, which a sanitizer
    package does not have.
-2. `test-install-deb` and `test-install-rpm` call
+2. `test-install` calls
    [`reusable-package-test-install.yml`](../.github/workflows/reusable-package-test-install.yml)
-   with their format's package names and distro images, installing each package
-   in the container of every distro that format targets and running the binaries
-   there, so one that cannot be installed never reaches Nexus.
+   with the install matrix, installing each package in the container of every
+   distro that its format targets (the `install` images of `linux.json`) and
+   running the binaries there, so one that cannot be installed never reaches
+   Nexus.
 3. `publish` uploads both artifacts, or lists what it would upload.
 4. `docker` builds the [Docker images](#docker-images) from the tested DEB, and
    pushes them when publishing.
