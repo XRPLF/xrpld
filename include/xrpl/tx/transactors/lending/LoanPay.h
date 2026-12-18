@@ -65,6 +65,15 @@ public:
         // For a set-off, the exponent of the last digit of the LoanBroker
         // pseudo-account's holding the payment is paid from.
         std::optional<int> payerExponent = std::nullopt;
+
+        // The Vault accrues interest continuously (VaultContinuousAccrual).
+        bool accrualVault = false;
+
+        // The Loan's accrual rate before the payment, on such a Vault.
+        Number rateBefore;
+
+        // The Loan's interest outstanding before the payment, on such a Vault.
+        Number interestOutstandingBefore;
     };
 
     /**
