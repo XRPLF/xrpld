@@ -42,7 +42,13 @@ PaymentChannelRotate::doApply()
     if (isChannelExpired(ctx_.view(), slep->at(~sfCancelAfter)) ||
         isChannelExpired(ctx_.view(), slep->at(~sfExpiration)))
     {
-        return closeChannel(slep, ctx_.view(), k.key, ctx_.registry.get().getJournal("View"));
+        return closeChannel(
+            slep,
+            ctx_.getApplyViewContext(),
+            k.key,
+            accountID_,
+            preFeeBalance_,
+            ctx_.registry.get().getJournal("View"));
     }
 
     if (ctx_.tx[sfAccount] != slep->at(sfAccount))
