@@ -3,24 +3,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <mutex>
 
 namespace xrpl {
 
 /**
  * @brief A cryptographically secure random number engine that uses the OpenSSL random generator.
  *
- * The engine is thread-safe. OpenSSL with thread support gives each thread its own generator, so
- * the engine serializes the generation of random data with a lock only when OpenSSL has no thread
+ * The engine is thread-safe and has no state of its own. OpenSSL gives each thread its own
+ * generator and locks the generator that all threads share. This requires an OpenSSL with thread
  * support.
  *
  * Meets the requirements of UniformRandomNumberEngine.
  */
 class CsprngEngine
 {
-private:
-    std::mutex mutex_;
-
 public:
     using ResultType = std::uint64_t;
 
@@ -42,11 +38,6 @@ public:
      * @throws std::runtime_error If the poll of the entropy sources fails.
      */
     CsprngEngine();
-
-    /**
-     * @brief Destroy the engine.
-     */
-    ~CsprngEngine();
 
     /**
      * @brief Mix data from std::random_device, and optionally from the caller, into the OpenSSL
