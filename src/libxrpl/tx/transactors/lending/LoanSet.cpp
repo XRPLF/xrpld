@@ -784,8 +784,27 @@ LoanSet::doApply()
         }
     }
 
-    if (auto const ter = requireAuth(view, vaultAsset, brokerOwner, AuthType::StrongAuth))
-        return ter;
+    // Without an origination fee the broker owner's leg of the send below is
+    // zero and moves nothing, so an owner without a trust line or MPToken for
+    // the asset is not checked. An owner that has one must still be
+    // authorized: a revoked authorization rejects every loan, as a freeze does.
+    // Pre-fixLendingProtocolV1_2: the check runs on every loan.
+    bool const fixLending12Enabled = view.rules().enabled(fixLendingProtocolV1_2);
+    auto const brokerOwnerHasHolding = [&] {
+        return vaultAsset.visit(
+            [&](Issue const& issue) {
+                return isXRP(issue) ||
+                    view.exists(keylet::trustLine(brokerOwner, issue.account, issue.currency));
+            },
+            [&](MPTIssue const& issue) {
+                return view.exists(keylet::mptoken(issue.getMptID(), brokerOwner));
+            });
+    };
+    if (originationFee != beast::kZero || !fixLending12Enabled || brokerOwnerHasHolding())
+    {
+        if (auto const ter = requireAuth(view, vaultAsset, brokerOwner, AuthType::StrongAuth))
+            return ter;
+    }
 
     if (auto const ter = accountSendMulti(
             view,
