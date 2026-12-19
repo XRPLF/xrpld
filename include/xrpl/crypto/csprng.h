@@ -8,13 +8,13 @@
 namespace xrpl {
 
 /**
- * A cryptographically secure random number engine
+ * @brief A cryptographically secure random number engine that uses the OpenSSL random generator.
  *
- * The engine is thread-safe (it uses a lock to serialize
- * access) and will, automatically, mix in some randomness
- * from std::random_device.
+ * The engine is thread-safe. OpenSSL with thread support gives each thread its own generator, so
+ * the engine serializes the generation of random data with a lock only when OpenSSL has no thread
+ * support.
  *
- * Meets the requirements of UniformRandomNumberEngine
+ * Meets the requirements of UniformRandomNumberEngine.
  */
 class CsprngEngine
 {
@@ -36,35 +36,65 @@ public:
     CsprngEngine&
     operator=(CsprngEngine&&) = delete;
 
+    /**
+     * @brief Construct the engine and seed the OpenSSL random generator.
+     *
+     * @throws std::runtime_error If the poll of the entropy sources fails.
+     */
     CsprngEngine();
+
+    /**
+     * @brief Destroy the engine.
+     */
     ~CsprngEngine();
 
     /**
-     * Mix entropy into the pool
+     * @brief Mix data from std::random_device, and optionally from the caller, into the OpenSSL
+     * random generator.
+     *
+     * The engine counts none of the data as entropy.
+     *
+     * @param buffer Optional data of the caller to also mix in.
+     * @param count The size of the data of the caller, in bytes.
      */
     void
     mixEntropy(void* buffer = nullptr, std::size_t count = 0);
 
     /**
-     * Generate a random integer
+     * @brief Generate a random integer.
+     *
+     * @return A random integer between min() and max(), inclusive.
+     * @throws std::runtime_error If OpenSSL cannot generate the random data.
      */
     result_type
     operator()();
 
     /**
-     * Fill a buffer with the requested amount of random data
+     * @brief Fill a buffer with the requested amount of random data.
+     *
+     * @param ptr The buffer to fill.
+     * @param count The number of bytes to write to the buffer.
+     * @throws std::runtime_error If OpenSSL cannot generate the random data.
      */
     void
     operator()(void* ptr, std::size_t count);
 
-    /* The smallest possible value that can be returned */
+    /**
+     * @brief Get the smallest value that the engine can return.
+     *
+     * @return The smallest value that the engine can return.
+     */
     static constexpr result_type
     min()
     {
         return std::numeric_limits<result_type>::min();
     }
 
-    /* The largest possible value that can be returned */
+    /**
+     * @brief Get the largest value that the engine can return.
+     *
+     * @return The largest value that the engine can return.
+     */
     static constexpr result_type
     max()
     {
@@ -73,13 +103,12 @@ public:
 };
 
 /**
- * The default cryptographically secure PRNG
+ * @brief Get the default cryptographically secure random number engine.
  *
- * Use this when you need to generate random numbers or
- * data that will be used for encryption or passed into
+ * Use this engine for random numbers or data that are used for encryption or passed into
  * cryptographic routines.
  *
- * This meets the requirements of UniformRandomNumberEngine
+ * @return The engine, which all threads share.
  */
 CsprngEngine&
 cryptoPrng();

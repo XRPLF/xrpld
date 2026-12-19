@@ -2,7 +2,6 @@
 
 #include <xrpl/basics/contract.h>
 
-#include <openssl/opensslv.h>
 #include <openssl/rand.h>
 
 #include <array>
@@ -20,13 +19,8 @@ CsprngEngine::CsprngEngine()
         Throw<std::runtime_error>("CSPRNG: Initial polling failed");
 }
 
-CsprngEngine::~CsprngEngine()
-{
-    // This cleanup function is not needed in newer versions of OpenSSL
-#if (OPENSSL_VERSION_NUMBER < 0x10100000L)
-    RAND_cleanup();
-#endif
-}
+// OpenSSL releases the state of its random generator by itself.
+CsprngEngine::~CsprngEngine() = default;
 
 void
 CsprngEngine::mixEntropy(void* buffer, std::size_t count)
@@ -56,10 +50,10 @@ CsprngEngine::mixEntropy(void* buffer, std::size_t count)
 void
 CsprngEngine::operator()(void* ptr, std::size_t count)
 {
-    // RAND_bytes is thread-safe on OpenSSL 1.1.0 and later when compiled
-    // with thread support, so we don't need to grab a mutex.
-    // https://mta.openssl.org/pipermail/openssl-users/2020-November/013146.html
-#if (OPENSSL_VERSION_NUMBER < 0x10100000L) || !defined(OPENSSL_THREADS)
+    // RAND_bytes is thread-safe when OpenSSL has thread support, because
+    // each thread then has its own generator. The lock is necessary only
+    // without that support.
+#ifndef OPENSSL_THREADS
     std::scoped_lock lock(mutex_);
 #endif
 
