@@ -158,6 +158,11 @@ private:
         StreamType&& stream,
         EndpointType remoteAddress);
 
+    /**
+     * @brief Accept connections until the acceptor closes. Give each one to a peer or a detector.
+     *
+     * @param yield The context of the coroutine that runs the accept loop.
+     */
     void
     doAccept(YieldContext yield);
 };
@@ -398,7 +403,7 @@ Door<Handler>::doAccept(boost::asio::yield_context doYield)
         }
         else if (ssl_ || plain_)
         {
-            create(ssl_, boost::asio::null_buffers{}, std::move(stream), remoteAddress);
+            create(ssl_, boost::asio::const_buffer{}, std::move(stream), remoteAddress);
         }
     }
 }
