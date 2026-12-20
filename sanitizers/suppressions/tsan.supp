@@ -1,12 +1,10 @@
 # The idea is to empty this file gradually by fixing the underlying issues and removing suppressions.
 
-# Data races with a Boost.Asio function in the stack. The entry is wide: it
-# matches in most test suites with each compiler, so it can hide a race in the
-# code that Boost.Asio calls. It needs an analysis that makes it narrow.
-race:boost::asio
-
-# Suppress tsan related issues in xrpld code.
-race:src/libxrpl/beast/utility/beast_Journal.cpp
+# A false positive. Boost.Asio releases a reference to the shared state of an
+# executor with a release decrement and an acquire fence, and ThreadSanitizer
+# does not model the fence. The thread that deletes the state thus seems to
+# race with the threads that released their reference before.
+race:boost::asio::executor::destroy
 
 # Lock order inversions that the tests report. Each entry names a function in
 # the stack of the second lock of the pair, and each needs a fix in the code.
@@ -39,3 +37,18 @@ race:xrpl::LedgerMaster::getValidatedLedgerAge
 
 # TimeoutCounter::failed_, which isFailed() reads without mtx_.
 race:xrpl::InboundLedger::isFailed
+
+# Journal::Sink::thresh_, which Logs::threshold() writes while other threads
+# read it to log. The LedgerReplay suites change the threshold of a running
+# application.
+race:beast::Journal::Sink::threshold
+
+# LedgerHeader::validated, which Ledger::setValidated() writes on a ledger
+# that other threads can read. The AccountLines suite copies the header of the
+# closed ledger while the AdvanceLedger job sets the flag.
+race:xrpl::Ledger::setValidated
+
+# Test code. WSClientImpl::invoke() writes to the WebSocket stream on the
+# thread of the caller while the read loop uses the stream on its own thread.
+# The RPCOverload suite reports it when the server closes the connection.
+race:xrpl::test::WSClientImpl::invoke
