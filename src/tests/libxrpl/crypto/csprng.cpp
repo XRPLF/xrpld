@@ -108,7 +108,7 @@ TEST(Csprng, concurrent_use)
     std::vector<Buffer> all;
     all.reserve(kThreads * kCallsPerThread);
     for (auto const& out : results)
-        all.insert(all.end(), out.begin(), out.end());
+        all.append_range(out);
     ASSERT_EQ(all.size(), kThreads * kCallsPerThread);
 
     // No thread got an empty buffer or a buffer that another call also got.
