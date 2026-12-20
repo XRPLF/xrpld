@@ -2,13 +2,17 @@
 
 #include <xrpl/basics/Number.h>
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/beast/hash/uhash.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/ledger/helpers/VaultHelpers.h>
+#include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Asset.h>
+#include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Issue.h>
 #include <xrpl/protocol/MPTIssue.h>
 #include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STAmount.h>
 #include <xrpl/protocol/STIssue.h>
@@ -26,12 +30,15 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace xrpl {
 
-// True unit test of clampToAssetsTotalScale. The function under test reads
-// only fields from the vault SLE and never touches a ledger view or Rules, so
+// True unit tests of the vault helpers. The functions under test read only
+// the SLEs and Rules they are given and never touch a ledger view, so
 // a bare in-memory ltVAULT SLE is enough; there is no jtx::Env and no
 // transaction submitted anywhere in this file.
 //
@@ -42,7 +49,7 @@ namespace xrpl {
 //   thread_local std::reference_wrapper<MantissaRange const> Number::kRange =
 //       MantissaRange::Access::mantissaRange(MantissaRange::MantissaScale::Large330);
 //
-// Unlike transaction processing, this test never constructs a ledger Rules
+// Unlike transaction processing, this test never sets the transaction Rules
 // object, so STAmount::operator=(Number const&) always takes its
 // !getCurrentTransactionRules() branch and calls fromNumber, independent
 // of amendment state. testProbeLarge330Regime() below asserts directly on a
@@ -584,6 +591,83 @@ private:
         runCases(iou, cases, fixedScale, /* viaClampVaultOutflow */ true);
     }
 
+    // Without fixLendingProtocolV1_2, share-to-asset conversions round to nearest
+    // and asset-to-share ones, truncated as here, round down a rounded quotient.
+    // With it, shares and the withdraw payout round down and the deposit charge
+    // up, and share-to-asset results on a FixedPrecision vault, which can exist
+    // without the fix under LendingProtocolV1_3, land on its Scale.
+    void
+    testShareConversions(Asset const& mpt, Asset const& iou)
+    {
+        testcase("Share conversions with and without fixLendingProtocolV1_2");
+
+        // Rules keeps a reference to its presets.
+        std::unordered_set<UInt256, beast::Uhash<>> const noPresets;
+        std::unordered_set<UInt256, beast::Uhash<>> const fixPresets{fixLendingProtocolV1_2};
+        MPTID const shareMPT = makeMptID(2, AccountID{});
+        Asset const shares{MPTIssue{shareMPT}};
+
+        // {AssetsTotal, shares outstanding, LossUnrealized, amount, without fix, with fix}
+        using Row = std::tuple<Number, std::uint64_t, Number, Number, Number, Number>;
+        // Converts each row's amount of `from` on a vault of `asset`, without and
+        // with the fix. The IOU vault is FixedPrecision at Scale 6, the MPT one Legacy.
+        auto const check = [&](Asset const& asset,
+                               auto convert,
+                               Asset const& from,
+                               std::vector<Row> const& rows,
+                               auto... options) {
+            std::optional<std::uint8_t> const scale =
+                asset == iou ? std::optional<std::uint8_t>{6} : std::nullopt;
+            for (auto const& [total, outstanding, loss, value, unfixed, fixed] : rows)
+            {
+                auto const vault = makeVault(asset, total, scale);
+                vault->at(sfShareMPTID) = shareMPT;
+                // The loss sits in deployed assets.
+                vault->at(sfAssetsAvailable) = total - loss;
+                vault->at(sfAssetsDeployed) = loss;
+                vault->at(sfLossUnrealized) = loss;
+                auto const issuance = std::make_shared<SLE>(keylet::mptokenIssuance(shareMPT));
+                issuance->at(sfOutstandingAmount) = outstanding;
+                for (bool const fix : {false, true})
+                {
+                    Rules const rules{fix ? fixPresets : noPresets};
+                    auto const result =
+                        convert(vault, issuance, STAmount{from, value}, rules, options...);
+                    STAmount const want{from == asset ? shares : asset, fix ? fixed : unfixed};
+                    BEAST_EXPECTS(
+                        result && *result == want, (fix ? "fix: " : "no fix: ") + want.getText());
+                }
+            }
+        };
+
+        auto const counted = WaiveUnrealizedLoss::No;
+        auto const waived = WaiveUnrealizedLoss::Yes;
+        auto const truncate = TruncateShares::Yes;
+        // 10 * (2e18 + 1) / 11 = 1'818'181'818'181'818'182.73, past Number's 19 digits.
+        Number const bigNearest{1'818'181'818'181'818'183};
+        Row const big{11, 2'000'000'000'000'000'001, 0, 10, bigNearest, bigNearest - 1};
+
+        // One share of 3 is worth 33.33, so 33 dilutes the holders; 2 of 4 are exactly 50.
+        check(mpt, sharesToAssetsDeposit, shares, {{100, 3, 0, 1, 33, 34}, {100, 4, 0, 2, 50, 50}});
+        // 50 assets buy 1.5 shares.
+        check(mpt, assetsToSharesDeposit, mpt, {{100, 3, 0, 50, 1, 1}, big});
+        // 4 of 30 shares are worth 0.93.
+        check(mpt, sharesToAssetsWithdraw, shares, {{7, 30, 0, 4, 1, 0}}, counted);
+        // After the loss, 2 of 3 shares are worth 60.67.
+        check(mpt, sharesToAssetsWithdraw, shares, {{100, 3, 9, 2, 61, 60}}, counted);
+        // With the loss waived, 2 of 3 shares are worth 66.67.
+        check(mpt, sharesToAssetsWithdraw, shares, {{100, 3, 9, 2, 67, 66}}, waived);
+        // 64 assets are 2.11 shares after the loss, and 1.92 with the loss waived.
+        check(mpt, assetsToSharesWithdraw, mpt, {{100, 3, 9, 64, 2, 2}, big}, truncate, counted);
+        check(mpt, assetsToSharesWithdraw, mpt, {{100, 3, 9, 64, 1, 1}}, truncate, waived);
+
+        // At Scale 6 the fix rounds to 10^-6, not to 16 significant digits.
+        Row const charge{100, 3, 0, 1, Number{3'333'333'333'333'333, -14}, Number{33'333'334, -6}};
+        Row const payout{100, 3, 9, 2, Number{6'066'666'666'666'667, -14}, Number{60'666'666, -6}};
+        check(iou, sharesToAssetsDeposit, shares, {charge});
+        check(iou, sharesToAssetsWithdraw, shares, {payout}, counted);
+    }
+
 public:
     void
     run() override
@@ -600,6 +684,8 @@ public:
         testIntegralAssets(mpt, xrp);
         testFixedPrecisionCredit(iou);
         testFixedPrecisionDebit(iou);
+
+        testShareConversions(mpt, iou);
     }
 };
 
