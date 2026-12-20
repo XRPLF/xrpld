@@ -389,6 +389,8 @@ jobs:
           # reach the OOM killer (exit 137) or lose contact with the runner.
           [ "${TSAN_ENABLED}" = "true" ] && BUILD_NPROC=4
 
+          echo "Peak memory before the embedded tests: $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo unknown) bytes"
+
           # The resolver/preload workaround is only correct for the ASan build:
           # a regular build doesn't hit the __dn_expand interceptor bug, and must
           # NOT have libasan injected. So only preload when xrpld is ASan-built.
@@ -407,6 +409,14 @@ jobs:
           fi
 
           LD_PRELOAD="$PRELOAD" ./xrpld --unittest --unittest-jobs "${BUILD_NPROC}" 2>&1 | "${GITHUB_WORKSPACE}/.github/scripts/limit-sanitizer-reports.sh" "${GITHUB_WORKSPACE}/${EMBEDDED_TESTS_LOG}" "${SANITIZER_REPORT_LIMIT}"
+
+      # The peak of the job and the state of the runner show if the test job
+      # count has room.
+      - name: Show the memory use (Linux)
+        if: ${{ !cancelled() && !inputs.build_only && runner.os == 'Linux' }}
+        run: |
+          echo "Peak memory of the job: $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo unknown) bytes"
+          grep -E 'MemTotal|MemAvailable' /proc/meminfo
 
       # A test process that continues after a finding can exit with status 0, so
       # the reports in the logs decide. A report fails the job.
