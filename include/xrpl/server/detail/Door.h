@@ -159,7 +159,11 @@ private:
         EndpointType remoteAddress);
 
     /**
-     * @brief Accept connections until the acceptor closes. Give each one to a peer or a detector.
+     * @brief Run the accept loop of the port until the acceptor closes.
+     *
+     * A port that serves both TLS and plain connections cannot know the protocol of a new
+     * connection, so the loop gives the connection to a Detector, which reads the first bytes.
+     * A port with one protocol creates the peer directly.
      *
      * @param yield The context of the coroutine that runs the accept loop.
      */
