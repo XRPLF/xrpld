@@ -66,16 +66,15 @@ TEST(Csprng, zero_count_keeps_buffer)
 
 TEST(Csprng, mix_entropy)
 {
-    auto& engine = cryptoPrng();
-    EXPECT_NO_THROW(engine.mixEntropy());
+    EXPECT_NO_THROW(CsprngEngine::mixEntropy());
 
     Buffer extra{};
     extra.fill(0x5A);
-    EXPECT_NO_THROW(engine.mixEntropy(extra.data(), extra.size()));
+    EXPECT_NO_THROW(CsprngEngine::mixEntropy(extra.data(), extra.size()));
 
     // The caller data is ignored without a size or without a buffer.
-    EXPECT_NO_THROW(engine.mixEntropy(extra.data(), 0));
-    EXPECT_NO_THROW(engine.mixEntropy(nullptr, extra.size()));
+    EXPECT_NO_THROW(CsprngEngine::mixEntropy(extra.data(), 0));
+    EXPECT_NO_THROW(CsprngEngine::mixEntropy(nullptr, extra.size()));
 
     EXPECT_NE(randomBuffer(), Buffer{});
     EXPECT_NE(randomBuffer(), randomBuffer());
