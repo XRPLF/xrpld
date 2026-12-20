@@ -48,7 +48,7 @@ public:
      * @param buffer Optional data of the caller to also mix in.
      * @param count The size of the data of the caller, in bytes.
      */
-    void
+    static void
     mixEntropy(void* buffer = nullptr, std::size_t count = 0);
 
     /**

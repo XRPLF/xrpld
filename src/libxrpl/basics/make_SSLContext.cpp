@@ -341,10 +341,9 @@ getContext(std::string cipherList)
 
     c->use_tmp_dh({std::addressof(detail::kDefaultDh), sizeof(kDefaultDh)});
 
-    // Disable all renegotiation support in TLS v1.2. This can help prevent
-    // exploitation of the bug described in CVE-2021-3499 (for details see
-    // https://www.openssl.org/news/secadv/20210325.txt) when linking
-    // against OpenSSL versions prior to 1.1.1k.
+    // Disable all renegotiation support in TLS v1.2, as a defense against
+    // vulnerabilities in the renegotiation code of OpenSSL (for an example see
+    // https://www.openssl.org/news/secadv/20210325.txt).
     SSL_CTX_set_options(c->native_handle(), SSL_OP_NO_RENEGOTIATION);
 
     return c;

@@ -24,9 +24,7 @@ CsprngEngine::CsprngEngine()
         Throw<std::runtime_error>("CSPRNG: Initial polling failed");
 }
 
-// The function stays a member, so that each caller constructs the engine first.
 void
-// NOLINTNEXTLINE(readability-convert-member-functions-to-static)
 CsprngEngine::mixEntropy(void* buffer, std::size_t count)
 {
     std::array<std::random_device::result_type, 128> entropy{};
