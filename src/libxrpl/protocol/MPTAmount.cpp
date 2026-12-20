@@ -5,6 +5,10 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Rules.h>
 
+#include <boost/multiprecision/cpp_int.hpp>
+
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 namespace xrpl {
@@ -65,6 +69,33 @@ MPTAmount
 MPTAmount::minPositiveAmount()
 {
     return MPTAmount{1};
+}
+
+MPTAmount
+mulRatio(MPTAmount const& amt, std::uint32_t num, std::uint32_t den, bool roundUp)
+{
+    using namespace boost::multiprecision;
+
+    if (den == 0u)
+        Throw<std::runtime_error>("division by zero");
+
+    int128_t const amt128(amt.value());
+    auto const neg = amt.value() < 0;
+    auto const m = amt128 * num;
+    auto r = m / den;
+    if (m % den)
+    {
+        if (!neg && roundUp)
+            r += 1;
+        if (neg && !roundUp)
+            r -= 1;
+    }
+    if (r > std::numeric_limits<MPTAmount::ValueType>::max())
+        Throw<std::overflow_error>("MPT mulRatio overflow");
+    if (r < std::numeric_limits<MPTAmount::ValueType>::min() &&
+        isFeatureEnabled(fixCleanup3_6_0, /*resultIfNoRules*/ true))
+        Throw<std::overflow_error>("MPT mulRatio underflow");
+    return MPTAmount(r.convert_to<MPTAmount::ValueType>());
 }
 
 }  // namespace xrpl
