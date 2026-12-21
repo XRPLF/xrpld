@@ -61,6 +61,9 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for what lives where.
   and the Antithesis SDK for `voidstar`, vendored in `external/`.
 - Clang applies warning flags in order, with the last one winning,
   so every `-Wno-*` must come after the flag that enables that warning.
+- Turn warnings into errors with `CMAKE_COMPILE_WARNING_AS_ERROR` and `CMAKE_LINK_WARNING_AS_ERROR`,
+  not with `-Werror`, `-WX` or `--fatal-warnings`,
+  so that `cmake --compile-no-warning-as-error` and `--link-no-warning-as-error` can override them.
 - Quote paths.
 - Pass `VERBATIM` to every custom command and custom target that runs a command.
 - Pass `CONFIGURE_DEPENDS` to `file(GLOB...)` calls that collect source files.
