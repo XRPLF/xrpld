@@ -730,4 +730,13 @@ operator ResultType() noexcept
     return finishDigest<ResultType>(ctx_);
 }
 
+RipeshaHasher::
+operator ResultType() noexcept
+{
+    auto const d0 = Sha256Hasher::ResultType(h_);
+    Ripemd160Hasher rh;
+    rh(d0.data(), d0.size());
+    return Ripemd160Hasher::ResultType(rh);
+}
+
 }  // namespace xrpl
