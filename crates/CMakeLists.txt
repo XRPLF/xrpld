@@ -41,7 +41,7 @@ if(is_macos)
 endif()
 
 function(xrpl_add_crate name)
-    cmake_parse_arguments(ARG "" "CRATE" "FILES" ${ARGN})
+    cmake_parse_arguments(PARSE_ARGV 1 ARG "" "CRATE" "FILES")
     # `cc` picks its runtime flag from `crt-static` alone,
     # so it compiles a crate's C++ with `-MT`.
     # Debug needs `-MTd`,

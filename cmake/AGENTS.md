@@ -30,6 +30,7 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for what lives where.
   and its internal targets with `xrpl.` (for example `xrpl.libxrpl.basics`).
   Targets that people build by name, such as `xrpld`, `xrpl_tests`, `docs` or `coverage`, keep plain names.
 - Use `snake_case` for local variables and options.
+- Parse a function's keyword arguments with `cmake_parse_arguments(PARSE_ARGV ...)`.
 - Add a stub for every new function to [`.gersemi/definitions.cmake`](../.gersemi/definitions.cmake),
   so that `gersemi` formats its calls.
 
