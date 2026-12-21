@@ -1,3 +1,5 @@
+#include <tests/libxrpl/helpers/TestNodeFamily.h>
+
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
@@ -17,7 +19,6 @@
 #include <xrpl/shamap/SHAMapTreeNode.h>
 
 #include <gtest/gtest.h>
-#include <shamap/common.h>
 
 #include <array>
 #include <cstdint>
