@@ -304,9 +304,10 @@ upstream repository, and `on-tag.yml` for tags in any `XRPLF` repository, both
 authenticating with the `NEXUS_REMOTE_USERNAME` / `NEXUS_REMOTE_PASSWORD`
 secrets already used for the Conan remote; `on-pr.yml` never publishes.
 
-The packaging matrix says which packages the event of a run publishes
-(`publishes()` in `generate.py`), and the job is a dry run for the others. The
-nightly run publishes only what no push builds, which is the TSan package.
+The `generate-matrix` job passes `publish` to `generate.py`, and the packaging
+matrix says which packages the run publishes (`publishes()`). The job is a dry
+run for the others. The nightly run publishes only what no push builds, which is
+the TSan package.
 
 Nexus owns the repository metadata; nothing here indexes anything. Worth knowing:
 
@@ -339,8 +340,9 @@ build their packages elsewhere.
 The `docker` job installs the tested `xrpld` DEB on `ubuntu:26.04` using
 [`images/xrpld/Dockerfile`](images/xrpld/Dockerfile), once per target, and
 checks that the server starts in each image. A tag's images are tagged with the
-tag name, a develop image as `develop`. With `publish: true` on a push or a
-tag, since the nightly run publishes no image:
+tag name, a develop image as `develop`. When the run publishes the plain DEB
+package (`pushes_images()` in `generate.py`), which a push and a tag do and the
+nightly run does not:
 
 - `xrpld` is pushed to `xrplf/xrpld` on Docker Hub using the `DOCKERHUB_TOKEN`
   secret, an organization access token for `xrplf`. Builds of a non-public

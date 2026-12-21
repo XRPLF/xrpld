@@ -55,22 +55,25 @@ def build_names(event: g.Event) -> list[str]:
     return [e.config_name for e in entries]
 
 
-def packaged(event: g.Event) -> list[g.PackagingEntry]:
+def packaged(event: g.Event, *, publish: bool = True) -> list[g.PackagingEntry]:
     """Generate the packaging matrix of linux.json for an event.
 
     @param event The event.
+    @param publish Whether the calling workflow lets the run publish.
     @return The entries of the matrix.
     """
-    return g.expand_linux_packaging(LINUX, event)
+    return g.expand_linux_packaging(LINUX, event, publish=publish)
 
 
-def published(event: g.Event) -> set[str]:
-    """Name the packages of linux.json that an event can publish.
+def published(event: g.Event, *, publish: bool = True) -> set[str]:
+    """Name the packages of linux.json that a run of an event publishes.
 
     @param event The event.
+    @param publish Whether the calling workflow lets the run publish.
     @return The names of the packages.
     """
-    return {e.package_name for e in packaged(event) if e.publish}
+    entries = packaged(event, publish=publish)
+    return {e.package_name for e in entries if e.publish}
 
 
 def linux_config(**overrides: Any) -> g.LinuxConfig:
@@ -165,7 +168,7 @@ def packaging(configs: dict[str, list[g.LinuxConfig]]) -> list[g.PackagingEntry]
     """
     try:
         linux = g.LinuxFile(image=IMAGES, configs=configs)
-        return g.expand_linux_packaging(linux, g.Event.PUSH)
+        return g.expand_linux_packaging(linux, g.Event.PUSH, publish=True)
     except AssertionError:
         return None
 
@@ -221,7 +224,8 @@ def test_sanitizer_build_packages_as_its_own_variant() -> None:
         image=IMAGES,
         configs={"debian": [linux_config(package={}, **sanitized)]},
     )
-    assert [e.package_name for e in g.expand_linux_packaging(linux, g.Event.TAG)] == [
+    entries = g.expand_linux_packaging(linux, g.Event.TAG, publish=True)
+    assert [e.package_name for e in entries] == [
         "xrpld-gcc-release-asan",
         "xrpld-gcc-release-tsan",
         "xrpld-clang-release-asan",
@@ -330,6 +334,18 @@ def test_each_package_is_published_by_a_push_or_by_the_nightly_run() -> None:
         assert names(event) <= names(g.Event.SCHEDULE), event
         if event not in (g.Event.PUSH, g.Event.TAG, g.Event.SCHEDULE):
             assert not published(event), event
+
+
+def test_nothing_is_published_unless_the_workflow_lets_the_run_publish() -> None:
+    for event in EVENTS:
+        assert not published(event, publish=False), event
+        assert not g.pushes_images(packaged(event, publish=False)), event
+
+
+def test_only_a_push_and_a_tag_push_the_images() -> None:
+    for event in EVENTS:
+        pushes = g.pushes_images(packaged(event))
+        assert pushes == (event in (g.Event.PUSH, g.Event.TAG)), event
 
 
 def test_tag_builds_only_what_it_publishes() -> None:

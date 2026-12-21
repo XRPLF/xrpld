@@ -154,7 +154,7 @@ The name of a package starts with `xrpld-gcc-release` or `xrpld-clang-release`, 
 Each installs the same files as `xrpld` and replaces it, in the same way as `xrpld-assert`:
 
 ```bash
-sudo apt -y install xrpld-clang-release-asan # APT removes xrpld itself
+sudo apt -y install xrpld-clang-release-asan
 ```
 
 A sanitizer build runs slower than `xrpld` and uses more memory.

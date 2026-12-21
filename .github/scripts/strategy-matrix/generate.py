@@ -400,26 +400,45 @@ def expand_linux_matrix(linux: LinuxFile, event: Event) -> list[MatrixEntry]:
     return entries
 
 
-def publishes(cfg: LinuxConfig, event: Event) -> bool:
-    """Tell whether 'event' can publish the package of a packaged config.
+def publishes(cfg: LinuxConfig, event: Event, *, publish: bool) -> bool:
+    """Tell whether a run publishes the package of a packaged config.
 
-    A push and a tag can publish each package that they build. The nightly run
-    builds every package, but can publish only those that no push builds, so
+    A push and a tag publish each package that they build. The nightly run
+    builds every package, but publishes only those that no push builds, so
     that it does not publish a package again that a push published already.
     For every other event the publish job is a dry run.
 
-    The calling workflow decides if the run publishes at all.
-
     @param cfg The packaged config.
     @param event The event that the packaging matrix is generated for.
-    @return True if the publish job of this run can upload the package.
+    @param publish Whether the calling workflow lets the run publish.
+    @return True if the publish job of this run uploads the package.
     """
+    if not publish:
+        return False
     if event == Event.SCHEDULE:
         return Event.PUSH not in cfg.events
     return event in (Event.PUSH, Event.TAG)
 
 
-def expand_linux_packaging(linux: LinuxFile, event: Event) -> list[PackagingEntry]:
+def pushes_images(entries: list[PackagingEntry]) -> bool:
+    """Tell whether a run pushes the Docker images.
+
+    The images are built from the plain DEB package, so a run pushes them when
+    it publishes that package.
+
+    @param entries The packaging matrix of the run.
+    @return True if the Docker job of this run pushes its images.
+    """
+    return any(
+        e.publish
+        for e in entries
+        if e.package_type == PACKAGE_TYPES["debian"] and not e.package_variant
+    )
+
+
+def expand_linux_packaging(
+    linux: LinuxFile, event: Event, *, publish: bool
+) -> list[PackagingEntry]:
     """Generate the packaging matrix from the configs that carry a 'package' map
     and list 'event'.
 
@@ -436,6 +455,7 @@ def expand_linux_packaging(linux: LinuxFile, event: Event) -> list[PackagingEntr
 
     @param linux The parsed linux.json.
     @param event The event to generate the packaging matrix for.
+    @param publish Whether the calling workflow lets the run publish.
     @return One entry per package that 'event' builds.
     """
     entries = []
@@ -466,7 +486,7 @@ def expand_linux_packaging(linux: LinuxFile, event: Event) -> list[PackagingEntr
                     package_type=PACKAGE_TYPES[distro],
                     package_variant=variant,
                     package_name=f"{BASE_NAME}-{variant}" if variant else BASE_NAME,
-                    publish=publishes(cfg, event),
+                    publish=publishes(cfg, event, publish=publish),
                 )
                 key = (entry.package_type, entry.package_name)
                 assert key not in built_by, (
@@ -585,6 +605,13 @@ if __name__ == "__main__":
         choices=list(RefType),
         required=True,
     )
+    parser.add_argument(
+        "--publish",
+        help="Whether the calling workflow lets the run publish. "
+        "Only the packaging matrix reads it.",
+        choices=("true", "false"),
+        default="false",
+    )
     args = parser.parse_args()
 
     labels = json.loads(args.labels) if args.labels else []
@@ -592,7 +619,10 @@ if __name__ == "__main__":
 
     entries: list[MatrixEntry] | list[PackagingEntry]
     if args.packaging:
-        entries = expand_linux_packaging(LinuxFile.load(config_file(LINUX)), event)
+        publish = args.publish == "true"
+        entries = expand_linux_packaging(
+            LinuxFile.load(config_file(LINUX)), event, publish=publish
+        )
         # One list per format, so each install-test job installs the packages its
         # own format produced.
         for package_type, names in package_names_by_type(entries).items():
@@ -601,6 +631,7 @@ if __name__ == "__main__":
         # job whose strategy matrix has no entries, so the package job reads this
         # count and skips on zero.
         print(f"count={len(entries)}")
+        print(f"push_images={json.dumps(pushes_images(entries))}")
     else:
         matrix: list[MatrixEntry] = []
         configs: list[tuple[str, LinuxConfig | PlatformConfig]] = []
