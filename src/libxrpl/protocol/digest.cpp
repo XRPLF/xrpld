@@ -1,8 +1,5 @@
 #include <xrpl/protocol/digest.h>
 
-// The low-level digest functions are deprecated, but the EVP replacements are slower for the
-// small inputs hashed here. This define must come before the first OpenSSL header.
-#define OPENSSL_SUPPRESS_DEPRECATED
 #include <openssl/ripemd.h>
 #include <openssl/sha.h>
 
