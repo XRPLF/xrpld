@@ -65,6 +65,9 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for what lives where.
   not with `-Werror`, `-WX` or `--fatal-warnings`,
   so that `cmake --compile-no-warning-as-error` and `--link-no-warning-as-error` can override them.
 - Pass linker flags with the `LINKER:` prefix, not `-Wl,`.
+- Let `install()` pick the destinations from `GNUInstallDirs`:
+  leave out `DESTINATION` for targets,
+  and use `TYPE` for files and directories that go directly into one of those directories.
 - Quote paths.
 - Pass `VERBATIM` to every custom command and custom target that runs a command.
 - Pass `CONFIGURE_DEPENDS` to `file(GLOB...)` calls that collect source files.
