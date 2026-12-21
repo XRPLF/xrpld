@@ -119,4 +119,4 @@ if(BUILD_SHARED_LIBS)
     )
 endif()
 
-gtest_discover_tests(xrpl_tests DISCOVERY_TIMEOUT 60)
+gtest_discover_tests(xrpl_tests DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 60)

@@ -64,9 +64,8 @@ using EvpMdCtxPtr = std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter>;
  * The state is inside the object, so the hasher needs no heap and a copy continues the same
  * message.
  */
-struct Ripemd160Hasher
+class Ripemd160Hasher
 {
-private:
     static constexpr std::size_t kBlockSize = 64;
 
     // The initial value of the algorithm.
@@ -132,9 +131,8 @@ enum class SecureHashing : bool { No = false, Yes };
  *       other OpenSSL failure stops the process with logicError, with the OpenSSL error text in
  *       the message. The hasher never returns a wrong digest.
  */
-struct Sha512Hasher
+class Sha512Hasher
 {
-private:
     detail::EvpMdCtxPtr ctx_;
 
 public:
@@ -195,9 +193,8 @@ public:
  *       other OpenSSL failure stops the process with logicError, with the OpenSSL error text in
  *       the message. The hasher never returns a wrong digest.
  */
-struct Sha256Hasher
+class Sha256Hasher
 {
-private:
     detail::EvpMdCtxPtr ctx_;
 
 public:
@@ -249,9 +246,8 @@ public:
  *
  * Meets the requirements of Hasher (in hash_append)
  */
-struct RipeshaHasher
+class RipeshaHasher
 {
-private:
     Sha256Hasher h_;
 
 public:
@@ -277,13 +273,7 @@ public:
      * @return The RIPEMD-160 digest of the SHA-256 digest of all bytes appended so far.
      */
     explicit
-    operator ResultType() noexcept
-    {
-        auto const d0 = Sha256Hasher::ResultType(h_);
-        Ripemd160Hasher rh;
-        rh(d0.data(), d0.size());
-        return Ripemd160Hasher::ResultType(rh);
-    }
+    operator ResultType() noexcept;
 };
 
 //------------------------------------------------------------------------------
@@ -301,9 +291,8 @@ namespace detail {
  *         digest.
  */
 template <bool Secure>
-struct BasicSha512HalfHasher
+class BasicSha512HalfHasher
 {
-private:
     Sha512Hasher h_{Secure ? SecureHashing::Yes : SecureHashing::No};
 
 public:
