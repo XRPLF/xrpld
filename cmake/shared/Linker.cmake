@@ -44,10 +44,10 @@ if((is_ci OR is_nix_compiler) AND (is_macos OR is_linux))
 elseif(is_macos)
     check_linker_flag(
         CXX
-        -Wl,-deployment_target_mismatches,suppress
+        LINKER:-deployment_target_mismatches,suppress
         have_deployment_target_mismatches
     )
     if(have_deployment_target_mismatches)
-        add_link_options(-Wl,-deployment_target_mismatches,suppress)
+        add_link_options(LINKER:-deployment_target_mismatches,suppress)
     endif()
 endif()

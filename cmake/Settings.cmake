@@ -114,7 +114,7 @@ else()
 
     add_link_options(-rdynamic)
     if(is_linux)
-        add_link_options(-Wl,-z,relro,-z,now,--build-id)
+        add_link_options(LINKER:-z,relro,-z,now,--build-id)
         # libgcc stays dynamic:
         # with -static-libgcc, an exception thrown from a std::call_once callable
         # hangs or crashes, depending on glibc.
@@ -122,12 +122,14 @@ else()
             add_link_options(-static-libstdc++)
         endif()
         # libatomic is required for atomic operations on aarch64.
+        # It must precede the libraries on the link line:
+        # protobuf links the shared libatomic,
+        # and mold and lld take each symbol from the first library that defines it.
         if(is_arm64)
             add_link_options(
-                -Wl,--push-state
-                -Wl,-Bstatic
+                LINKER:--push-state,-Bstatic
                 -latomic
-                -Wl,--pop-state
+                LINKER:--pop-state
             )
         endif()
     endif()
