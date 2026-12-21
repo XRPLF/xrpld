@@ -36,11 +36,20 @@ public:
     beast::insight::Event dequeue;
     beast::insight::Event execute;
 
+    /**
+     * Creates the data of one job type, with no jobs and no load samples.
+     *
+     * @param info The job type that this data is for.
+     * @param collector Where the queue and run times of the jobs are reported.
+     * @param logs The source of the journal of the load monitor.
+     * @param clock The time source of the load monitor. It must outlive this object.
+     */
     JobTypeData(
         JobTypeInfo const& info,
         beast::insight::Collector::Ptr collector,
-        Logs& logs) noexcept
-        : load_(logs.journal("LoadMonitor")), collector_(std::move(collector)), info(info)
+        Logs& logs,
+        LoadMonitor::Clock const& clock) noexcept
+        : load_(logs.journal("LoadMonitor"), clock), collector_(std::move(collector)), info(info)
 
     {
         load_.setTargetLatency(info.getAverageLatency(), info.getPeakLatency());

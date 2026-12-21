@@ -8,6 +8,7 @@
 #include <xrpl/core/JobTypeInfo.h>
 #include <xrpl/core/JobTypes.h>
 #include <xrpl/core/LoadEvent.h>
+#include <xrpl/core/LoadMonitor.h>
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/json/json_value.h>
 
@@ -26,9 +27,10 @@ JobQueue::JobQueue(
     beast::insight::Collector::Ptr const& collector,
     beast::Journal journal,
     Logs& logs,
-    perf::PerfLog& perfLog)
+    perf::PerfLog& perfLog,
+    LoadMonitor::Clock const& clock)
     : journal_(journal)
-    , invalidJobData_(JobTypes::instance().getInvalid(), collector, logs)
+    , invalidJobData_(JobTypes::instance().getInvalid(), collector, logs, clock)
     , workers_(*this, &perfLog, "JobQueue", threadCount)
     , perfLog_(perfLog)
     , collector_(collector)
@@ -49,7 +51,7 @@ JobQueue::JobQueue(
             auto const result(jobData_.emplace(
                 std::piecewise_construct,
                 std::forward_as_tuple(jt.type()),
-                std::forward_as_tuple(jt, collector_, logs)));
+                std::forward_as_tuple(jt, collector_, logs, clock)));
             XRPL_ASSERT(result.second == true, "xrpl::JobQueue::JobQueue : jobs added");
             (void)result.second;
         }

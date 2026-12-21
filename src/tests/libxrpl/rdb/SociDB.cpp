@@ -5,6 +5,8 @@
 #include <tests/libxrpl/helpers/TestServiceRegistry.h>
 
 #include <xrpl/basics/FileUtilities.h>
+#include <xrpl/basics/UptimeClock.h>
+#include <xrpl/beast/clock/abstract_clock.h>
 #include <xrpl/beast/core/LexicalCast.h>
 #include <xrpl/beast/insight/NullCollector.h>
 #include <xrpl/beast/utility/Journal.h>
@@ -186,7 +188,8 @@ struct SociDbWal : ::testing::Test
         beast::insight::NullCollector::make(),
         registry.getJournal("JobQueue"),
         registry.getLogs(),
-        perfLog};
+        perfLog,
+        beast::getAbstractClock<UptimeClock>()};
     std::shared_ptr<soci::session> session = std::make_shared<soci::session>();
 
     /**

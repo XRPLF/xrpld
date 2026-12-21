@@ -11,7 +11,10 @@
 
 namespace xrpl {
 
-class Application;
+class Config;
+class JobQueue;
+class LoadFeeTrack;
+class NetworkOPs;
 
 /**
  * Runs a thread that checks for server stalls once a tick, which is a second
@@ -47,7 +50,13 @@ class Application;
  */
 class LoadManager
 {
-    LoadManager(Application& app, beast::Journal journal, Stopwatch const& clock);
+    LoadManager(
+        JobQueue& jobQueue,
+        LoadFeeTrack& feeTrack,
+        NetworkOPs& ops,
+        Config const& config,
+        beast::Journal journal,
+        Stopwatch const& clock);
 
 public:
     /**
@@ -127,7 +136,10 @@ private:
     run();
 
 private:
-    Application& app_;
+    JobQueue& jobQueue_;
+    LoadFeeTrack& feeTrack_;
+    NetworkOPs& ops_;
+    Config const& config_;
     beast::Journal const journal_;
     Stopwatch const& clock_;
 
@@ -141,18 +153,37 @@ private:
     bool armed_;
 
     friend std::unique_ptr<LoadManager>
-    makeLoadManager(Application& app, beast::Journal journal, Stopwatch const& clock);
+    makeLoadManager(
+        JobQueue& jobQueue,
+        LoadFeeTrack& feeTrack,
+        NetworkOPs& ops,
+        Config const& config,
+        beast::Journal journal,
+        Stopwatch const& clock);
 };
 
 /**
  * Creates a LoadManager. Call start() to run its thread.
  *
- * @param app The application whose services the thread calls.
+ * The LoadManager keeps a reference to each service and to the clock, so they
+ * must outlive it.
+ *
+ * @param jobQueue The job queue whose load decides the fee update. It also
+ *     runs the job that reports a fee change.
+ * @param feeTrack The fee track whose local load fee a tick raises or lowers.
+ * @param ops The service that reports a fee change.
+ * @param config The configuration that enables or disables the fee update.
  * @param journal Where stall reports and fee changes are logged.
  * @param clock The time source for heartbeats and stall checks.
  * @return The new LoadManager.
  */
 std::unique_ptr<LoadManager>
-makeLoadManager(Application& app, beast::Journal journal, Stopwatch const& clock);
+makeLoadManager(
+    JobQueue& jobQueue,
+    LoadFeeTrack& feeTrack,
+    NetworkOPs& ops,
+    Config const& config,
+    beast::Journal journal,
+    Stopwatch const& clock);
 
 }  // namespace xrpl

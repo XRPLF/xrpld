@@ -1,6 +1,7 @@
 #pragma once
 
 #include <xrpl/basics/UptimeClock.h>
+#include <xrpl/beast/clock/abstract_clock.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/core/LoadEvent.h>
 
@@ -17,7 +18,19 @@ namespace xrpl {
 class LoadMonitor
 {
 public:
-    explicit LoadMonitor(beast::Journal j);
+    /**
+     * The type of the clock that gives the time for the decay of the samples.
+     */
+    using Clock = beast::AbstractClock<UptimeClock>;
+
+    /**
+     * Creates a monitor that has no samples.
+     *
+     * @param j Where slow jobs are logged.
+     * @param clock The time source for the decay of the samples, which must step in whole
+     *     seconds. It must outlive the monitor.
+     */
+    LoadMonitor(beast::Journal j, Clock const& clock);
 
     void
     addLoadSample(LoadEvent const& sample);
@@ -59,7 +72,8 @@ private:
     std::chrono::milliseconds latencyMSPeak_;
     std::chrono::milliseconds targetLatencyAvg_;
     std::chrono::milliseconds targetLatencyPk_;
-    UptimeClock::TimePoint lastUpdate_;
+    Clock const& clock_;
+    Clock::TimePoint lastUpdate_;
     beast::Journal const j_;
 };
 

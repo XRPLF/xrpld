@@ -1,7 +1,6 @@
 #include <xrpl/core/LoadMonitor.h>
 
 #include <xrpl/basics/Log.h>
-#include <xrpl/basics/UptimeClock.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/core/LoadEvent.h>
 
@@ -18,12 +17,13 @@ LoadMonitor::Stats::Stats() : latencyAvg(0), latencyPeak(0)
 
 //------------------------------------------------------------------------------
 
-LoadMonitor::LoadMonitor(beast::Journal j)
+LoadMonitor::LoadMonitor(beast::Journal j, Clock const& clock)
     : latencyMSAvg_(0)
     , latencyMSPeak_(0)
     , targetLatencyAvg_(0)
     , targetLatencyPk_(0)
-    , lastUpdate_(UptimeClock::now())
+    , clock_(clock)
+    , lastUpdate_(clock.now())
     , j_(j)
 {
 }
@@ -38,7 +38,7 @@ void
 LoadMonitor::update()
 {
     using namespace std::chrono_literals;
-    auto const now = UptimeClock::now();
+    auto const now = clock_.now();
     if (now == lastUpdate_)  // current
         return;
 

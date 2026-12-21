@@ -1,6 +1,5 @@
 #include <xrpld/app/main/LoadManager.h>
 
-#include <xrpld/app/main/Application.h>
 #include <xrpld/core/Config.h>
 
 #include <xrpl/basics/Log.h>
@@ -23,8 +22,20 @@
 
 namespace xrpl {
 
-LoadManager::LoadManager(Application& app, beast::Journal journal, Stopwatch const& clock)
-    : app_(app), journal_(journal), clock_(clock), armed_(false)
+LoadManager::LoadManager(
+    JobQueue& jobQueue,
+    LoadFeeTrack& feeTrack,
+    NetworkOPs& ops,
+    Config const& config,
+    beast::Journal journal,
+    Stopwatch const& clock)
+    : jobQueue_(jobQueue)
+    , feeTrack_(feeTrack)
+    , ops_(ops)
+    , config_(config)
+    , journal_(journal)
+    , clock_(clock)
+    , armed_(false)
 {
 }
 
@@ -143,16 +154,16 @@ LoadManager::tick()
                 JLOG(journal_.warn())
                     << "Server stalled for " << timeSpentStalled.count() << " seconds.";
 
-                if (app_.getJobQueue().isOverloaded())
+                if (jobQueue_.isOverloaded())
                 {
-                    JLOG(journal_.warn()) << "JobQueue: " << app_.getJobQueue().getJson(0);
+                    JLOG(journal_.warn()) << "JobQueue: " << jobQueue_.getJson(0);
                 }
             }
             else
             {
                 JLOG(journal_.fatal())
                     << "Server stalled for " << timeSpentStalled.count() << " seconds.";
-                JLOG(journal_.fatal()) << "JobQueue: " << app_.getJobQueue().getJson(0);
+                JLOG(journal_.fatal()) << "JobQueue: " << jobQueue_.getJson(0);
             }
         }
 
@@ -162,24 +173,23 @@ LoadManager::tick()
         {
             JLOG(journal_.fatal()) << "LogicError: Fatal server stall detected. Stalled time: "
                                    << timeSpentStalled.count() << "s";
-            JLOG(journal_.fatal()) << "JobQueue: " << app_.getJobQueue().getJson(0);
+            JLOG(journal_.fatal()) << "JobQueue: " << jobQueue_.getJson(0);
             logicError("Fatal server stall detected");
         }
     }
 
-    if (!app_.config().localLoadFeeUpdatesEnabled)
+    if (!config_.localLoadFeeUpdatesEnabled)
         return;
 
     bool change = false;
-    if (app_.getJobQueue().isOverloaded())
+    if (jobQueue_.isOverloaded())
     {
-        JLOG(journal_.info()) << "Raising local fee (JQ overload): "
-                              << app_.getJobQueue().getJson(0);
-        change = app_.getFeeTrack().raiseLocalFee();
+        JLOG(journal_.info()) << "Raising local fee (JQ overload): " << jobQueue_.getJson(0);
+        change = feeTrack_.raiseLocalFee();
     }
     else
     {
-        change = app_.getFeeTrack().lowerLocalFee();
+        change = feeTrack_.lowerLocalFee();
     }
 
     if (change)
@@ -190,17 +200,23 @@ LoadManager::tick()
         // Report from a job. A stall that holds the TxQ lock then cannot
         // block this thread or its stall checks. NetworkOPs outlives every
         // job. The queue refuses jobs only once it starts to stop.
-        app_.getJobQueue().addJob(
-            JtClientFeeChange, "ReportFee", [&ops = app_.getOPs()] { ops.reportFeeChange(); });
+        jobQueue_.addJob(JtClientFeeChange, "ReportFee", [&ops = ops_] { ops.reportFeeChange(); });
     }
 }
 
 //------------------------------------------------------------------------------
 
 std::unique_ptr<LoadManager>
-makeLoadManager(Application& app, beast::Journal journal, Stopwatch const& clock)
+makeLoadManager(
+    JobQueue& jobQueue,
+    LoadFeeTrack& feeTrack,
+    NetworkOPs& ops,
+    Config const& config,
+    beast::Journal journal,
+    Stopwatch const& clock)
 {
-    return std::unique_ptr<LoadManager>{new LoadManager{app, journal, clock}};
+    return std::unique_ptr<LoadManager>{
+        new LoadManager{jobQueue, feeTrack, ops, config, journal, clock}};
 }
 
 }  // namespace xrpl

@@ -17,6 +17,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/core/Job.h>
 #include <xrpl/core/LoadEvent.h>
+#include <xrpl/core/LoadMonitor.h>
 
 #include <boost/context/protected_fixedsize_stack.hpp>
 #include <boost/coroutine2/coroutine.hpp>
@@ -154,12 +155,24 @@ public:
 
     using JobFunction = std::function<void()>;
 
+    /**
+     * Creates a job queue and starts its worker threads.
+     *
+     * @param threadCount The number of worker threads.
+     * @param collector Where the job statistics are reported.
+     * @param journal Where the job queue logs.
+     * @param logs The source of the journals of the load monitors.
+     * @param perfLog Where the start and the end of each job are recorded.
+     * @param clock The time source of the load monitors, which isOverloaded() depends on. It must
+     *     outlive the job queue.
+     */
     JobQueue(
         int threadCount,
         beast::insight::Collector::Ptr const& collector,
         beast::Journal journal,
         Logs& logs,
-        perf::PerfLog& perfLog);
+        perf::PerfLog& perfLog,
+        LoadMonitor::Clock const& clock);
     ~JobQueue() override;
 
     /**
