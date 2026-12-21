@@ -237,7 +237,11 @@ Ledger::Ledger(
         JLOG(j.warn()) << "Don't have state data root for ledger" << header_.seq;
     }
 
-    // Freeze only when no root is missing. The caller discards a ledger that is not loaded.
+    // Runs before the freeze, so a ledger that setup() refuses stays unfrozen.
+    if (!setup())
+        loaded = false;
+
+    // Freeze only a loaded ledger. The caller discards a ledger that is not loaded.
     if (loaded)
     {
         // Loaded locally. See Ledger::setImmutable().
@@ -255,9 +259,6 @@ Ledger::Ledger(
             // LCOV_EXCL_STOP
         }
     }
-
-    if (!setup())
-        loaded = false;
 
     if (!loaded)
     {

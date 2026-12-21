@@ -110,10 +110,9 @@ public:
     /**
      * @brief Load a ledger from a JSON file or from the local store.
      *
-     * The maps are frozen only when no root is missing from the store, so a ledger
-     * missing a root is left unfrozen. A ledger whose fee or amendment setup
-     * is refused is frozen but reported as not loaded. The caller discards a
-     * ledger reported as not loaded either way.
+     * The ledger and its maps are frozen only when the ledger is loaded. A
+     * ledger reported as not loaded is left unfrozen, and the caller discards
+     * it.
      *
      * @note The fees parameter provides default values, but setup() may
      *       override them from the ledger state if fee-related SLEs exist.

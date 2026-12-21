@@ -1,13 +1,16 @@
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
+#include <xrpl/basics/contract.h>
 #include <xrpl/beast/hash/uhash.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/protocol/Fees.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/LedgerHeader.h>
 #include <xrpl/protocol/Rules.h>
+#include <xrpl/protocol/Serializer.h>
 #include <xrpl/shamap/SHAMap.h>
 #include <xrpl/shamap/SHAMapItem.h>
 #include <xrpl/shamap/SHAMapMissingNode.h>
@@ -18,9 +21,11 @@
 
 #include <array>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace xrpl::test {
@@ -50,18 +55,31 @@ makeHeader(UInt256 const& txHash, UInt256 const& accountHash)
 }
 
 /**
+ * @brief Whether the store holds the leaf of a one-item map.
+ */
+enum class Leaf {
+    // The store holds the leaf, at a key that setup() does not read.
+    Stored,
+    // The store does not hold the leaf, at the key that setup() reads first.
+    Missing,
+};
+
+/**
  * @brief Write a one-item map of the given type to the store of the family.
  *
  * A header can then name a root that fetchRoot() finds.
  *
  * @param family The family whose store receives the map's nodes.
  * @param type The map type to build. The item and node object types follow it.
- * @return The root hash of the stored map, nonzero.
+ * @param leaf Whether the store also receives the leaf. Without it, a read of
+ *        the item throws SHAMapMissingNode.
+ * @return The root hash of the map, nonzero.
  */
 UInt256
-storeOneItemMap(tests::TestNodeFamily& family, SHAMapType type)
+storeOneItemMap(tests::TestNodeFamily& family, SHAMapType type, Leaf leaf)
 {
     bool const isState = type == SHAMapType::STATE;
+    auto const objectType = isState ? NodeObjectType::AccountNode : NodeObjectType::TransactionNode;
 
     // The smallest payload a leaf accepts.
     std::vector<std::uint8_t> const data(kMinShaMapItemBytes, 1);
@@ -69,10 +87,28 @@ storeOneItemMap(tests::TestNodeFamily& family, SHAMapType type)
     SHAMap map{type, family};
     EXPECT_TRUE(map.addItem(
         isState ? SHAMapNodeType::TnAccountState : SHAMapNodeType::TnTransactionNm,
-        makeShamapitem(UInt256{7}, Slice{data.data(), data.size()})));
-    map.flushDirty(isState ? NodeObjectType::AccountNode : NodeObjectType::TransactionNode);
+        makeShamapitem(
+            leaf == Leaf::Stored ? UInt256{7} : keylet::amendments().key,
+            Slice{data.data(), data.size()})));
 
-    return map.getHash().asUInt256();
+    if (leaf == Leaf::Stored)
+    {
+        map.flushDirty(objectType);
+        return map.getHash().asUInt256();
+    }
+
+    // getHash() computes the node hashes, so it runs before a node is stored.
+    auto const rootHash = map.getHash().asUInt256();
+    map.visitNodes([&](SHAMapTreeNode& node) {
+        if (node.isInner())
+        {
+            Serializer s;
+            node.serializeWithPrefix(s);
+            family.db().store(objectType, std::move(s.modData()), node.getHash().asUInt256(), 0);
+        }
+        return true;
+    });
+    return rootHash;
 }
 
 /**
@@ -85,6 +121,8 @@ enum class Root {
     Missing,
     // The header names a root that the store holds.
     Stored,
+    // The header names a root that the store holds, in a map whose leaf the store does not hold.
+    StoredWithoutLeaf,
 };
 
 /**
@@ -93,16 +131,25 @@ enum class Root {
  * @param family The family whose store receives the nodes of a stored map.
  * @param root How the header names the root.
  * @param type The type of the map that the root belongs to.
- * @return Zero, a hash that the store does not hold, or the root hash of a stored map.
+ * @return Zero, a hash that the store does not hold, or the root hash of a map
+ *         that the store holds with or without its leaf.
  */
 UInt256
 makeRootHash(tests::TestNodeFamily& family, Root root, SHAMapType type)
 {
-    if (root == Root::Stored)
-        return storeOneItemMap(family, type);
-
-    // The store holds no node with the hash 1.
-    return root == Root::Missing ? UInt256{1} : UInt256{};
+    switch (root)
+    {
+        case Root::Zero:
+            return UInt256{};
+        case Root::Missing:
+            // The store holds no node with the hash 1.
+            return UInt256{1};
+        case Root::Stored:
+            return storeOneItemMap(family, type, Leaf::Stored);
+        case Root::StoredWithoutLeaf:
+            return storeOneItemMap(family, type, Leaf::Missing);
+    }
+    Throw<std::logic_error>("unknown root");
 }
 
 /**
@@ -147,6 +194,13 @@ constexpr auto kLoadCases = std::to_array<LoadCase>({
         .name = "transaction_root_stored_and_state_root_missing",
         .txRoot = Root::Stored,
         .stateRoot = Root::Missing,
+        .loaded = false,
+    },
+    // A ledger that setup() cannot read stays unfrozen, also when the store holds both roots.
+    {
+        .name = "both_roots_stored_and_state_leaf_missing",
+        .txRoot = Root::Stored,
+        .stateRoot = Root::StoredWithoutLeaf,
         .loaded = false,
     },
     {
