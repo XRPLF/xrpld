@@ -2,12 +2,14 @@
 
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/ledger/ApplyView.h>
+#include <xrpl/ledger/entries/OfferEntry.h>
 #include <xrpl/ledger/helpers/DirectoryHelpers.h>
-#include <xrpl/ledger/helpers/OfferHelpers.h>
 #include <xrpl/protocol/Book.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/TER.h>
+
+#include <tuple>
 
 namespace xrpl {
 
@@ -23,7 +25,8 @@ BookTip::step(beast::Journal j)
     {
         if (entry_)
         {
-            offerDelete(view_, entry_, j);
+            // TODO: Handle the result of removeFromLedger (XRPLF/xrpld#8979).
+            std::ignore = OfferEntryW(entry_->key(), view_, j).removeFromLedger();
             entry_ = nullptr;
         }
     }
@@ -68,7 +71,7 @@ BookTip::step(beast::Journal j)
 TER
 BookTip::removeFromDomainBook()
 {
-    auto const ter = offerRemoveFromDomainBook(view_, entry_);
+    auto const ter = OfferEntryW(index_, view_).removeFromDomainBook();
     if (isTesSuccess(ter))
         entry_ = nullptr;
     return ter;

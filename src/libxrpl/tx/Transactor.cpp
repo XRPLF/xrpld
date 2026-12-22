@@ -14,11 +14,11 @@
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/entries/DelegateEntry.h>
+#include <xrpl/ledger/entries/OfferEntry.h>
 #include <xrpl/ledger/entries/SponsorshipEntry.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
 #include <xrpl/ledger/helpers/CredentialHelpers.h>
 #include <xrpl/ledger/helpers/NFTokenHelpers.h>
-#include <xrpl/ledger/helpers/OfferHelpers.h>
 #include <xrpl/ledger/helpers/ProposalHelpers.h>
 #include <xrpl/ledger/helpers/RippleStateHelpers.h>
 #include <xrpl/ledger/helpers/SponsorHelpers.h>
@@ -1338,10 +1338,11 @@ removeUnfundedOffers(ApplyView& view, std::vector<UInt256> const& offers, beast:
 
     for (auto const& index : offers)
     {
-        if (auto const sleOffer = view.peek(keylet::offer(index)))
+        if (auto sleOffer = OfferEntryW(index, view, viewJ))
         {
             // offer is unfunded
-            offerDelete(view, sleOffer, viewJ);
+            // TODO: Handle the result of removeFromLedger (XRPLF/xrpld#8979).
+            std::ignore = sleOffer.removeFromLedger();
             if (++removed == kUnfundedOfferRemoveLimit)
                 return;
         }
@@ -1618,7 +1619,8 @@ Transactor::replayPersistentDeletes(TER result, XRPAmount fee)
         switch (sle->getType())
         {
             case ltOFFER:
-                offerDelete(view(), sle, viewJ);
+                // TODO: Handle the result of removeFromLedger (XRPLF/xrpld#8979).
+                std::ignore = OfferEntryW(key, view(), viewJ).removeFromLedger();
                 break;
             case ltNFTOKEN_OFFER:
                 nft::deleteTokenOffer(view(), sle);
@@ -1659,12 +1661,12 @@ Transactor::replayPersistentDeletes(TER result, XRPAmount fee)
         if (keys.contains(key))
             continue;
 
-        auto const sle = view().peek(keylet::offer(key));
-        if (!sle || !sle->isFlag(lsfHybrid))
+        OfferEntryW offer(key, view(), viewJ);
+        if (!offer || !offer->isFlag(lsfHybrid))
             continue;
         ++erased;
 
-        if (auto const ter = offerRemoveFromDomainBook(view(), sle); !isTesSuccess(ter))
+        if (auto const ter = offer.removeFromDomainBook(); !isTesSuccess(ter))
         {
             JLOG(viewJ.error()) << "replayPersistentDeletes: failed to move offer "
                                    "to the open book. Err: "
