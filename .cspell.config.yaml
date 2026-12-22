@@ -277,6 +277,7 @@ words:
   - noripple
   - nostdinc
   - notifempty
+  - nowide
   - nudb
   - nullopt
   - nullptr
