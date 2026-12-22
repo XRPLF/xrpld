@@ -17,7 +17,6 @@ find_package(
     REQUIRED
     COMPONENTS
         chrono
-        container
         context
         date_time
         filesystem
@@ -49,7 +48,6 @@ target_link_libraries(
         absl::random_random
         Boost::headers
         Boost::chrono
-        Boost::container
         Boost::context
         Boost::date_time
         Boost::filesystem

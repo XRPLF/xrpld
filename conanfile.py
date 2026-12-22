@@ -118,7 +118,7 @@ class Xrpl(ConanFile):
     def requirements(self):
         if self.options.benchmark:
             self.requires("benchmark/1.10.0")
-        self.requires("boost/1.91.0", force=True, transitive_headers=True)
+        self.requires("boost/1.93.0", force=True, transitive_headers=True)
         self.requires("date/3.0.5", transitive_headers=True)
         if self.options.jemalloc:
             # Forced, as the RocksDB recipe requires an older jemalloc.
@@ -209,7 +209,6 @@ class Xrpl(ConanFile):
         libxrpl.requires = [
             "boost::headers",
             "boost::chrono",
-            "boost::container",
             "boost::context",
             "boost::date_time",
             "boost::filesystem",
