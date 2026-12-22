@@ -19,6 +19,10 @@ constexpr std::size_t kChildren = 16;
 constexpr std::size_t kChildHashSize = 32;
 constexpr std::size_t kInnerNodeSize = kPrefixSize + (kChildren * kChildHashSize);
 
+// The size of a public key (secp256k1, or ed25519 with its prefix byte): the input of RipeshaHasher
+// for an account ID or a node ID.
+constexpr std::size_t kPublicKeySize = 33;
+
 /**
  * @brief Return the input bytes for the benchmarks.
  *
@@ -92,6 +96,11 @@ BENCHMARK_TEMPLATE(hashOneUpdate, Sha256Hasher)
 BENCHMARK_TEMPLATE(hashOneUpdate, Ripemd160Hasher)
     ->Arg(64)
     ->Arg(kInnerNodeSize)
+    ->Threads(1)
+    ->Threads(8)
+    ->Threads(16);
+BENCHMARK_TEMPLATE(hashOneUpdate, RipeshaHasher)
+    ->Arg(kPublicKeySize)
     ->Threads(1)
     ->Threads(8)
     ->Threads(16);
