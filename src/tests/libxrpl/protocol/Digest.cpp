@@ -171,7 +171,10 @@ hashWhole(std::vector<std::uint8_t> const& m)
 }
 
 /**
- * @brief Hash a message with OpenSSL EVP, as an independent reference.
+ * @brief Hash a message with one `EVP_Digest` call.
+ *
+ * The hashers also use OpenSSL, so this reference checks how they buffer and finish a message.
+ * The tests with fixed digests check the algorithms.
  *
  * @param name The OpenSSL name of the digest.
  * @param m The message.
@@ -203,6 +206,21 @@ randomBytes(std::mt19937_64& rng, std::size_t size)
 {
     std::vector<std::uint8_t> m(size);
     std::ranges::generate(m, [&rng] { return unsafeCast<std::uint8_t>(rng() & 0xff); });
+    return m;
+}
+
+/**
+ * @brief Return the bytes 0, 1, 2 and so on, as a message.
+ *
+ * @param size The number of bytes.
+ * @return The message.
+ */
+std::vector<std::uint8_t>
+countingBytes(std::size_t size)
+{
+    std::vector<std::uint8_t> m(size);
+    for (auto i = 0uz; i < size; ++i)
+        m[i] = unsafeCast<std::uint8_t>(i & 0xff);
     return m;
 }
 
@@ -359,6 +377,82 @@ TYPED_TEST(DigestTest, move_continues_the_message)
         assigned(m.data() + cut, m.size() - cut);
         ASSERT_EQ(hexDigest(assigned), expected);
     }
+}
+
+// The other messages of the RIPEMD-160 page of Bosselaers, with the digests of that page.
+TEST(DigestKnownAnswerTest, ripemd160_published_messages)
+{
+    struct Case
+    {
+        std::string text;
+        std::size_t repeat;
+        std::string digest;
+    };
+    std::vector<Case> const cases = {
+        {
+            .text = "a",
+            .repeat = 1,
+            .digest = "0bdc9d2d256b3ee9daae347be6f4dc835a467ffe",
+        },
+        {
+            .text = "message digest",
+            .repeat = 1,
+            .digest = "5d0689ef49d2fae572b881b123a85ffa21595f36",
+        },
+        {
+            .text = "abcdefghijklmnopqrstuvwxyz",
+            .repeat = 1,
+            .digest = "f71c27109c692c1b56bbdceb5b9d2865b3708dbc",
+        },
+        {
+            .text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+            .repeat = 1,
+            .digest = "b0e20b6e3116640286ed3a87a5713079b21f5189",
+        },
+        {
+            .text = "1234567890",
+            .repeat = 8,
+            .digest = "9b752e45573d4b39f4dbd3323cab82bf63326bfb",
+        },
+    };
+    for (auto const& c : cases)
+    {
+        std::vector<std::uint8_t> m;
+        for (auto i = 0uz; i < c.repeat; ++i)
+            m.append_range(c.text);
+        EXPECT_EQ(hashWhole<Ripemd160Hasher>(m), c.digest) << c.text;
+    }
+}
+
+// Message sizes around the points where the padding needs one more block. The message is the
+// bytes 0, 1, 2 and so on. The digests come from an implementation that does not use OpenSSL.
+TEST(DigestKnownAnswerTest, ripemd160_at_the_block_boundaries)
+{
+    std::vector<std::pair<std::size_t, std::string>> const cases = {
+        {55, "3c86963b3ff646a65ae42996e9664c747cc7e5e6"},
+        {56, "ebdd79cfd4fd9949ef8089673d2620427f487cfb"},
+        {63, "6d31d3d634b4a7aa15914c239576eb1956f2d9a4"},
+        {64, "2581f5e9f957b44b0fa24d31996de47409dd1e0f"},
+        {65, "109949b95341eeea7365e8ac4d0d3883d98f709a"},
+        {119, "ad430b4283203a7b7f338b9d252dfdbf807402bf"},
+        {120, "b89cdc109009f1982c8b34fca446953584d3f6c4"},
+    };
+    for (auto const& [size, digest] : cases)
+        EXPECT_EQ(hashWhole<Ripemd160Hasher>(countingBytes(size)), digest) << "size " << size;
+}
+
+// The account ID of the well-known master account rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh, from its
+// public key.
+TEST(DigestKnownAnswerTest, ripesha_gives_the_master_account_id)
+{
+    std::array<std::uint8_t, 33> const publicKey = {
+        0x03, 0x30, 0xe7, 0xfc, 0x9d, 0x56, 0xbb, 0x25, 0xd6, 0x89, 0x3b,
+        0xa3, 0xf3, 0x17, 0xae, 0x5b, 0xcf, 0x33, 0xb3, 0x29, 0x1b, 0xd6,
+        0x3d, 0xb3, 0x26, 0x54, 0xa3, 0x13, 0x22, 0x2f, 0x7f, 0xd0, 0x20,
+    };
+    RipeshaHasher h;
+    h(publicKey.data(), publicKey.size());
+    EXPECT_EQ(hexDigest(h), "b5f762798a53d543a014caf8b297cff8f2f937e8");
 }
 
 // Each hasher owns an OpenSSL context, so it has no copy operations.
