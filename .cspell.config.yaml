@@ -78,6 +78,7 @@ words:
   - cctools
   - certifi
   - changespq
+  - charconv
   - checkme
   - choco
   - chrono
