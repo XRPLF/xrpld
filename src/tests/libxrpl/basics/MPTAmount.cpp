@@ -5,6 +5,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Rules.h>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <limits>
@@ -23,6 +24,14 @@ makeRules(bool withFix)
 {
     // Rules keeps a reference to its presets, so they must outlive it.
     static std::unordered_set<uint256, beast::Uhash<>> const kWithFix{fixCleanup3_5_0};
+    static std::unordered_set<uint256, beast::Uhash<>> const kWithoutFix;
+    return Rules{withFix ? kWithFix : kWithoutFix};
+}
+
+Rules
+makeMulRatioRules(bool withFix)
+{
+    static std::unordered_set<uint256, beast::Uhash<>> const kWithFix{fixCleanup3_6_0};
     static std::unordered_set<uint256, beast::Uhash<>> const kWithoutFix;
     return Rules{withFix ? kWithFix : kWithoutFix};
 }
@@ -77,6 +86,24 @@ expectOverflowsThrow()
     }
 }
 
+void
+expectUnderflowsThrow()
+{
+    MPTAmount const bigNeg(-5'000'000'000'000'000'000);
+    EXPECT_THAT(
+        [&] { (void)mulRatio(bigNeg, 2, 1, true); },
+        ::testing::ThrowsMessage<std::overflow_error>("MPT mulRatio underflow"));
+    EXPECT_THROW((void)mulRatio(bigNeg, 2, 1, false), std::overflow_error);
+    EXPECT_FALSE(tryMulRatio(bigNeg, 2, 1, true));
+
+    // Times 5/4 this truncates to the minimum with a remainder, so rounding
+    // down is the only step that leaves the range.
+    MPTAmount const amt(-7'378'697'629'483'820'647);
+    EXPECT_EQ(mulRatio(amt, 5, 4, true), MPTAmount(kMinMpt));
+    EXPECT_THROW((void)mulRatio(amt, 5, 4, false), std::overflow_error);
+    EXPECT_FALSE(tryMulRatio(amt, 5, 4, false));
+}
+
 }  // namespace
 
 TEST(MPTAmountTest, overflow_throws_with_fix)
@@ -101,6 +128,43 @@ TEST(MPTAmountTest, boundaries_without_fix)
 {
     CurrentTransactionRulesGuard const rg(makeRules(false));
     expectBoundariesDoNotThrow();
+}
+
+TEST(MPTAmountTest, mul_ratio_throws_above_the_maximum)
+{
+    MPTAmount const big(5'000'000'000'000'000'000);
+    EXPECT_THAT(
+        [&] { (void)mulRatio(big, 2, 1, true); },
+        ::testing::ThrowsMessage<std::overflow_error>("MPT mulRatio overflow"));
+    EXPECT_FALSE(tryMulRatio(big, 2, 1, true));
+}
+
+TEST(MPTAmountTest, mul_ratio_keeps_the_extremes)
+{
+    EXPECT_EQ(mulRatio(MPTAmount(kMaxMpt), 1, 1, true), MPTAmount(kMaxMpt));
+    EXPECT_EQ(mulRatio(MPTAmount(kMinMpt), 1, 1, false), MPTAmount(kMinMpt));
+    EXPECT_EQ(tryMulRatio(MPTAmount(kMinMpt), 3, 3, false), MPTAmount(kMinMpt));
+}
+
+TEST(MPTAmountTest, mul_ratio_underflow_throws_with_fix)
+{
+    CurrentTransactionRulesGuard const rg(makeMulRatioRules(true));
+    expectUnderflowsThrow();
+}
+
+TEST(MPTAmountTest, mul_ratio_underflow_throws_without_rules)
+{
+    ASSERT_FALSE(getCurrentTransactionRules());
+    expectUnderflowsThrow();
+}
+
+// Without the amendment a result below the minimum is clamped to it.
+TEST(MPTAmountTest, mul_ratio_underflow_clamps_without_fix)
+{
+    CurrentTransactionRulesGuard const rg(makeMulRatioRules(false));
+    MPTAmount const bigNeg(-5'000'000'000'000'000'000);
+    EXPECT_EQ(mulRatio(bigNeg, 2, 1, true), MPTAmount(kMinMpt));
+    EXPECT_EQ(tryMulRatio(bigNeg, 2, 1, false), MPTAmount(kMinMpt));
 }
 
 }  // namespace xrpl
