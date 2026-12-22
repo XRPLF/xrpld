@@ -1,12 +1,12 @@
 #pragma once
 
+#include <xrpl/basics/Mutex.hpp>
 #include <xrpl/basics/chrono.h>
 #include <xrpl/beast/utility/Journal.h>
 
 #include <chrono>
 #include <condition_variable>
 #include <memory>
-#include <mutex>
 #include <thread>
 
 namespace xrpl {
@@ -143,14 +143,26 @@ private:
     beast::Journal const journal_;
     Stopwatch const& clock_;
 
-    std::thread thread_;
-    std::mutex mutex_;  // Guards lastHeartbeat_, armed_, cv_
-    std::condition_variable cv_;
-    bool stop_ = false;
+    /**
+     * The state that the thread and its callers share.
+     */
+    struct State
+    {
+        // Whether stop() was called.
+        bool stop = false;
 
-    // Detect server stalls
-    Stopwatch::TimePoint lastHeartbeat_;
-    bool armed_;
+        // Whether the stall detector is on.
+        bool armed = false;
+
+        // The time of the last heartbeat.
+        Stopwatch::TimePoint lastHeartbeat;
+    };
+
+    std::thread thread_;
+    Mutex<State> state_;
+
+    // Wakes the thread when stop() is called. It waits on the mutex of state_.
+    std::condition_variable cv_;
 
     friend std::unique_ptr<LoadManager>
     makeLoadManager(

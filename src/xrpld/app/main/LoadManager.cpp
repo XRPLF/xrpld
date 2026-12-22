@@ -35,7 +35,6 @@ LoadManager::LoadManager(
     , config_(config)
     , journal_(journal)
     , clock_(clock)
-    , armed_(false)
 {
 }
 
@@ -57,17 +56,16 @@ LoadManager::~LoadManager()
 void
 LoadManager::activateStallDetector()
 {
-    std::scoped_lock const sl(mutex_);
-    armed_ = true;
-    lastHeartbeat_ = clock_.now();
+    auto state = state_.lock();
+    state->armed = true;
+    state->lastHeartbeat = clock_.now();
 }
 
 void
 LoadManager::heartbeat()
 {
     auto const heartbeat = clock_.now();
-    std::scoped_lock const sl(mutex_);
-    lastHeartbeat_ = heartbeat;
+    state_.lock()->lastHeartbeat = heartbeat;
 }
 
 //------------------------------------------------------------------------------
@@ -85,8 +83,8 @@ void
 LoadManager::stop()
 {
     {
-        std::scoped_lock const lock(mutex_);
-        stop_ = true;
+        auto state = state_.lock();
+        state->stop = true;
         // There is at most one thread waiting on this condition.
         cv_.notify_all();
     }
@@ -119,8 +117,8 @@ LoadManager::run()
             nextTick = now + kTickInterval;
 
         {
-            std::unique_lock sl(mutex_);
-            if (cv_.wait_until(sl, nextTick, [this] { return stop_; }))
+            auto state = state_.lock<std::unique_lock>();
+            if (cv_.wait_until(state, nextTick, [&state] { return state->stop; }))
                 break;
         }
 
@@ -131,20 +129,17 @@ LoadManager::run()
 void
 LoadManager::tick()
 {
-    // Copy out shared data under a lock.  Use copies outside lock.
-    std::unique_lock sl(mutex_);
-    auto const lastHeartbeat = lastHeartbeat_;
-    auto const armed = armed_;
-    sl.unlock();
+    // Copy the shared state under the lock, and use the copy outside it.
+    auto const state = *state_.lock();
 
     // Measure the amount of time we have been stalled, in seconds.
     using namespace std::chrono;
-    auto const timeSpentStalled = duration_cast<seconds>(clock_.now() - lastHeartbeat);
+    auto const timeSpentStalled = duration_cast<seconds>(clock_.now() - state.lastHeartbeat);
 
     static constexpr auto kStallFatalLogMessageTimeLimit = 90s;
     static constexpr auto kStallLogicErrorTimeLimit = 600s;
 
-    if (armed && (timeSpentStalled >= kStallReportInterval))
+    if (state.armed && (timeSpentStalled >= kStallReportInterval))
     {
         // Report the stalled condition every kStallReportInterval
         if ((timeSpentStalled % kStallReportInterval) == 0s)
