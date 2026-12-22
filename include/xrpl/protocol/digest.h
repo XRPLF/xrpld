@@ -47,58 +47,6 @@ using EvpMdCtxPtr = std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter>;
 //------------------------------------------------------------------------------
 
 /**
- * @brief RIPEMD-160 digest.
- *
- * The state is inside the object, so the hasher needs no heap and a copy continues the same
- * message.
- */
-class Ripemd160Hasher
-{
-    static constexpr std::size_t kBlockSize = 64;
-
-    // The initial value of the algorithm.
-    static constexpr auto kInitialWords =
-        std::to_array<std::uint32_t>({0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0});
-
-    // The chaining value.
-    std::array<std::uint32_t, kInitialWords.size()> words_ = kInitialWords;
-
-    // The bytes of the current block that are not processed yet.
-    std::array<unsigned char, kBlockSize> buffer_{};
-
-    // The number of bytes appended so far. Messages stay below 2^61 bytes.
-    std::uint64_t length_ = 0;
-
-public:
-    static constexpr auto kEndian = boost::endian::order::native;
-
-    using ResultType = std::array<std::uint8_t, 20>;
-
-    /**
-     * @brief Start a new message.
-     */
-    Ripemd160Hasher() = default;
-
-    /**
-     * @brief Append bytes to the message.
-     *
-     * @param data The bytes to append. May be null if size is zero.
-     * @param size The number of bytes to append.
-     */
-    void
-    operator()(void const* data, std::size_t size) noexcept;
-
-    /**
-     * @brief Finish the message and return its digest.
-     *
-     * @return The RIPEMD-160 digest of all bytes appended so far.
-     * @note The hasher is finished afterwards. Do not append to it or convert it again.
-     */
-    explicit
-    operator ResultType() noexcept;
-};
-
-/**
  * @brief SHA-512 digest.
  *
  * The hasher owns an OpenSSL digest context on the heap, which holds the state. The hasher can be
@@ -190,6 +138,52 @@ public:
     operator ResultType() noexcept;
 };
 
+/**
+ * @brief RIPEMD-160 digest.
+ *
+ * The hasher owns an OpenSSL digest context on the heap, which holds the state. The hasher can be
+ * moved but not copied. A moved-from hasher can only be destroyed or assigned to. OpenSSL clears
+ * the state when the hasher is destroyed.
+ *
+ * @note If memory runs out while the hasher starts, the constructor throws std::bad_alloc. Any
+ *       other OpenSSL failure stops the process with logicError, with the OpenSSL error text in
+ *       the message. The hasher never returns a wrong digest.
+ */
+class Ripemd160Hasher
+{
+    detail::EvpMdCtxPtr ctx_;
+
+public:
+    static constexpr auto kEndian = boost::endian::order::native;
+
+    using ResultType = std::array<std::uint8_t, 20>;
+
+    /**
+     * @brief Start a new message.
+     *
+     * @throws std::bad_alloc If memory runs out.
+     */
+    Ripemd160Hasher();
+
+    /**
+     * @brief Append bytes to the message.
+     *
+     * @param data The bytes to append. May be null if size is zero.
+     * @param size The number of bytes to append.
+     */
+    void
+    operator()(void const* data, std::size_t size) noexcept;
+
+    /**
+     * @brief Finish the message and return its digest.
+     *
+     * @return The RIPEMD-160 digest of all bytes appended so far.
+     * @note The hasher is finished afterwards. Do not append to it or convert it again.
+     */
+    explicit
+    operator ResultType() noexcept;
+};
+
 //------------------------------------------------------------------------------
 
 /**
@@ -212,6 +206,9 @@ class RipeshaHasher
 {
     Sha256Hasher h_;
 
+    // The hasher for the second step. It is a member so that the conversion allocates nothing.
+    Ripemd160Hasher ripemd_;
+
 public:
     static constexpr auto kEndian = boost::endian::order::native;
 
@@ -233,6 +230,7 @@ public:
      * @brief Finish the message and return its digest.
      *
      * @return The RIPEMD-160 digest of the SHA-256 digest of all bytes appended so far.
+     * @note The hasher is finished afterwards. Do not append to it or convert it again.
      */
     explicit
     operator ResultType() noexcept;

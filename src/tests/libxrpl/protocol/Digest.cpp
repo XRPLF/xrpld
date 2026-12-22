@@ -1,3 +1,5 @@
+// cspell:words Bosselaers
+
 #include <xrpl/protocol/digest.h>
 
 #include <xrpl/basics/safe_cast.h>
@@ -357,30 +359,13 @@ TYPED_TEST(DigestTest, move_continues_the_message)
     }
 }
 
-// The SHA-256 and SHA-512 hashers own an OpenSSL context, so they have no copy operations.
+// Each hasher owns an OpenSSL context, so it has no copy operations.
 static_assert(!std::is_copy_constructible_v<Sha256Hasher>);
 static_assert(!std::is_copy_assignable_v<Sha256Hasher>);
 static_assert(!std::is_copy_constructible_v<Sha512Hasher>);
 static_assert(!std::is_copy_assignable_v<Sha512Hasher>);
-
-TEST(DigestCopyTest, ripemd160_copy_continues_the_message)
-{
-    // NOLINTNEXTLINE(bugprone-random-generator-seed): fixed seed for reproducible test
-    std::mt19937_64 rng(6);
-    for (auto i = 0uz; i < 500; ++i)
-    {
-        auto const m = randomBytes(rng, (rng() % 1000) + 1);
-        auto const cut = static_cast<std::size_t>(rng() % m.size());
-        Ripemd160Hasher original;
-        original(m.data(), cut);
-        Ripemd160Hasher copy = original;
-        original(m.data() + cut, m.size() - cut);
-        copy(m.data() + cut, m.size() - cut);
-        auto const digest = hexDigest(original);
-        ASSERT_EQ(digest, hexDigest(copy));
-        ASSERT_EQ(digest, referenceDigest(HasherInfo<Ripemd160Hasher>::kName, m));
-    }
-}
+static_assert(!std::is_copy_constructible_v<Ripemd160Hasher>);
+static_assert(!std::is_copy_assignable_v<Ripemd160Hasher>);
 
 TEST(DigestComposedTest, ripesha_is_ripemd160_of_sha256)
 {
