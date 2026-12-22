@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace beast {
@@ -34,8 +35,7 @@ struct RecordingHasher
     operator()(void const* data, std::size_t size) noexcept
     {
         updates.push_back(size);
-        auto const* first = static_cast<std::uint8_t const*>(data);
-        bytes.insert(bytes.end(), first, first + size);
+        bytes.append_range(std::span{static_cast<std::uint8_t const*>(data), size});
     }
 };
 
@@ -74,30 +74,30 @@ TEST(HashAppendTest, byte_array_is_one_update_for_each_byte_order)
 
 TEST(HashAppendTest, integer_array_in_native_order_is_one_update)
 {
-    NativeHasher h;
-    hash_append(h, kWords);
-    EXPECT_EQ(h.updates, std::vector<std::size_t>{sizeof(kWords)});
+    NativeHasher hasher;
+    hash_append(hasher, kWords);
+    EXPECT_EQ(hasher.updates, std::vector<std::size_t>{sizeof(kWords)});
 
     NativeHasher elements;
     hash_append(elements, kWords[0], kWords[1]);
-    EXPECT_EQ(h.bytes, elements.bytes);
+    EXPECT_EQ(hasher.bytes, elements.bytes);
 }
 
 TEST(HashAppendTest, integer_array_in_reversed_order_is_one_update_for_each_element)
 {
-    ReversedHasher h;
-    hash_append(h, kWords);
-    EXPECT_EQ(h.updates, (std::vector<std::size_t>{sizeof(kWords[0]), sizeof(kWords[1])}));
+    ReversedHasher hasher;
+    hash_append(hasher, kWords);
+    EXPECT_EQ(hasher.updates, (std::vector<std::size_t>{sizeof(kWords[0]), sizeof(kWords[1])}));
 
     // Each element has its bytes in the order that the hasher asks for.
     std::vector<std::uint8_t> expected;
     for (auto const word : kWords)
     {
         auto const swapped = boost::endian::endian_reverse(word);
-        auto const* first = reinterpret_cast<std::uint8_t const*>(&swapped);
-        expected.insert(expected.end(), first, first + sizeof(swapped));
+        expected.append_range(
+            std::span{reinterpret_cast<std::uint8_t const*>(&swapped), sizeof(swapped)});
     }
-    EXPECT_EQ(h.bytes, expected);
+    EXPECT_EQ(hasher.bytes, expected);
 }
 
 }  // namespace beast
