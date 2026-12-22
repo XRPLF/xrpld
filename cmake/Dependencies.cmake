@@ -14,13 +14,7 @@ find_package(Threads REQUIRED)
 find_package(
     Boost
     REQUIRED
-    COMPONENTS
-        context
-        filesystem
-        process
-        program_options
-        regex
-        thread
+    COMPONENTS context filesystem process program_options regex thread
 )
 find_package(date REQUIRED)
 find_package(ed25519 REQUIRED)
