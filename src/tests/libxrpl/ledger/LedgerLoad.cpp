@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -32,6 +33,37 @@
 namespace xrpl::test {
 
 namespace {
+
+/**
+ * @brief A family that records each request to acquire a ledger by its hash.
+ */
+struct AcquireRecordingFamily : tests::TestNodeFamily
+{
+    using tests::TestNodeFamily::TestNodeFamily;
+
+    /**
+     * @brief One request to acquire a ledger.
+     */
+    struct Acquire
+    {
+        UInt256 hash;
+        std::uint32_t seq;
+    };
+
+    std::vector<Acquire> acquires;
+
+    /**
+     * @brief Record the request. The store receives nothing.
+     *
+     * @param refHash The hash of the ledger to acquire.
+     * @param refNum The sequence of the ledger to acquire.
+     */
+    void
+    missingNodeAcquireByHash(UInt256 const& refHash, std::uint32_t refNum) override
+    {
+        acquires.push_back({.hash = refHash, .seq = refNum});
+    }
+};
 
 /**
  * @brief Make a header for the loading constructor, with the given map roots.
@@ -225,19 +257,31 @@ constexpr auto kLoadCases = std::to_array<LoadCase>({
  */
 struct LedgerLoadTest : ::testing::TestWithParam<LoadCase>
 {
-    tests::TestNodeFamily family{beast::Journal{beast::Journal::getNullSink()}};
+    AcquireRecordingFamily family{beast::Journal{beast::Journal::getNullSink()}};
     std::unordered_set<UInt256, beast::Uhash<>> const presets;
+
+    /**
+     * @brief Make the header of the test case, and store the maps it needs.
+     *
+     * @return The header that names the roots of the test case, with its hash
+     *         filled in.
+     */
+    LedgerHeader
+    makeCaseHeader()
+    {
+        auto const& testCase = GetParam();
+        auto const txHash = makeRootHash(family, testCase.txRoot, SHAMapType::TRANSACTION);
+        auto const accountHash = makeRootHash(family, testCase.stateRoot, SHAMapType::STATE);
+        EXPECT_EQ(txHash.isNonZero(), testCase.txRoot != Root::Zero);
+        EXPECT_EQ(accountHash.isNonZero(), testCase.stateRoot != Root::Zero);
+        return makeHeader(txHash, accountHash);
+    }
 };
 
 TEST_P(LedgerLoadTest, freezes_the_ledger_only_when_loaded)
 {
     auto const& testCase = GetParam();
-
-    auto const txHash = makeRootHash(family, testCase.txRoot, SHAMapType::TRANSACTION);
-    auto const accountHash = makeRootHash(family, testCase.stateRoot, SHAMapType::STATE);
-    ASSERT_EQ(txHash.isNonZero(), testCase.txRoot != Root::Zero);
-    ASSERT_EQ(accountHash.isNonZero(), testCase.stateRoot != Root::Zero);
-    auto const header = makeHeader(txHash, accountHash);
+    auto const header = makeCaseHeader();
 
     // The start value is the opposite of the expected one, to show that the constructor sets it.
     bool loaded = !testCase.loaded;
@@ -250,6 +294,42 @@ TEST_P(LedgerLoadTest, freezes_the_ledger_only_when_loaded)
     EXPECT_EQ(ledger.isImmutable(), testCase.loaded);
     EXPECT_EQ(ledger.txMap().isImmutable(), testCase.loaded);
     EXPECT_EQ(ledger.stateMap().isImmutable(), testCase.loaded);
+
+    // A map has the hash that the header names, unless its root is missing. Then the map is empty.
+    EXPECT_EQ(
+        ledger.txMap().getHash().asUInt256(),
+        testCase.txRoot == Root::Missing ? UInt256{} : header.txHash);
+    EXPECT_EQ(
+        ledger.stateMap().getHash().asUInt256(),
+        testCase.stateRoot == Root::Missing ? UInt256{} : header.accountHash);
+
+    // Without the acquire flag, the constructor requests no ledger.
+    EXPECT_TRUE(family.acquires.empty());
+}
+
+TEST_P(LedgerLoadTest, acquires_only_a_ledger_that_is_not_loaded)
+{
+    auto const& testCase = GetParam();
+    auto header = makeCaseHeader();
+
+    // The header carries a hash that does not match its content.
+    auto const ledgerHash = header.hash;
+    header.hash = UInt256{2};
+    ASSERT_NE(header.hash, ledgerHash);
+
+    bool loaded = !testCase.loaded;
+    Ledger const ledger{
+        header, loaded, /*acquire=*/true, Rules{presets}, Fees{}, family, family.journal()};
+
+    EXPECT_EQ(loaded, testCase.loaded);
+
+    // A ledger that is not loaded is requested one time, by the hash of the header content.
+    ASSERT_EQ(family.acquires.size(), testCase.loaded ? 0uz : 1uz);
+    if (!testCase.loaded)
+    {
+        EXPECT_EQ(family.acquires.front().hash, ledgerHash);
+        EXPECT_EQ(family.acquires.front().seq, header.seq);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(

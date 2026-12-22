@@ -121,7 +121,8 @@ public:
      * @param loaded Set to false when a map root is missing from the store or
      *        setup() fails, and to true otherwise.
      * @param acquire If true, acquires the ledger if not found locally.
-     * @param rules The rules in force for this ledger.
+     * @param rules The rules that supply the presets. setup() combines these
+     *        presets with the amendments that the ledger state records.
      * @param fees The fee defaults.
      * @param family The family whose store supplies the map nodes.
      * @param j The journal to log through.
