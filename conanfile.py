@@ -208,11 +208,8 @@ class Xrpl(ConanFile):
         libxrpl.includedirs = ["include", "include/xrpl/proto"]
         libxrpl.requires = [
             "boost::headers",
-            "boost::chrono",
             "boost::context",
-            "boost::date_time",
             "boost::filesystem",
-            "boost::json",
             "boost::program_options",
             "boost::process",
             "boost::regex",
