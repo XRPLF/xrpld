@@ -511,7 +511,7 @@ struct DigestCacheTest : ::testing::Test
 {
 };
 
-using CachedHasherTypes = ::testing::Types<Sha256Hasher, Sha512Hasher>;
+using CachedHasherTypes = ::testing::Types<Sha256Hasher, Sha512Hasher, Ripemd160Hasher>;
 TYPED_TEST_SUITE(DigestCacheTest, CachedHasherTypes);
 
 // A hasher that ends without a digest leaves a partial block in its context. The next hasher of
