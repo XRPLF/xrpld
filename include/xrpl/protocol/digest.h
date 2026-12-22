@@ -28,7 +28,7 @@ struct EvpMdCtxDeleter
     /**
      * @brief The per-thread cache that takes a context back.
      */
-    enum class Cache : std::uint8_t { None, Sha256, Sha512 };
+    enum class Cache : std::uint8_t { None, Sha256, Sha512, Ripemd160 };
 
     Cache cache{Cache::None};
 
@@ -180,8 +180,13 @@ public:
  * @brief RIPEMD-160 digest.
  *
  * The hasher owns an OpenSSL digest context on the heap, which holds the state. The hasher can be
- * moved but not copied. A moved-from hasher can only be destroyed or assigned to. OpenSSL clears
- * the state when the hasher is destroyed.
+ * moved but not copied. A moved-from hasher can only be destroyed or assigned to.
+ *
+ * On Linux, when a hasher ends, its context goes into a cache of the thread that destroys the
+ * hasher, and the next hasher of that thread takes it. The cache holds one context. A finished
+ * hasher leaves the digest state in the cached context until the next hasher starts. So do not use
+ * this hasher for a secret message whose digest is also secret. The library uses it for account
+ * and node identifiers, which are public.
  *
  * @note If memory runs out while the hasher starts, the constructor throws std::bad_alloc. Any
  *       other OpenSSL failure stops the process with logicError, with the OpenSSL error text in

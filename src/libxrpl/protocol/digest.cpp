@@ -303,6 +303,9 @@ detail::EvpMdCtxDeleter::operator()(EVP_MD_CTX* ctx) const noexcept
         case Cache::Sha512:
             target = &threadCache<Cache::Sha512>();
             break;
+        case Cache::Ripemd160:
+            target = &threadCache<Cache::Ripemd160>();
+            break;
         case Cache::None:
             break;
     }
@@ -358,7 +361,7 @@ operator ResultType() noexcept
 }
 
 Ripemd160Hasher::Ripemd160Hasher()
-    : ctx_(startDigest<detail::EvpMdCtxDeleter::Cache::None>(ripemd160Algorithm()))
+    : ctx_(startDigest<detail::EvpMdCtxDeleter::Cache::Ripemd160>(ripemd160Algorithm()))
 {
 }
 
