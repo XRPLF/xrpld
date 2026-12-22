@@ -115,6 +115,10 @@ else()
     add_link_options(-rdynamic)
     if(is_linux)
         add_link_options(LINKER:-z,relro,-z,now,--build-id)
+        # Only keep a dependency on a shared library whose symbols are used.
+        # The Boost recipe adds libquadmath with gcc on x86,
+        # also when Boost is built without it.
+        add_link_options(LINKER:--as-needed)
         # libgcc stays dynamic:
         # with -static-libgcc, an exception thrown from a std::call_once callable
         # hangs or crashes, depending on glibc.
