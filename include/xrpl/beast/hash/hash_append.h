@@ -165,7 +165,7 @@ struct IsContiguouslyHashable<T[N], HashAlgorithm>
     : public std::integral_constant<
           bool,
           IsUniquelyRepresented<T[N]>::value &&
-              (sizeof(T) == 1 || HashAlgorithm::endian == boost::endian::order::native)>
+              (sizeof(T) == 1 || HashAlgorithm::kEndian == boost::endian::order::native)>
 {
     explicit IsContiguouslyHashable() = default;
 };
@@ -248,6 +248,11 @@ void
 hash_append(Hasher& h, T (&a)[N]) noexcept
     requires(!IsContiguouslyHashable<T, Hasher>::value);
 
+template <class Hasher, class T, std::size_t N>
+void
+hash_append(Hasher& h, T (&a)[N]) noexcept
+    requires(IsContiguouslyHashable<T, Hasher>::value);
+
 template <class Hasher, class CharT, class Traits, class Alloc>
 void
 hash_append(Hasher& h, std::basic_string<CharT, Traits, Alloc> const& s) noexcept
@@ -312,6 +317,26 @@ hash_append(Hasher& h, T (&a)[N]) noexcept
 {
     for (auto const& t : a)
         hash_append(h, t);
+}
+
+/**
+ * @brief Append an array of contiguously hashable elements to a hasher, in one update.
+ *
+ * Without this overload, the scalar overload for pointers is as good a match for an array as the
+ * scalar overload for contiguously hashable types, and the call is ambiguous.
+ *
+ * @tparam Hasher The hasher type.
+ * @tparam T The element type.
+ * @tparam N The number of elements.
+ * @param h The hasher.
+ * @param a The array.
+ */
+template <class Hasher, class T, std::size_t N>
+inline void
+hash_append(Hasher& h, T (&a)[N]) noexcept
+    requires(IsContiguouslyHashable<T, Hasher>::value)
+{
+    h(static_cast<void const*>(a), sizeof(a));
 }
 
 // basic_string
