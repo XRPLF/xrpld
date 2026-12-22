@@ -53,7 +53,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install pytest
+      - name: Install requirements
         run: pip install --require-hashes -r .github/scripts/requirements.txt
 
       - name: Test check_doxygen_style.py
