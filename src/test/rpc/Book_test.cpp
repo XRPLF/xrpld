@@ -1889,6 +1889,140 @@ public:
         }
     }
 
+    // Subscribe to the book that streams offers selling USD for XRP: the open
+    // book when domainID is empty, otherwise that domain's book.
+    static std::unique_ptr<WSClient>
+    subscribeUsdToXrpStream(
+        jtx::Env& env,
+        jtx::Account const& gw,
+        std::optional<UInt256> const& domainID)
+    {
+        auto wsc = makeWSClient(env.app().config());
+        json::Value books;
+        books[jss::books] = json::ValueType::Array;
+        auto& j = books[jss::books].append(json::ValueType::Object);
+        j[jss::taker_gets][jss::currency] = "XRP";
+        j[jss::taker_pays][jss::currency] = "USD";
+        j[jss::taker_pays][jss::issuer] = gw.human();
+        if (domainID)
+            j[jss::domain] = to_string(*domainID);
+        auto const jv = wsc->invoke("subscribe", books);
+        if (jv[jss::status] != "success")
+            return nullptr;
+        return wsc;
+    }
+
+    // Check that the stream gets the transaction of type txType sent by
+    // account, and nothing else.
+    static bool
+    listenToTx(
+        std::unique_ptr<WSClient> const& wsc,
+        jtx::Account const& account,
+        json::StaticString const& txType)
+    {
+        using namespace std::chrono_literals;
+        auto const found = wsc->findMsg(5s, [&](auto const& jv) {
+            auto const& t = jv[jss::transaction];
+            return t[jss::TransactionType] == txType && t[jss::Account] == account.human();
+        });
+        return found && !wsc->getMsg(10ms);
+    }
+
+    void
+    testStreamDomainOffer()
+    {
+        testcase("StreamDomainOffer");
+        using namespace jtx;
+        using namespace std::chrono_literals;
+
+        FeatureBitset const all{
+            jtx::testableAmendments() | featurePermissionedDomains | featureCredentials |
+                featurePermissionedDEX,
+        };
+
+        Env env(*this, all);
+        PermissionedDEX const permDex(env);
+        auto const alice = permDex.alice;
+        auto const bob = permDex.bob;
+        auto const carol = permDex.carol;
+        auto const domainID = permDex.domainID;
+        auto const gw = permDex.gw;
+        auto const usd = permDex.usd;
+
+        auto const wscOpen = subscribeUsdToXrpStream(env, gw, std::nullopt);
+        auto const wscDomain = subscribeUsdToXrpStream(env, gw, domainID);
+        if (!BEAST_EXPECT(wscOpen && wscDomain))
+            return;
+
+        // Create the domain offer: only the domain book sees it.
+        env(offer(alice, XRP(10), usd(10)), Domain(domainID));
+        env.close();
+        BEAST_EXPECT(listenToTx(wscDomain, alice, jss::OfferCreate));
+        BEAST_EXPECT(!wscOpen->getMsg(10ms));
+
+        // Partially fill the domain offer: only the domain book sees it.
+        env(offer(bob, usd(4), XRP(4)), Domain(domainID));
+        env.close();
+        BEAST_EXPECT(listenToTx(wscDomain, bob, jss::OfferCreate));
+        BEAST_EXPECT(!wscOpen->getMsg(10ms));
+
+        // Fill the rest, deleting the domain offer: only the domain book
+        // sees it.
+        env(offer(carol, usd(6), XRP(6)), Domain(domainID));
+        env.close();
+        BEAST_EXPECT(listenToTx(wscDomain, carol, jss::OfferCreate));
+        BEAST_EXPECT(!wscOpen->getMsg(10ms));
+        BEAST_EXPECT(expectOffers(env, alice, 0));
+    }
+
+    void
+    testStreamHybridOffer()
+    {
+        testcase("StreamHybridOffer");
+        using namespace jtx;
+
+        FeatureBitset const all{
+            jtx::testableAmendments() | featurePermissionedDomains | featureCredentials |
+                featurePermissionedDEX,
+        };
+
+        Env env(*this, all);
+        PermissionedDEX const permDex(env);
+        auto const alice = permDex.alice;
+        auto const bob = permDex.bob;
+        auto const carol = permDex.carol;
+        auto const domainID = permDex.domainID;
+        auto const gw = permDex.gw;
+        auto const usd = permDex.usd;
+
+        auto const wscOpen = subscribeUsdToXrpStream(env, gw, std::nullopt);
+        auto const wscDomain = subscribeUsdToXrpStream(env, gw, domainID);
+        if (!BEAST_EXPECT(wscOpen && wscDomain))
+            return;
+
+        // A hybrid offer is in both books, so both books see every change
+        // to it.
+
+        // Create the hybrid offer.
+        env(offer(alice, XRP(10), usd(10)), Domain(domainID), Txflags(tfHybrid));
+        env.close();
+        BEAST_EXPECT(listenToTx(wscDomain, alice, jss::OfferCreate));
+        BEAST_EXPECT(listenToTx(wscOpen, alice, jss::OfferCreate));
+
+        // Partially fill it from the open book.
+        env(offer(bob, usd(4), XRP(4)));
+        env.close();
+        BEAST_EXPECT(listenToTx(wscDomain, bob, jss::OfferCreate));
+        BEAST_EXPECT(listenToTx(wscOpen, bob, jss::OfferCreate));
+
+        // Fill the rest from the domain, deleting the hybrid offer.
+        env(offer(carol, usd(6), XRP(6)), Domain(domainID));
+        env.close();
+        BEAST_EXPECT(listenToTx(wscDomain, carol, jss::OfferCreate));
+        BEAST_EXPECT(listenToTx(wscOpen, carol, jss::OfferCreate));
+        BEAST_EXPECT(expectOffers(env, alice, 0));
+    }
+
     void
     run() override
     {
@@ -1909,6 +2043,8 @@ public:
         testBookOfferFundedTakerPays();
         testTrackDomainOffer();
         testTrackHybridOffer();
+        testStreamDomainOffer();
+        testStreamHybridOffer();
     }
 };
 

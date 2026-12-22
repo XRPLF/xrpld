@@ -368,23 +368,26 @@ affectedBooks(AcceptedLedgerTx const& alTx, beast::Journal const& j)
                     if (auto data = dynamic_cast<STObject const*>(node.peekAtPField(field)); data &&
                         data->isFieldPresent(sfTakerPays) && data->isFieldPresent(sfTakerGets))
                     {
-                        result.emplace(
-                            data->getFieldAmount(sfTakerGets).asset(),
-                            data->getFieldAmount(sfTakerPays).asset(),
-                            (*data)[~sfDomainID]);
+                        auto const in = data->getFieldAmount(sfTakerGets).asset();
+                        auto const out = data->getFieldAmount(sfTakerPays).asset();
+                        auto const domain = (*data)[~sfDomainID];
+                        result.emplace(in, out, domain);
+
+                        // A hybrid offer is in its domain's book and in the
+                        // open book.
+                        if (domain && (((*data)[~sfFlags].value_or(0) & lsfHybrid) != 0u))
+                            result.emplace(in, out, std::nullopt);
                     }
                 };
 
-                if (node.getFName() == sfModifiedNode)
-                {
-                    extract(sfPreviousFields);
-                }
-                else if (node.getFName() == sfCreatedNode)
+                if (node.getFName() == sfCreatedNode)
                 {
                     extract(sfNewFields);
                 }
-                else if (node.getFName() == sfDeletedNode)
+                else if (node.getFName() == sfModifiedNode || node.getFName() == sfDeletedNode)
                 {
+                    // Not PreviousFields: DomainID and Flags never change, so
+                    // they are never in it.
                     extract(sfFinalFields);
                 }
             }
