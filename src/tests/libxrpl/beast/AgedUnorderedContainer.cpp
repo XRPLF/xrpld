@@ -1230,4 +1230,28 @@ TEST(AgedUnorderedContainer, removal_does_not_copy_the_hash_function)
     EXPECT_EQ(log.live, 0u);
 }
 
+TEST(AgedUnorderedContainer, insert_keeps_the_load_factor_at_or_below_the_maximum)
+{
+    // With 53 buckets, the product of this maximum load factor and the number of buckets rounds
+    // up to 156, and 156 elements for 53 buckets round to a load factor above the maximum.
+    constexpr float kMaxLoad = 0x1.78c134p+1f;
+    constexpr std::size_t kCount = 400;
+    Clock clock;
+    Map map(clock);
+    map.maxLoadFactor(kMaxLoad);
+    ASSERT_EQ(map.maxLoadFactor(), kMaxLoad);
+    // The largest load factor that an insertion can leave.
+    auto const limit = map.maxLoadFactor();
+
+    for (auto i = 0uz; i < kCount; ++i)
+    {
+        map.emplace(i, i);
+        ASSERT_LE(map.loadFactor(), limit) << i;
+        // An empty range does not change the container.
+        std::vector<Map::ValueType> const none;
+        map.insert(none.begin(), none.end());
+        ASSERT_EQ(map.size(), i + 1);
+    }
+}
+
 }  // namespace beast
