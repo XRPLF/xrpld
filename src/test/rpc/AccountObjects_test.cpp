@@ -1910,6 +1910,153 @@ public:
     }
 
     void
+    testForeignDirectoryMarker()
+    {
+        // Issue #8957: account_objects accepted a marker whose directory page
+        // belongs to another account's owner directory, returned that other
+        // account's objects, and then continued in the requested account's
+        // directory, skipping pages.
+        testcase("foreign directory marker");
+
+        using namespace jtx;
+        Env env(*this);
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+        env(ticket::create(alice, 40));
+        env(ticket::create(bob, 40));
+        env.close();
+
+        auto const request = [&env](
+                                 Account const& account,
+                                 unsigned limit,
+                                 std::optional<std::string> marker = std::nullopt,
+                                 std::optional<std::string> type = std::nullopt) {
+            json::Value params;
+            params[jss::account] = account.human();
+            params[jss::limit] = limit;
+            if (marker)
+                params[jss::marker] = *marker;
+            if (type)
+                params[jss::type] = *type;
+            return env.rpc("json", "account_objects", to_string(params))[jss::result];
+        };
+
+        auto const isInvalidMarker = [](json::Value const& r) {
+            return r[jss::error] == "invalidParams" && r[jss::error_code] == RpcInvalidParams &&
+                r[jss::error_message] == "Invalid field 'marker'.";
+        };
+
+        auto const indexesOf = [](json::Value const& objects) {
+            std::vector<std::string> ids;
+            for (auto const& o : objects)
+                ids.push_back(o["index"].asString());
+            return ids;
+        };
+
+        // Walk every page of an account and return the object indexes.
+        auto const walk = [&](Account const& account, unsigned limit) {
+            std::vector<std::string> ids;
+            std::optional<std::string> marker;
+            // Termination guard: with limit 1 the walk needs 42 pages. If a
+            // pagination regression keeps returning a marker, fail the test
+            // instead of looping forever.
+            constexpr unsigned maxPages = 128;
+            unsigned pages = 0;
+            for (;;)
+            {
+                if (!BEAST_EXPECT(++pages <= maxPages))
+                    break;
+                auto const r = request(account, limit, marker);
+                if (!BEAST_EXPECT(!r.isMember(jss::error)))
+                    break;
+                auto const page = indexesOf(r[jss::account_objects]);
+                ids.insert(ids.end(), page.begin(), page.end());
+                if (!r.isMember(jss::marker))
+                    break;
+                marker = r[jss::marker].asString();
+            }
+            return ids;
+        };
+
+        auto const aliceAll = indexesOf(request(alice, 400)[jss::account_objects]);
+        auto const bobAll = indexesOf(request(bob, 400)[jss::account_objects]);
+        BEAST_EXPECT(aliceAll.size() == 40);
+        BEAST_EXPECT(bobAll.size() == 40);
+
+        // Markers on bob's root page and on bob's second page.
+        auto const bobRootMarker = request(bob, 5)[jss::marker].asString();
+        auto const bobSecondMarker = request(bob, 35)[jss::marker].asString();
+        BEAST_EXPECT(
+            bobRootMarker.substr(0, bobRootMarker.find(',')) ==
+            to_string(keylet::ownerDir(bob.id()).key));
+        BEAST_EXPECT(
+            bobSecondMarker.substr(0, bobSecondMarker.find(',')) !=
+            to_string(keylet::ownerDir(bob.id()).key));
+
+        // Reproduction from the issue: bob's marker used for alice.
+        BEAST_EXPECT(isInvalidMarker(request(alice, 400, bobRootMarker)));
+
+        // Bob's second page used for alice.
+        BEAST_EXPECT(isInvalidMarker(request(alice, 400, bobSecondMarker)));
+
+        // The reverse direction, and with a type filter.
+        auto const aliceRootMarker = request(alice, 5)[jss::marker].asString();
+        BEAST_EXPECT(isInvalidMarker(request(bob, 400, aliceRootMarker)));
+        BEAST_EXPECT(isInvalidMarker(request(alice, 400, bobRootMarker, "ticket")));
+
+        // A book directory page is not part of the account's owner directory.
+        {
+            Account const gw{"gw"};
+            env.fund(XRP(10000), gw);
+            env.trust(gw["USD"](1000), alice);
+            env(pay(gw, alice, gw["USD"](100)));
+            env(offer(alice, XRP(100), gw["USD"](1)), Txflags(tfPassive));
+            env.close();
+
+            // The offer's BookDirectory names the root page of the book
+            // directory that holds it, and the offer itself is on that page.
+            std::optional<std::string> bookMarker;
+            for (auto const& o : request(alice, 400, std::nullopt, "offer")[jss::account_objects])
+            {
+                bookMarker = o[sfBookDirectory.jsonName].asString() + ',' + o["index"].asString();
+            }
+            if (BEAST_EXPECT(bookMarker.has_value()))
+            {
+                UInt256 bookIndex;
+                BEAST_EXPECT(bookIndex.parseHex(bookMarker->substr(0, bookMarker->find(','))));
+                auto const book = env.closed()->read({ltDIR_NODE, bookIndex});
+                BEAST_EXPECT(
+                    book && book->getFieldH256(sfRootIndex) != keylet::ownerDir(alice.id()).key);
+                BEAST_EXPECT(isInvalidMarker(request(alice, 400, bookMarker)));
+            }
+
+            // alice now also owns the trust line and the offer.
+        }
+
+        // Valid markers of alice still resume correctly on every page,
+        // including her second directory page.
+        auto const aliceAfterOffer = indexesOf(request(alice, 400)[jss::account_objects]);
+        BEAST_EXPECT(aliceAfterOffer.size() == 42);
+        for (unsigned limit : {1u, 5u, 32u, 33u, 40u})
+            BEAST_EXPECT(walk(alice, limit) == aliceAfterOffer);
+
+        auto const aliceSecondMarker = request(alice, 35)[jss::marker].asString();
+        auto const resumed = request(alice, 400, aliceSecondMarker);
+        BEAST_EXPECT(!resumed.isMember(jss::error));
+        BEAST_EXPECT(
+            indexesOf(resumed[jss::account_objects]).size() == aliceAfterOffer.size() - 35);
+
+        // A zero dirIndex still means "start of the owner directory".
+        auto const zeroDir =
+            request(alice, 400, "0," + aliceRootMarker.substr(aliceRootMarker.find(',') + 1));
+        BEAST_EXPECT(!zeroDir.isMember(jss::error));
+        BEAST_EXPECT(indexesOf(zeroDir[jss::account_objects]) == aliceAfterOffer);
+    }
+
+    void
     run() override
     {
         testErrors();
@@ -1923,6 +2070,7 @@ public:
         testAccountObjectDoesNotShowCancelledOffers();
         testDeletionBlockersProposal();
         testDeletionBlockersLoan();
+        testForeignDirectoryMarker();
     }
 };
 
