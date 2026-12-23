@@ -35,6 +35,9 @@ struct NotAnException
 
 class ThrowingBackendFactory::Backend final : public node_store::Backend
 {
+    ThrowingBackendFactory& factory_;
+    std::unique_ptr<node_store::Backend> inner_;
+
 public:
     /**
      * @brief Construct the backend.
@@ -47,30 +50,58 @@ public:
     {
     }
 
+    /**
+     * @brief Get the name of the inner backend.
+     *
+     * @return The name.
+     */
     std::string
     getName() override
     {
         return inner_->getName();
     }
 
+    /**
+     * @brief Open the inner backend.
+     *
+     * @param createIfMissing Whether to create the database if it does not exist.
+     */
     void
     open(bool createIfMissing) override
     {
         inner_->open(createIfMissing);
     }
 
+    /**
+     * @brief Get whether the inner backend is open.
+     *
+     * @return Whether it is open.
+     */
     bool
     isOpen() override
     {
         return inner_->isOpen();
     }
 
+    /**
+     * @brief Close the inner backend.
+     */
     void
     close() override
     {
         inner_->close();
     }
 
+    /**
+     * @brief Fetch one object from the inner backend, or fail.
+     *
+     * The read fails in the way that the factory is armed for, or throws when its key is marked
+     * as bad. A read that the factory holds at a gate waits for the release and then throws.
+     *
+     * @param hash The hash of the object.
+     * @param pObject Where to put the object.
+     * @return The result of the inner backend, or the status that the factory is armed with.
+     */
     node_store::Status
     fetch(UInt256 const& hash, std::shared_ptr<NodeObject>* pObject) override
     {
@@ -86,7 +117,7 @@ public:
         if (failure == Failure::Status)
             return factory_.status_.load();
 
-        ++factory_.thrown_;
+        ++factory_.throwCount_;
         if (failure == Failure::Other)
         {
             // The type is not a std::exception on purpose, to reach a catch-all handler.
@@ -96,6 +127,11 @@ public:
         Throw<std::runtime_error>(kReadError);
     }
 
+    /**
+     * @brief Store a copy of one object in the inner backend.
+     *
+     * @param object The object to store.
+     */
     void
     store(std::shared_ptr<NodeObject> const& object) override
     {
@@ -103,9 +139,14 @@ public:
         // cache of the node database is the only owner of its object and a sweep can drop it.
         inner_->store(
             NodeObject::createObject(
-                object->getType(), Blob{object->getData()}, object->getHash()));
+                object->getType(), Blob(object->getData()), object->getHash()));
     }
 
+    /**
+     * @brief Store a copy of each object of a batch in the inner backend.
+     *
+     * @param batch The objects to store.
+     */
     void
     storeBatch(node_store::Batch const& batch) override
     {
@@ -113,48 +154,62 @@ public:
             store(object);
     }
 
+    /**
+     * @brief Synchronize the inner backend.
+     */
     void
     sync() override
     {
         inner_->sync();
     }
 
+    /**
+     * @brief Visit every object of the inner backend.
+     *
+     * @param visitor The function to call with each object.
+     */
     void
-    forEach(std::function<void(std::shared_ptr<NodeObject>)> f) override
+    forEach(std::function<void(std::shared_ptr<NodeObject>)> visitor) override
     {
-        inner_->forEach(std::move(f));
+        inner_->forEach(std::move(visitor));
     }
 
+    /**
+     * @brief Get the number of pending writes of the inner backend.
+     *
+     * @return The number of writes.
+     */
     int
     getWriteLoad() override
     {
         return inner_->getWriteLoad();
     }
 
+    /**
+     * @brief Make the inner backend remove its contents when it is destroyed.
+     */
     void
     setDeletePath() override
     {
         inner_->setDeletePath();
     }
 
+    /**
+     * @brief Get the number of file descriptors that the inner backend needs.
+     *
+     * @return The number of file descriptors.
+     */
     [[nodiscard]] int
     fdRequired() const override
     {
         return inner_->fdRequired();
     }
-
-private:
-    ThrowingBackendFactory& factory_;
-    std::unique_ptr<node_store::Backend> inner_;
 };
 
 void
 ThrowingBackendFactory::Gate::hold()
 {
-    {
-        std::scoped_lock const lock(mutex_);
-        entered_ = true;
-    }
+    *entered_.lock() = true;
     arrived_.notify_all();
     released_.wait();
 }
@@ -162,8 +217,8 @@ ThrowingBackendFactory::Gate::hold()
 bool
 ThrowingBackendFactory::Gate::waitForRead()
 {
-    std::unique_lock lock(mutex_);
-    return arrived_.wait_for(lock, kHangGuard, [this] { return entered_; });
+    auto entered = entered_.lock<std::unique_lock>();
+    return arrived_.wait_for(entered, kHangGuard, [&entered] { return *entered; });
 }
 
 ThrowingBackendFactory::ThrowingBackendFactory()

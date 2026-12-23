@@ -15,7 +15,6 @@
 #include <cstddef>
 #include <latch>
 #include <memory>
-#include <mutex>
 #include <set>
 #include <string>
 
@@ -44,6 +43,13 @@ public:
      */
     class Gate
     {
+        static constexpr std::chrono::seconds kHangGuard{10};
+
+        // Whether the read reached the backend.
+        Mutex<bool> entered_;
+        std::condition_variable arrived_;
+        std::latch released_{1};
+
     public:
         /**
          * @brief Signal that the read reached the backend, and wait for the release.
@@ -68,25 +74,45 @@ public:
         {
             released_.count_down();
         }
-
-    private:
-        static constexpr std::chrono::seconds kHangGuard{10};
-
-        std::mutex mutex_;
-        std::condition_variable arrived_;
-        bool entered_ = false;
-        std::latch released_{1};
     };
+
+    /**
+     * @brief What a read does.
+     */
+    enum class Failure {
+        // The read works.
+        None,
+        // The read throws a std::runtime_error with the text kReadError.
+        StdException,
+        // The read throws a value that does not derive from std::exception.
+        Other,
+        // The read returns a status and no node. Set this with armStatus(), which gives the status.
+        Status,
+    };
+
+private:
+    /**
+     * @brief A backend that forwards to another backend, except that a read can throw, return a
+     * status, or wait at a gate first.
+     */
+    class Backend;
+
+    std::atomic<Failure> failure_{Failure::None};
+    std::atomic<node_store::Status> status_{node_store::Status::Ok};
+    std::atomic<std::size_t> throwCount_{0};
+    std::atomic<Gate*> gate_{nullptr};
+    Mutex<std::set<UInt256>> bad_;
+
+public:
+    /**
+     * @brief Remove the backend type from the node store manager.
+     */
+    ~ThrowingBackendFactory() override;
 
     /**
      * @brief Register the backend type with the node store manager.
      */
     ThrowingBackendFactory();
-
-    /**
-     * @brief Remove the backend type from the node store manager.
-     */
-    ~ThrowingBackendFactory() override;
 
     ThrowingBackendFactory(ThrowingBackendFactory const&) = delete;
     ThrowingBackendFactory&
@@ -122,37 +148,26 @@ public:
         beast::Journal journal) override;
 
     /**
-     * @brief Set whether every read throws.
+     * @brief Set what every read does from now on.
      *
-     * @param armed True to make every read throw, false to make the reads work.
+     * @param failure What every read does. For a read that returns a status, call armStatus().
      */
     void
-    arm(bool armed)
+    arm(Failure failure)
     {
-        failure_ = armed ? Failure::StdException : Failure::None;
+        failure_ = failure;
     }
 
     /**
      * @brief Make every read return a status, without an exception and without a node, as a
      * backend does that reports an error as a status.
      *
-     * Call arm(false) to make the reads work again.
+     * Call arm(Failure::None) to make the reads work again.
      *
      * @param status The status that every read returns.
      */
     void
     armStatus(node_store::Status status);
-
-    /**
-     * @brief Make every read throw a value that does not derive from std::exception.
-     *
-     * Call arm(false) to make the reads work again.
-     */
-    void
-    armNotAnException()
-    {
-        failure_ = Failure::Other;
-    }
 
     /**
      * @brief Make every read of one key throw, as a record that does not decode does.
@@ -170,7 +185,7 @@ public:
      * @param gate The gate, which must outlive the read.
      */
     void
-    holdNextRead(Gate& gate)
+    holdNextReadThenThrow(Gate& gate)
     {
         gate_ = &gate;
     }
@@ -181,20 +196,12 @@ public:
      * @return The number of reads.
      */
     [[nodiscard]] std::size_t
-    thrown() const
+    throwCount() const
     {
-        return thrown_;
+        return throwCount_;
     }
 
 private:
-    /**
-     * @brief A backend that forwards to another backend, except that a read can throw, return a
-     * status, or wait at a gate first.
-     */
-    class Backend;
-
-    enum class Failure { None, StdException, Other, Status };
-
     /**
      * @brief Get the way the read of one key fails.
      *
@@ -203,12 +210,6 @@ private:
      */
     [[nodiscard]] Failure
     failureFor(UInt256 const& key) const;
-
-    std::atomic<Failure> failure_{Failure::None};
-    std::atomic<node_store::Status> status_{node_store::Status::Ok};
-    std::atomic<std::size_t> thrown_{0};
-    std::atomic<Gate*> gate_{nullptr};
-    Mutex<std::set<UInt256>> bad_;
 };
 
 }  // namespace xrpl::test

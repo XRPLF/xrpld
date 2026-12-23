@@ -164,7 +164,7 @@ struct NodeStoreReadFailure_test : public beast::unit_test::Suite
 
         BEAST_EXPECT(!env.app().isStopping());
 
-        store.arm(true);
+        store.arm(ThrowingNodeStore::Failure::StdException);
         for (auto i = 0uz; i < node_store::Database::kMaxFailedReadKeys; ++i)
             BEAST_EXPECT(readThrows(env, i));
 

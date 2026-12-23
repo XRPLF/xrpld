@@ -13,11 +13,11 @@ namespace xrpl::test {
 std::unique_ptr<Config>
 ThrowingNodeStore::makeConfig() const
 {
-    auto cfg = jtx::envconfig();
-    cfg->overwrite(Sections::kNodeDatabase, Keys::kType, getName());
-    cfg->overwrite(Sections::kNodeDatabase, Keys::kPath, path_);
-    cfg->overwrite(Sections::kNodeDatabase, Keys::kCacheAge, "0");
-    return cfg;
+    auto config = jtx::envconfig();
+    config->overwrite(Sections::kNodeDatabase, Keys::kType, getName());
+    config->overwrite(Sections::kNodeDatabase, Keys::kPath, path_);
+    config->overwrite(Sections::kNodeDatabase, Keys::kCacheAge, "0");
+    return config;
 }
 
 }  // namespace xrpl::test

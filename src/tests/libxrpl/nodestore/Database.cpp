@@ -211,6 +211,8 @@ TEST(NodeStoreDatabase, memory_earliest_seq)
 
 namespace {
 
+using Failure = test::ThrowingBackendFactory::Failure;
+
 /**
  * @brief A signal that one thread sets and that another thread waits for.
  */
@@ -309,8 +311,8 @@ struct NodeStoreReadHealthTest : public ::testing::Test
     void
     failReads(std::size_t first, std::size_t count)
     {
-        factory.arm(true);
-        ScopeExit const disarm{[this] { factory.arm(false); }};
+        factory.arm(Failure::StdException);
+        ScopeExit const disarm{[this] { factory.arm(Failure::None); }};
         for (auto i = first; i < first + count; ++i)
             EXPECT_TRUE(readThrows(*db, keys[i]->getHash()));
     }
@@ -335,7 +337,7 @@ TEST_F(NodeStoreReadHealthTest, unhealthy_after_failures_of_different_records)
     failReads(0, Database::kMaxFailedReadKeys - 1);
     EXPECT_TRUE(db->areReadsHealthy());
 
-    factory.arm(true);
+    factory.arm(Failure::StdException);
     EXPECT_TRUE(readThrows(*db, keys[Database::kMaxFailedReadKeys - 1]->getHash()));
     EXPECT_FALSE(db->areReadsHealthy());
 }
@@ -382,7 +384,7 @@ TEST_F(NodeStoreReadHealthTest, io_status_of_different_records_makes_the_reads_u
     EXPECT_FALSE(readThrows(*db, keys[Database::kMaxFailedReadKeys - 1]->getHash()));
     EXPECT_FALSE(db->areReadsHealthy());
 
-    factory.arm(false);
+    factory.arm(Failure::None);
     EXPECT_FALSE(readThrows(*db, keys[Database::kMaxFailedReadKeys]->getHash()));
     EXPECT_TRUE(db->areReadsHealthy());
 }
@@ -569,7 +571,7 @@ TEST_P(NodeStoreRotatingFailingBackendTest, makes_the_reads_unhealthy)
 
     if (expectThrow == ExpectThrow::Yes)
     {
-        factory.arm(true);
+        factory.arm(Failure::StdException);
     }
     else
     {
@@ -615,16 +617,16 @@ TEST_F(NodeStoreRotatingReadHealthTest, record_found_in_archive_does_not_hide_a_
 TEST_F(NodeStoreRotatingReadHealthTest, a_fetch_without_an_error_resets_the_count)
 {
     makeDatabase(working, failing);
-    factory.arm(true);
+    factory.arm(Failure::StdException);
     fetchRecords(0, Database::kMaxFailedReadKeys - 1, ExpectThrow::Yes);
 
-    factory.arm(false);
+    factory.arm(Failure::None);
     fetchRecords(Database::kMaxFailedReadKeys, 1, ExpectThrow::No);
     EXPECT_TRUE(db->areReadsHealthy());
 
     // The count starts again: other records can fail up to the same limit. Without the reset,
     // the first of them makes the reads unhealthy.
-    factory.arm(true);
+    factory.arm(Failure::StdException);
     expectUnhealthyAtLimit(Database::kMaxFailedReadKeys + 1, ExpectThrow::Yes);
 }
 

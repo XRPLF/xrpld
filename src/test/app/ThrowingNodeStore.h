@@ -23,6 +23,11 @@ namespace xrpl::test {
  */
 class ThrowingNodeStore final : public ThrowingBackendFactory
 {
+    // The number of objects made so far, which gives each object its own path.
+    static inline std::atomic<std::size_t> created{0};
+
+    std::string const path_{std::format("ThrowingNodeStore-{}", created++)};
+
 public:
     /**
      * @brief Make the configuration of an Env that keeps its nodes in a backend of this type.
@@ -37,12 +42,6 @@ public:
      */
     [[nodiscard]] std::unique_ptr<Config>
     makeConfig() const;
-
-private:
-    // The number of objects made so far, which gives each object its own path.
-    static inline std::atomic<std::size_t> created{0};
-
-    std::string const path_{std::format("ThrowingNodeStore-{}", created++)};
 };
 
 }  // namespace xrpl::test
