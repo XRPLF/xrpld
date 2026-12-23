@@ -19,7 +19,9 @@
 
 #include <atomic>
 #include <cstddef>
+#include <format>
 #include <functional>
+#include <latch>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -31,14 +33,35 @@ namespace xrpl::test {
  * @brief A node store backend type whose reads throw on demand.
  *
  * The object registers itself with the node store manager for its lifetime. An Env configured
- * with config() keeps its nodes in a memory backend, and every read of that backend throws while
- * the object is armed, as a disk backend does on an I/O error.
+ * with config() keeps its nodes in a memory backend that no other object shares, and every read
+ * of that backend throws while the object is armed, as a disk backend does on an I/O error.
  *
  * @note Declare the object before the Env that uses it, so that it outlives the Env.
  */
 class ThrowingNodeStore final : public node_store::Factory
 {
 public:
+    /**
+     * @brief The message of the exception that a read throws.
+     */
+    static constexpr auto kReadError = "ThrowingNodeStore: the read failed";
+
+    /**
+     * @brief A gate that holds one read until the test releases it.
+     */
+    struct Gate
+    {
+        /**
+         * @brief Counted down by the read when it reaches the backend.
+         */
+        std::latch entered{1};
+
+        /**
+         * @brief Counted down by the test to let the read go on.
+         */
+        std::latch release{1};
+    };
+
     ThrowingNodeStore()
     {
         node_store::Manager::instance().insert(*this);
@@ -92,6 +115,9 @@ public:
     /**
      * @brief Make an Env configuration keep its nodes in a backend of this type.
      *
+     * The memory backend keeps one table for each path for the life of the process. The path is
+     * unique for this object, so the Env starts with an empty table.
+     *
      * The node database keeps a cache in front of the backend. A test that must read an object
      * it stored earlier from the backend needs the cache age at zero, so that a sweep of the node
      * database drops every cached object that nothing else holds. This function sets it, and
@@ -105,6 +131,7 @@ public:
     config(std::unique_ptr<Config> cfg) const
     {
         cfg->overwrite(Sections::kNodeDatabase, Keys::kType, getName());
+        cfg->overwrite(Sections::kNodeDatabase, Keys::kPath, path_);
         cfg->overwrite(Sections::kNodeDatabase, Keys::kCacheAge, "0");
         return cfg;
     }
@@ -143,6 +170,19 @@ public:
     }
 
     /**
+     * @brief Make the next read signal a gate, wait for its release, and then throw.
+     *
+     * This does not depend on the armed state, and it applies to one read only.
+     *
+     * @param gate The gate, which must outlive the read.
+     */
+    void
+    holdNextRead(Gate& gate)
+    {
+        gate_ = &gate;
+    }
+
+    /**
      * @brief Get the number of reads that threw.
      *
      * @return The number of reads.
@@ -156,7 +196,7 @@ public:
 private:
     /**
      * @brief A backend that forwards to another backend, except that a read throws while the
-     * factory is armed.
+     * factory is armed, or after a gate held it.
      */
     class Backend final : public node_store::Backend
     {
@@ -199,6 +239,14 @@ private:
         node_store::Status
         fetch(UInt256 const& hash, std::shared_ptr<NodeObject>* pObject) override
         {
+            if (auto* const gate = factory_.gate_.exchange(nullptr))
+            {
+                gate->entered.count_down();
+                gate->release.wait();
+                ++factory_.thrown_;
+                Throw<std::runtime_error>(kReadError);
+            }
+
             auto const failure = factory_.failure_.load();
             if (failure != Failure::None)
             {
@@ -209,7 +257,7 @@ private:
                     // NOLINTNEXTLINE(bugprone-std-exception-baseclass)
                     throw NotAnException{};
                 }
-                Throw<std::runtime_error>("ThrowingNodeStore: the read failed");
+                Throw<std::runtime_error>(kReadError);
             }
             return inner_->fetch(hash, pObject);
         }
@@ -275,8 +323,13 @@ private:
 
     enum class Failure { None, StdException, Other };
 
+    // The number of objects made so far, which gives each object its own path.
+    static inline std::atomic<std::size_t> created{0};
+
+    std::string const path_{std::format("ThrowingNodeStore-{}", created++)};
     std::atomic<Failure> failure_{Failure::None};
     std::atomic<std::size_t> thrown_{0};
+    std::atomic<Gate*> gate_{nullptr};
 };
 
 }  // namespace xrpl::test
