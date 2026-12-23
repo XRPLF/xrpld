@@ -2,8 +2,11 @@
 #include <test/jtx/Env.h>
 #include <test/jtx/envconfig.h>
 
+#include <xrpld/app/ledger/InboundLedgers.h>
+
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/Mutex.hpp>
+#include <xrpl/basics/scope.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
@@ -13,6 +16,7 @@
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/jss.h>
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <format>
@@ -137,7 +141,19 @@ public:
 struct LedgerCleaner_test : public beast::unit_test::Suite
 {
     /**
-     * @brief Get whether the cleaner reports itself idle, as the print admin command gives it.
+     * @brief Get what the cleaner reports about itself, as the print admin command gives it.
+     *
+     * @param env The environment to run in.
+     * @return The report of the cleaner.
+     */
+    static json::Value
+    getReport(jtx::Env& env)
+    {
+        return env.rpc("print", "ledgercleaner")[jss::result]["ledgercleaner"];
+    }
+
+    /**
+     * @brief Get whether the cleaner reports itself idle.
      *
      * @param env The environment to run in.
      * @return Whether the status of the cleaner is idle.
@@ -145,8 +161,23 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
     static bool
     isIdle(jtx::Env& env)
     {
-        auto const report = env.rpc("print", "ledgercleaner")[jss::result]["ledgercleaner"];
-        return report[jss::status] == "idle";
+        return getReport(env)[jss::status] == "idle";
+    }
+
+    /**
+     * @brief Empty the cache of the node database, so that the next read of a ledger header
+     * reaches the backend.
+     *
+     * A close leaves a job that can store the header again, which puts it back in the cache, so
+     * every queued job ends first.
+     *
+     * @param env The environment to run in, whose node database has a cache age of zero.
+     */
+    static void
+    emptyNodeCache(jtx::Env& env)
+    {
+        env.app().getJobQueue().rendezvous();
+        env.app().getNodeStore().sweep();
     }
 
     /**
@@ -203,10 +234,8 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
         auto const target = env.closed()->header().seq;
 
         // The node database cached what the closes stored. Emptied, so that the pass reads the
-        // ledger header from the backend, and that read throws. A close leaves a job that can store
-        // the header again, which puts it back in the cache, so every queued job ends first.
-        env.app().getJobQueue().rendezvous();
-        env.app().getNodeStore().sweep();
+        // ledger header from the backend, and that read throws.
+        emptyNodeCache(env);
         store.arm(failure);
         auto const outcome = cleanAndWait(env, passLogs, target);
         store.arm(ThrowingNodeStore::Failure::None);
@@ -283,6 +312,140 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
     }
 
     void
+    testFlags()
+    {
+        testcase("The status reports the flags of a request");
+
+        // Declared before the Env, which reads through both until the Env is gone.
+        ThrowingNodeStore store;
+        ThrowingNodeStore::Gate gate;
+        auto logs = std::make_unique<PassLogs>();
+        auto& passLogs = *logs;
+        jtx::Env env{*this, store.makeConfig(), std::move(logs), beast::Severity::Info};
+
+        env.close();
+        auto const target = env.closed()->header().seq;
+
+        // The status reports the flags only during a pass, so the pass waits at its first read of
+        // the backend, which is that of the ledger header.
+        emptyNodeCache(env);
+        store.holdNextReadThenContinue(gate);
+        {
+            // Runs on every way out of this block, so the pass always goes on and the Env can stop.
+            ScopeExit const release{[&gate] { gate.release(); }};
+
+            json::Value start;
+            start[jss::ledger] = target;
+            if (!BEAST_EXPECT(requestClean(env, start) == "success"))
+                return;
+            if (!BEAST_EXPECT(gate.waitForRead()))
+                return;
+
+            struct FlagCase
+            {
+                json::StaticString flag;
+                bool value;
+                std::string_view checkNodes;
+                std::string_view fixTxns;
+            };
+            static constexpr std::string_view kSet = "true";
+            static constexpr std::string_view kClear = "false";
+            auto const cases = std::to_array<FlagCase>({
+                {.flag = jss::full, .value = false, .checkNodes = kClear, .fixTxns = kClear},
+                {.flag = jss::fix_txns, .value = false, .checkNodes = kSet, .fixTxns = kClear},
+                {.flag = jss::check_nodes, .value = false, .checkNodes = kClear, .fixTxns = kSet},
+                {.flag = jss::full, .value = true, .checkNodes = kSet, .fixTxns = kSet},
+                {.flag = jss::fix_txns, .value = true, .checkNodes = kClear, .fixTxns = kSet},
+                {.flag = jss::check_nodes, .value = true, .checkNodes = kSet, .fixTxns = kClear},
+            });
+
+            // A request made during a pass replaces the flags of the status at once, and the held
+            // pass cannot end, so each status below is that of the request before it.
+            for (auto const& [flag, value, checkNodes, fixTxns] : cases)
+            {
+                // A request for one ledger sets the two flags and a request for a range clears
+                // them, so the value of each case differs from what the request gives without it.
+                json::Value params;
+                if (value)
+                {
+                    params[jss::min_ledger] = target;
+                    params[jss::max_ledger] = target;
+                }
+                else
+                {
+                    params[jss::ledger] = target;
+                }
+                params[flag] = value;
+                if (!BEAST_EXPECT(requestClean(env, params) == "success"))
+                    return;
+
+                auto const report = getReport(env);
+                auto const text = to_string(params);
+                BEAST_EXPECTS(report[jss::status] == "running", text);
+                BEAST_EXPECTS(report[jss::check_nodes] == std::string{checkNodes}, text);
+                BEAST_EXPECTS(report[jss::fix_txns] == std::string{fixTxns}, text);
+            }
+        }
+
+        // Each request was for the ledger that the pass works on, so the pass ends after it.
+        BEAST_EXPECT(passLogs.waitForPassEnd() == kEnded);
+        BEAST_EXPECT(isIdle(env));
+    }
+
+    void
+    testStopDuringPass()
+    {
+        testcase("A stop request ends a pass after its current ledger");
+
+        // Declared before the Env, which reads through both until the Env is gone.
+        ThrowingNodeStore store;
+        ThrowingNodeStore::Gate gate;
+        auto logs = std::make_unique<PassLogs>();
+        auto& passLogs = *logs;
+        jtx::Env env{*this, store.makeConfig(), std::move(logs), beast::Severity::Info};
+
+        env.close();
+        env.close();
+        auto const last = env.closed()->header();
+        auto& inboundLedgers = env.app().getInboundLedgers();
+
+        // A pass starts at the highest ledger of its range and acquires each ledger that it
+        // cleans. It waits at its first read of the backend, which is that of the ledger header.
+        emptyNodeCache(env);
+        store.holdNextReadThenContinue(gate);
+        {
+            // Runs on every way out of this block, so the pass always goes on and the Env can stop.
+            ScopeExit const release{[&gate] { gate.release(); }};
+
+            json::Value range;
+            range[jss::min_ledger] = last.seq - 1;
+            range[jss::max_ledger] = last.seq;
+            if (!BEAST_EXPECT(requestClean(env, range) == "success"))
+                return;
+            if (!BEAST_EXPECT(gate.waitForRead()))
+                return;
+            BEAST_EXPECT(!isIdle(env));
+            BEAST_EXPECT(inboundLedgers.find(last.hash) != nullptr);
+
+            // The stop removes the range at once, while the pass still works on its ledger.
+            json::Value stop;
+            stop[jss::stop] = true;
+            if (!BEAST_EXPECT(requestClean(env, stop) == "success"))
+                return;
+            BEAST_EXPECT(isIdle(env));
+        }
+
+        // The pass completes its ledger and then finds no range, so it ends.
+        if (!BEAST_EXPECT(passLogs.waitForPassEnd() == kEnded))
+            return;
+        BEAST_EXPECT(isIdle(env));
+
+        // The pass did not go on to the other ledger of its range, so nothing acquired it.
+        BEAST_EXPECT(inboundLedgers.find(last.hash) != nullptr);
+        BEAST_EXPECT(inboundLedgers.find(last.parentHash) == nullptr);
+    }
+
+    void
     testRequestBeforeStart()
     {
         testcase("A request made before the thread starts wakes the thread");
@@ -315,6 +478,8 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
             kUnknownType);
         testRequestThatFailsToParse();
         testStopRequest();
+        testFlags();
+        testStopDuringPass();
         testRequestBeforeStart();
     }
 };

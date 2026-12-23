@@ -44,20 +44,37 @@ public:
      */
     class Gate
     {
+        // The factory sets what the held read does, and its backend holds the read.
+        friend class ThrowingBackendFactory;
+
+        /**
+         * @brief What the held read does after the release.
+         */
+        enum class AfterRelease {
+            // The read goes on as a read that no gate held.
+            Continue,
+            // The read throws a std::runtime_error with the text kReadError.
+            Throw,
+        };
+
         static constexpr std::chrono::seconds kHangGuard{10};
 
         // Whether the read reached the backend.
         Mutex<bool> entered_;
         std::condition_variable arrived_;
         std::latch released_{1};
+        // Written before the backend can see the gate, and not changed while it can.
+        AfterRelease afterRelease_{AfterRelease::Continue};
 
-    public:
         /**
          * @brief Signal that the read reached the backend, and wait for the release.
+         *
+         * @return What the read does now.
          */
-        void
+        [[nodiscard]] AfterRelease
         hold();
 
+    public:
         /**
          * @brief Wait for the read to reach the backend.
          *
@@ -193,7 +210,22 @@ public:
     void
     holdNextReadThenThrow(Gate& gate)
     {
-        gate_ = &gate;
+        holdNextRead(gate, Gate::AfterRelease::Throw);
+    }
+
+    /**
+     * @brief Make the next read wait at a gate for its release, and then go on as a read that no
+     * gate held.
+     *
+     * The read then does what the armed state and the bad keys say. This applies to one read
+     * only.
+     *
+     * @param gate The gate, which must outlive the read.
+     */
+    void
+    holdNextReadThenContinue(Gate& gate)
+    {
+        holdNextRead(gate, Gate::AfterRelease::Continue);
     }
 
     /**
@@ -208,6 +240,15 @@ public:
     }
 
 private:
+    /**
+     * @brief Make the next read wait at a gate for its release.
+     *
+     * @param gate The gate, which must outlive the read.
+     * @param afterRelease What the read does after the release.
+     */
+    void
+    holdNextRead(Gate& gate, Gate::AfterRelease afterRelease);
+
     /**
      * @brief Get what the read of one key does.
      *

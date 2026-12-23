@@ -97,7 +97,8 @@ public:
      * @brief Fetch one object from the inner backend, or fail.
      *
      * The read fails in the way that the factory is armed for, or throws when its key is marked
-     * as bad. A read that the factory holds at a gate waits for the release and then throws.
+     * as bad. A read that the factory holds at a gate waits for the release first, and then
+     * throws if the gate says so.
      *
      * @param hash The hash of the object.
      * @param pObject Where to put the object.
@@ -107,9 +108,9 @@ public:
     fetch(UInt256 const& hash, std::shared_ptr<NodeObject>* pObject) override
     {
         auto outcome = factory_.getOutcome(hash);
-        if (auto* const gate = factory_.gate_.exchange(nullptr))
+        if (auto* const gate = factory_.gate_.exchange(nullptr);
+            gate != nullptr && gate->hold() == Gate::AfterRelease::Throw)
         {
-            gate->hold();
             outcome = Failure::StdException;
         }
         // A read that returns a status does not throw, so it is not counted.
@@ -208,12 +209,13 @@ public:
     }
 };
 
-void
+ThrowingBackendFactory::Gate::AfterRelease
 ThrowingBackendFactory::Gate::hold()
 {
     *entered_.lock() = true;
     arrived_.notify_all();
     released_.wait();
+    return afterRelease_;
 }
 
 bool
@@ -262,6 +264,14 @@ ThrowingBackendFactory::markBad(UInt256 const& key)
     // The node of the key is allocated before the lock.
     std::set<UInt256> bad{key};
     bad_.lock()->merge(bad);
+}
+
+void
+ThrowingBackendFactory::holdNextRead(Gate& gate, Gate::AfterRelease afterRelease)
+{
+    // The store of the pointer is what lets the backend see the gate, so it comes last.
+    gate.afterRelease_ = afterRelease;
+    gate_ = &gate;
 }
 
 ThrowingBackendFactory::Outcome
