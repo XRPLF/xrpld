@@ -1,6 +1,5 @@
 #include <xrpl/beast/hash/hash_append.h>
 
-#include <boost/container/flat_set.hpp>
 #include <boost/endian/conversion.hpp>
 
 #include <gtest/gtest.h>
@@ -288,50 +287,6 @@ TEST(HashAppendTest, null_pointer_is_one_update_for_each_byte_order)
     ReversedHasher reversed;
     hash_append(reversed, nullptr);
     EXPECT_EQ(reversed.updates, std::vector<std::size_t>{sizeof(void const*)});
-    EXPECT_EQ(reversed.bytes, expected);
-}
-
-TEST(HashAppendTest, flat_set_in_native_order_is_one_update)
-{
-    boost::container::flat_set<std::uint32_t> const keys{0x05060708, 0x01020304};
-
-    NativeHasher hasher;
-    hash_append(hasher, keys);
-    EXPECT_EQ(hasher.updates, std::vector<std::size_t>{keys.size() * sizeof(std::uint32_t)});
-
-    // The keys are in the order of the set.
-    auto expected = bytesOf(std::uint32_t{0x01020304});
-    expected.append_range(bytesOf(std::uint32_t{0x05060708}));
-    EXPECT_EQ(hasher.bytes, expected);
-}
-
-TEST(HashAppendTest, flat_set_in_reversed_order_is_one_update_for_each_key)
-{
-    boost::container::flat_set<std::uint32_t> const keys{0x05060708, 0x01020304};
-
-    ReversedHasher hasher;
-    hash_append(hasher, keys);
-    EXPECT_EQ(
-        hasher.updates, (std::vector<std::size_t>{sizeof(std::uint32_t), sizeof(std::uint32_t)}));
-
-    auto expected = reversedBytes(std::uint32_t{0x01020304});
-    expected.append_range(reversedBytes(std::uint32_t{0x05060708}));
-    EXPECT_EQ(hasher.bytes, expected);
-}
-
-TEST(HashAppendTest, flat_set_of_bytes_is_one_update_for_each_byte_order)
-{
-    boost::container::flat_set<std::uint8_t> const keys{3, 1, 2};
-    std::vector<std::uint8_t> const expected{1, 2, 3};
-
-    NativeHasher native;
-    hash_append(native, keys);
-    EXPECT_EQ(native.updates, std::vector<std::size_t>{keys.size()});
-    EXPECT_EQ(native.bytes, expected);
-
-    ReversedHasher reversed;
-    hash_append(reversed, keys);
-    EXPECT_EQ(reversed.updates, std::vector<std::size_t>{keys.size()});
     EXPECT_EQ(reversed.bytes, expected);
 }
 
