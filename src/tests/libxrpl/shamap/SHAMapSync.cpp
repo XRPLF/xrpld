@@ -2,6 +2,7 @@
 #include <tests/libxrpl/helpers/TestSink.h>
 #include <tests/libxrpl/shamap/DeepChain.h>
 #include <tests/libxrpl/shamap/InnerNode.h>
+#include <tests/libxrpl/shamap/PartialStore.h>
 
 #include <xrpl/basics/Blob.h>
 #include <xrpl/basics/SHAMapHash.h>
@@ -38,6 +39,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <iterator>
 #include <limits>
 #include <list>
 #include <map>
@@ -145,6 +148,23 @@ expectSameNode(FatNode const& actual, FatNode const& expected)
     EXPECT_EQ(actual.nodeID, expected.nodeID);
     EXPECT_EQ(actual.isLeaf, expected.isLeaf);
     EXPECT_EQ(actual.data, expected.data);
+}
+
+/**
+ * @brief Check that two getNodeFat() walks visited the same nodes in order.
+ *
+ * @param actual The nodes that the walk visited.
+ * @param expected The nodes that the walk must visit.
+ */
+void
+expectSameNodes(std::vector<FatNode> const& actual, std::vector<FatNode> const& expected)
+{
+    ASSERT_EQ(actual.size(), expected.size());
+    for (auto i = 0uz; i < actual.size(); ++i)
+    {
+        SCOPED_TRACE(i);
+        expectSameNode(actual[i], expected[i]);
+    }
 }
 
 /**
@@ -299,9 +319,10 @@ public:
      * @brief Make keys for a map with chains of inner nodes with one child.
      *
      * Below branch 0 of the root, a chain of six nodes with one child leads to
-     * a node with four leaves. Below branch 1, a node holds a leaf and an inner
-     * child that starts a chain down to depth 30. Branch 2 holds a leaf, and
-     * branch 3 a subtree of random keys.
+     * a node with four leaves. Below branch 1, a node with one child leads to
+     * a node at depth 2 that holds a leaf and an inner child. That child starts
+     * a chain of nodes with one child down to a node at depth 30 with two
+     * leaves. Branch 2 holds a leaf, and branch 3 a subtree of random keys.
      *
      * @return The keys.
      */
@@ -1589,6 +1610,112 @@ TEST_F(SHAMapSyncTest, get_node_fat_reads_only_the_nodes_it_reaches)
     }
 }
 
+// A walk that reads a node that the node store does not hold throws SHAMapMissingNode. Before the
+// throw the visitor received the nodes ahead of the missing node, in the order of the whole walk.
+// A walk that the visitor stops on the last of those nodes does not read the missing node, so it
+// does not throw. Each map is loaded from a store that lacks one node of the walk: the first child
+// of the root, a later child of the root, a leaf, or the last node. Without fatLeaves the walk
+// still reads a leaf that it reaches, so a missing leaf throws although the visitor never receives
+// a leaf.
+TEST_F(SHAMapSyncTest, get_node_fat_throws_at_a_node_missing_from_the_store)
+{
+    static constexpr auto kItemCount = 300uz;
+    static constexpr auto kDepth = 2u;
+
+    // Finds the first node after the first child of the root that `pred` accepts.
+    auto const indexOf = [](std::vector<FatNode> const& whole, auto const& pred) {
+        auto const it = std::ranges::find_if(whole.begin() + 2, whole.end(), pred);
+        return static_cast<std::size_t>(std::ranges::distance(whole.begin(), it));
+    };
+    // Each gives the position in the whole walk of the node to leave out.
+    std::vector<std::function<std::size_t(std::vector<FatNode> const&)>> const choices{
+        [](auto const&) { return 1uz; },
+        [&](auto const& whole) {
+            return indexOf(whole, [](FatNode const& n) { return n.nodeID.getDepth() == 1; });
+        },
+        [&](auto const& whole) { return indexOf(whole, &FatNode::isLeaf); },
+        [](auto const& whole) { return whole.size() - 1; },
+    };
+
+    // The memory node stores of all test families of a process share their nodes. The items
+    // here have data that no other test uses and each case has its own keys, so that no other
+    // map puts the node that a case leaves out into the store.
+    TestNodeFamily family{j};
+    for (auto choice = 0uz; choice < choices.size(); ++choice)
+    {
+        // The source map is not written to the store, so the store holds only the nodes that
+        // storeNodesExcept() writes.
+        SHAMap source{SHAMapType::STATE, family};
+        for (auto const& key : randomKeys(kItemCount))
+        {
+            Serializer s;
+            s.addBitString(key);
+            s.add32(static_cast<std::uint32_t>(choice));
+            ASSERT_TRUE(
+                source.addItem(SHAMapNodeType::TnAccountState, makeShamapitem(key, s.slice())));
+        }
+        auto const rootHash = source.getHash();
+
+        std::vector<FatNode> whole;
+        ASSERT_TRUE(collectFat(source, SHAMapNodeID(), true, kDepth, whole));
+        ASSERT_GT(whole.size(), 2uz);
+        auto const missing = choices[choice](whole);
+        ASSERT_LT(missing, whole.size());
+
+        auto const missingNode = SHAMapTreeNode::makeFromWire(makeSlice(whole[missing].data));
+        ASSERT_TRUE(missingNode);
+        auto nodeCount = 0uz;
+        source.visitNodes([&](SHAMapTreeNode&) {
+            ++nodeCount;
+            return true;
+        });
+        ASSERT_EQ(storeNodesExcept(source, family.db(), missingNode->getHash()), nodeCount - 1);
+
+        for (auto const fatLeaves : {false, true})
+        {
+            SCOPED_TRACE(
+                "choice " + std::to_string(choice) + " missing " + std::to_string(missing) +
+                " fatLeaves " + std::to_string(fatLeaves));
+
+            // The nodes that the walk visits before it reads the missing node.
+            std::vector<FatNode> expected;
+            for (auto i = 0uz; i < missing; ++i)
+            {
+                if (fatLeaves || (i == 0) || !whole[i].isLeaf)
+                    expected.push_back(whole[i]);
+            }
+
+            {
+                // Empty the tree node cache, so that the walk reads each node from the store.
+                family.reset();
+                SHAMap loaded{SHAMapType::STATE, rootHash.asUInt256(), family};
+                ASSERT_TRUE(loaded.fetchRoot(rootHash, nullptr));
+
+                std::vector<FatNode> visited;
+                EXPECT_THROW(
+                    static_cast<void>(
+                        collectFat(loaded, SHAMapNodeID(), fatLeaves, kDepth, visited)),
+                    SHAMapMissingNode);
+                expectSameNodes(visited, expected);
+            }
+
+            {
+                family.reset();
+                SHAMap loaded{SHAMapType::STATE, rootHash.asUInt256(), family};
+                ASSERT_TRUE(loaded.fetchRoot(rootHash, nullptr));
+
+                std::vector<FatNode> visited;
+                auto walked = false;
+                EXPECT_NO_THROW(
+                    walked = collectFat(
+                        loaded, SHAMapNodeID(), fatLeaves, kDepth, visited, expected.size()));
+                EXPECT_TRUE(walked);
+                expectSameNodes(visited, expected);
+            }
+        }
+    }
+}
+
 // A node that the map does not hold is not walked, so the visitor sees nothing.
 TEST_F(SHAMapSyncTest, get_node_fat_visits_nothing_for_a_node_not_in_the_map)
 {
@@ -1599,8 +1726,9 @@ TEST_F(SHAMapSyncTest, get_node_fat_visits_nothing_for_a_node_not_in_the_map)
 
     // The root holds one leaf, so one of its branches is the leaf and the others are empty.
     auto found = 0uz;
-    for (auto branch = 0u; branch < SHAMap::kBranchFactor; ++branch)
+    for (auto i = 0uz; i < SHAMap::kBranchFactor; ++i)
     {
+        auto const branch = static_cast<unsigned int>(i);
         std::vector<FatNode> nodes;
         if (collectFat(source, SHAMapNodeID().getChildNodeID(branch), true, 1, nodes))
         {
