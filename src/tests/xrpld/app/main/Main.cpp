@@ -1,8 +1,11 @@
 #include <xrpld/app/main/Main.h>
 
+#include <xrpld/core/Config.h>
+
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <format>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -86,6 +89,23 @@ INSTANTIATE_TEST_SUITE_P(
         return std::string{info.param.name};
     });
 
+namespace {
+
+/**
+ * The first line of the report, built from the file names that the search
+ * uses.
+ *
+ * @return The line that names the config files, with its newline.
+ */
+std::string
+searchReportHeader()
+{
+    return std::format(
+        "No {} or {} found. Searched:\n", Config::kConfigFileName, Config::kConfigLegacyName);
+}
+
+}  // namespace
+
 TEST(ConfigSearchReport, names_every_directory_in_search_order)
 {
     std::vector<std::filesystem::path> const searched{
@@ -96,15 +116,15 @@ TEST(ConfigSearchReport, names_every_directory_in_search_order)
 
     EXPECT_EQ(
         configSearchReport(searched),
-        "No xrpld.cfg or rippled.cfg found. Searched:\n"
-        "  /work\n"
-        "  /home/user/.config/xrpld\n"
-        "  /etc/xrpld\n");
+        searchReportHeader() +
+            "  /work\n"
+            "  /home/user/.config/xrpld\n"
+            "  /etc/xrpld\n");
 }
 
 TEST(ConfigSearchReport, names_no_directory_when_none_was_searched)
 {
-    EXPECT_EQ(configSearchReport({}), "No xrpld.cfg or rippled.cfg found. Searched:\n");
+    EXPECT_EQ(configSearchReport({}), searchReportHeader());
 }
 
 }  // namespace xrpl
