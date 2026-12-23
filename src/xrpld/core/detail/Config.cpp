@@ -413,10 +413,7 @@ Config::setup(std::string const& strConf, bool bQuiet, bool bSilent, bool bStand
         }
 
         if (!configFile)
-        {
-            for (auto const& candidate : candidates)
-                searched.push_back(candidate.configDir);
-        }
+            std::ranges::transform(candidates, std::back_inserter(searched), &Candidate::configDir);
     }
 
     // A file that is there but cannot be read throws, so getting past the load
