@@ -19,12 +19,13 @@ namespace {
 
 constexpr auto kSecondsPerHour = 60L * 60L;
 constexpr auto kSecondsPerDay = 24L * kSecondsPerHour;
+constexpr auto kTwoYears = 2L * 365L * kSecondsPerDay;
 
 /**
  * @brief Return the number of seconds from one time to another.
  *
- * @param from The start time. Null is the current time.
- * @param to The end time. Null is the current time.
+ * @param from The start time.
+ * @param to The end time.
  * @return The number of seconds, negative if `to` is before `from`.
  */
 long
@@ -73,10 +74,12 @@ TEST_F(MakeSslContextTest, anonymous_certificate_is_self_signed_with_sha256)
     EXPECT_EQ(X509_verify(certificate, X509_get0_pubkey(certificate)), 1);
 }
 
-// The validity starts at midnight UTC, at least 25 hours before the certificate is made, so that
-// it does not show when the server started. It ends two years after the certificate is made. The
-// process makes the certificate one time, not more than one hour before this test.
-TEST_F(MakeSslContextTest, anonymous_certificate_is_valid_from_the_day_before_for_two_years)
+// The validity starts at midnight UTC of the day that was 25 hours before the certificate was
+// made, so that it does not show when the server started. It ends two years after the certificate
+// was made. So the two dates are 25 to 49 hours more than two years apart. The test compares the
+// two dates with each other and not with the current time, because the process makes the
+// certificate one time, at a time that the test does not know.
+TEST_F(MakeSslContextTest, anonymous_certificate_is_valid_from_an_earlier_midnight_for_two_years)
 {
     ASSERT_NE(certificate, nullptr);
     ASN1_TIME const* const notBefore = X509_get0_notBefore(certificate);
@@ -88,13 +91,10 @@ TEST_F(MakeSslContextTest, anonymous_certificate_is_valid_from_the_day_before_fo
     EXPECT_EQ(start.tm_min, 0);
     EXPECT_EQ(start.tm_sec, 0);
 
-    auto const age = secondsBetween(notBefore, nullptr);
-    EXPECT_GE(age, 25 * kSecondsPerHour);
-    EXPECT_LE(age, 50 * kSecondsPerHour);
-
-    auto const remaining = secondsBetween(nullptr, notAfter);
-    EXPECT_LE(remaining, 2 * 365 * kSecondsPerDay);
-    EXPECT_GE(remaining, (2 * 365 * kSecondsPerDay) - kSecondsPerHour);
+    auto const validity = secondsBetween(notBefore, notAfter);
+    EXPECT_GE(validity, kTwoYears + (25 * kSecondsPerHour));
+    // One more hour, because the code reads the clock one time for each date.
+    EXPECT_LE(validity, kTwoYears + (50 * kSecondsPerHour));
 }
 
 }  // namespace xrpl::test
