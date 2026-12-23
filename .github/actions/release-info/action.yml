@@ -36,4 +36,4 @@ runs:
 
     - name: Determine release channel and package release
       id: release_info
-      uses: XRPLF/actions/release-info@3d2b0483156f63441f0cfd4da9ad82a1f060dd71
+      uses: XRPLF/actions/release-info@281884ae1e380389fd364f512627c945747775e3

@@ -244,7 +244,8 @@ name without anything else being asked for. A Debug build with a sanitizer, or
 a build with two sanitizers, has no variant, so it gets no `package` target. A sanitizer variant
 drops the build metadata that the sanitizer adds to the version its binary
 reports, since its name already carries the sanitizer and the stable channel
-would reject the metadata. The metadata of a tag stays. `build_pkg.py` fails
+would reject the metadata. Any other metadata, such as the commit hash of an
+untagged build, stays. `build_pkg.py` fails
 when the sanitizer at the end of that version is not the one the variant names,
 or when a plain or `assert` package gets a sanitizer binary.
 
@@ -257,20 +258,18 @@ rejects request bodies over 100 MB, so uploads use the DNS-only host instead.
 The `release-info` action decides the channel from the event, and
 `publish_pkg.py` maps that channel to its repositories:
 
-| Event                    | Version            | Channel   | DEB repository | RPM upload repository |
-| ------------------------ | ------------------ | --------- | -------------- | --------------------- |
-| tag                      | `X.Y.Z`            | `stable`  | `deb-stable`   | `rpm-stable-hosted`   |
-| tag                      | `X.Y.Z-rcN`        | `rc`      | `deb-rc`       | `rpm-rc-hosted`       |
-| tag                      | `X.Y.Z-bN`         | `beta`    | `deb-beta`     | `rpm-beta-hosted`     |
-| tag, any other           | `xrpld --version`  | `custom`  | `deb-custom`   | `rpm-custom-hosted`   |
-| push to `develop`        | `0.0.0-dev+<hash>` | `develop` | `deb-develop`  | `rpm-develop-hosted`  |
-| tag, non-public codebase | _any but `X.Y.Z`_  | `private` | `deb-private`  | `rpm-private-hosted`  |
+| Event             | Version            | Channel   | DEB repository | RPM upload repository |
+| ----------------- | ------------------ | --------- | -------------- | --------------------- |
+| tag               | `X.Y.Z`            | `stable`  | `deb-stable`   | `rpm-stable-hosted`   |
+| tag               | `X.Y.Z-rcN`        | `rc`      | `deb-rc`       | `rpm-rc-hosted`       |
+| tag               | `X.Y.Z-bN`         | `beta`    | `deb-beta`     | `rpm-beta-hosted`     |
+| tag, any other    | `xrpld --version`  | `custom`  | `deb-custom`   | `rpm-custom-hosted`   |
+| push to `develop` | `0.0.0-dev+<hash>` | `develop` | `deb-develop`  | `rpm-develop-hosted`  |
 
 A variant is published to the same channel under its own name, so
 `xrpld-assert` never overwrites `xrpld`.
 
-Only a tag picks a release channel. A final release, `X.Y.Z`, goes to `stable`
-even from a non-public codebase. Versions sort in row order, so moving to a
+Only a tag picks a release channel. Versions sort in row order, so moving to a
 more mature channel never downgrades. A tag matching none of the release
 patterns, such as `X.Y.Z-hotfix1`, publishes to `custom`, which sits outside
 that order.
@@ -333,15 +332,12 @@ checks that the server starts in each image. A tag's images are tagged with the
 tag name, a develop image as `develop`. With `publish: true`:
 
 - `xrpld` is pushed to `xrplf/xrpld` on Docker Hub using the `DOCKERHUB_TOKEN`
-  secret, an organization access token for `xrplf`. Builds of a non-public
-  codebase are pushed there only for `stable` releases, whose packages are
-  public too.
+  secret, an organization access token for `xrplf`.
 - `voidstar` replaces `/usr/bin/xrpld` with the binary of the `voidstar` build
   config, adds `libvoidstar.so` and links the binary into `/symbols`, as
   Antithesis expects. It is pushed as `xrpld-voidstar` to the Antithesis
   registry, `${ANTITHESIS_DOCKER_HOST}/${ANTITHESIS_DOCKER_PATH}`, logging in
-  with the `ANTITHESIS_DOCKER_CREDENTIALS` service account key. The registry is
-  private, so private builds are pushed too.
+  with the `ANTITHESIS_DOCKER_CREDENTIALS` service account key.
 
 ## How `build_pkg.py` works
 
@@ -387,13 +383,17 @@ the channels in the table above, or `UNRELEASED`, the Debian convention for a
 build that targets no channel, which local and CMake builds pass. Each channel
 accepts:
 
-- `stable`, `rc`, `beta`: `X.Y.Z`, or a `bN`/`rcN` pre-release, the only kind
-  that may carry build metadata. `3.2.0-b1` packages as `3.2.0~b1`.
-- `custom`, `private`: any version, with each `-` inside the pre-release or
-  build metadata switched to `.`. `3.4.0-custom-1` packages as `3.4.0~custom.1`.
+- `stable`, `rc`, `beta`: `X.Y.Z`, or a `bN`/`rcN` pre-release with N from 1.
+  `3.2.0-b1` packages as `3.2.0~b1`.
+- `custom`: any pre-release, with each `-` inside it switched to `.`.
+  `3.4.0-custom-1` packages as `3.4.0~custom.1`.
 - `develop`: only `0.0.0-dev`, without its build metadata. `0.0.0-dev+abc1234`
   packages as `0.0.0~dev`.
 - `UNRELEASED`: `0.0.0-dev` as `develop` does, anything else as `stable` does.
+
+Only `develop` and `UNRELEASED` accept build metadata, and only on `0.0.0-dev`.
+Any other version with `+` fails, since packages sort `3.2.0+abc` above
+`3.2.0`. Use `-` instead, as in `3.2.0-custom-1`.
 
 The RPM path intentionally uses `~` in `Version`, matching the Debian
 pre-release ordering convention, so RPM filenames/NVRs begin with forms like

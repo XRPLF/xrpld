@@ -21,6 +21,13 @@ from pathlib import Path
 
 SUFFIXES = (".deb", ".ddeb", ".rpm")
 
+# The release channels, and the tag channels other than beta with -private
+# appended. This script runs on its own in the packaging image, so it keeps its
+# own copy of the list in build_pkg.py.
+PUBLIC_CHANNELS = ("stable", "rc", "beta", "custom", "develop")
+PRIVATE_CHANNELS = tuple(c + "-private" for c in ("stable", "rc", "custom"))
+CHANNELS = (*PUBLIC_CHANNELS, *PRIVATE_CHANNELS)
+
 # No progress for this long ends an attempt. urlopen applies the timeout per
 # socket operation, so a stalled transfer fails while a merely slow one carries
 # on -- the debuginfo package is large enough for that distinction to matter.
@@ -87,7 +94,7 @@ def main() -> None:
     parser.add_argument(
         "--channel",
         required=True,
-        choices=("stable", "rc", "beta", "custom", "develop", "private"),
+        choices=CHANNELS,
         help="release channel, selecting the deb-<channel> and rpm-<channel>-hosted repositories",
     )
     parser.add_argument(
