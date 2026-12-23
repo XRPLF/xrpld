@@ -1,6 +1,7 @@
 # cspell:words includedirs
 import os
 import re
+from typing import ClassVar
 
 from conan.tools.cmake import CMake, CMakeToolchain, cmake_layout
 from conan.tools.env import Environment
@@ -18,7 +19,7 @@ class Xrpl(ConanFile):
     url = "https://github.com/xrplf/xrpld"
     description = "The XRP Ledger"
     settings = "os", "compiler", "build_type", "arch"
-    options = {
+    options: ClassVar[dict[str, list[bool]]] = {
         "assertions": [True, False],
         "benchmark": [True, False],
         "coverage": [True, False],
@@ -32,7 +33,7 @@ class Xrpl(ConanFile):
         "xrpld": [True, False],
     }
 
-    requires = [
+    requires: ClassVar[list[str]] = [
         "corrosion/0.6.1",
         "ed25519/2015.03",
         "fast_float/8.4.0",
@@ -43,16 +44,16 @@ class Xrpl(ConanFile):
         "zlib/1.4",
     ]
 
-    test_requires = [
+    test_requires: ClassVar[list[str]] = [
         "gtest/1.18.0",
     ]
 
-    tool_requires = [
+    tool_requires: ClassVar[list[str]] = [
         "grpc/<host_version>",
         "protobuf/<host_version>",
     ]
 
-    default_options = {
+    default_options: ClassVar[dict[str, bool | int | str]] = {
         "assertions": False,
         "benchmark": True,
         "coverage": False,
@@ -64,8 +65,26 @@ class Xrpl(ConanFile):
         "tests": False,
         "unity": False,
         "xrpld": False,
+        "boost/*:without_charconv": True,
         "boost/*:without_cobalt": True,
+        "boost/*:without_contract": True,
         "boost/*:without_coroutine": True,
+        "boost/*:without_fiber": True,
+        "boost/*:without_graph": True,
+        "boost/*:without_iostreams": True,
+        "boost/*:without_json": True,
+        "boost/*:without_locale": True,
+        "boost/*:without_log": True,
+        "boost/*:without_math": True,
+        "boost/*:without_nowide": True,
+        "boost/*:without_random": True,
+        "boost/*:without_serialization": True,
+        "boost/*:without_stacktrace": True,
+        "boost/*:without_test": True,
+        "boost/*:without_timer": True,
+        "boost/*:without_type_erasure": True,
+        "boost/*:without_url": True,
+        "boost/*:without_wave": True,
         "date/*:header_only": True,
         "grpc/*:secure": True,
         "grpc/*:csharp_plugin": False,
@@ -78,7 +97,7 @@ class Xrpl(ConanFile):
         # level as Configure arguments. OpenSSL 4 no longer has SSLv3. Level 2
         # is the OpenSSL 4 default, but it is set explicitly because level 3
         # rejects the 2048-bit RSA keys of the self-signed peer certificates.
-        "openssl/*:extra_build_opts": ",".join(
+        "openssl/*:extra_build_opts": ",".join(  # noqa: FLY002
             [
                 "no-dtls",
                 "no-tls1",
@@ -96,7 +115,9 @@ class Xrpl(ConanFile):
 
     # default_options only reach the host context;
     # give tool_requires (and their dependencies) the same dependency options.
-    default_build_options = {k: v for k, v in default_options.items() if "/" in k}
+    default_build_options: ClassVar[dict[str, bool | int | str]] = {
+        k: v for k, v in default_options.items() if "/" in k
+    }
 
     def set_version(self):
         self.version = self.version or DEV_VERSION
@@ -118,7 +139,7 @@ class Xrpl(ConanFile):
     def requirements(self):
         if self.options.benchmark:
             self.requires("benchmark/1.10.0")
-        self.requires("boost/1.91.0", force=True, transitive_headers=True)
+        self.requires("boost/1.93.0", force=True, transitive_headers=True)
         self.requires("date/3.0.5", transitive_headers=True)
         if self.options.jemalloc:
             # Forced, as the RocksDB recipe requires an older jemalloc.
@@ -208,12 +229,8 @@ class Xrpl(ConanFile):
         libxrpl.includedirs = ["include", "include/xrpl/proto"]
         libxrpl.requires = [
             "boost::headers",
-            "boost::chrono",
-            "boost::container",
             "boost::context",
-            "boost::date_time",
             "boost::filesystem",
-            "boost::json",
             "boost::program_options",
             "boost::process",
             "boost::regex",
