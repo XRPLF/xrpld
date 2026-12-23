@@ -38,7 +38,7 @@ updates:
           - "*"
 
   - package-ecosystem: uv
-    directory: /cmake/scripts/codegen
+    directory: /codegen
     schedule:
       interval: weekly
       day: monday
@@ -49,5 +49,20 @@ updates:
     target-branch: develop
     groups:
       codegen-dependencies:
+        patterns:
+          - "*"
+
+  - package-ecosystem: uv
+    directory: /.github/scripts
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: Etc/GMT
+    commit-message:
+      prefix: "ci: [DEPENDABOT] "
+    target-branch: develop
+    groups:
+      script-test-dependencies:
         patterns:
           - "*"
