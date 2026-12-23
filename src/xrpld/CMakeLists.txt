@@ -37,10 +37,9 @@ if(tests)
     )
 endif()
 target_sources(xrpld PRIVATE ${slowest_sources})
-# Without the PCH, they need not wait for it to be built before they start.
 set_source_files_properties(
     ${slowest_sources}
-    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON SKIP_PRECOMPILE_HEADERS ON
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 target_sources(xrpld PRIVATE ${sources})
