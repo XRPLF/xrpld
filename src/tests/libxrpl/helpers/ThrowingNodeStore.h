@@ -17,6 +17,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <variant>
 
 namespace xrpl::test {
 
@@ -86,8 +87,6 @@ public:
         StdException,
         // The read throws a value that does not derive from std::exception.
         Other,
-        // The read returns a status and no node. Set this with armStatus(), which gives the status.
-        Status,
     };
 
 private:
@@ -97,8 +96,14 @@ private:
      */
     class Backend;
 
-    std::atomic<Failure> failure_{Failure::None};
-    std::atomic<node_store::Status> status_{node_store::Status::Ok};
+    /**
+     * @brief What a read does: a value of Failure, or the status that the read returns with no
+     * node.
+     */
+    using Outcome = std::variant<Failure, node_store::Status>;
+
+    // One atomic value holds the full state, so that a read never sees a part of an update.
+    std::atomic<Outcome> outcome_{Failure::None};
     std::atomic<std::size_t> throwCount_{0};
     std::atomic<Gate*> gate_{nullptr};
     Mutex<std::set<UInt256>> bad_;
@@ -150,12 +155,12 @@ public:
     /**
      * @brief Set what every read does from now on.
      *
-     * @param failure What every read does. For a read that returns a status, call armStatus().
+     * @param failure What every read does.
      */
     void
     arm(Failure failure)
     {
-        failure_ = failure;
+        outcome_ = failure;
     }
 
     /**
@@ -164,7 +169,8 @@ public:
      *
      * Call arm(Failure::None) to make the reads work again.
      *
-     * @param status The status that every read returns.
+     * @param status The status that every read returns. Status::Ok is not an error, so it throws
+     * a std::logic_error.
      */
     void
     armStatus(node_store::Status status);
@@ -203,13 +209,14 @@ public:
 
 private:
     /**
-     * @brief Get the way the read of one key fails.
+     * @brief Get what the read of one key does.
      *
      * @param key The key of the read.
-     * @return The failure that the read must show.
+     * @return The armed state, or a std::exception failure when the reads work and the key is
+     * marked as bad.
      */
-    [[nodiscard]] Failure
-    failureFor(UInt256 const& key) const;
+    [[nodiscard]] Outcome
+    getOutcome(UInt256 const& key) const;
 };
 
 }  // namespace xrpl::test

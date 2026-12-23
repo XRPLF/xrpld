@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 
 namespace xrpl::test {
 
@@ -105,17 +106,18 @@ public:
     node_store::Status
     fetch(UInt256 const& hash, std::shared_ptr<NodeObject>* pObject) override
     {
-        auto failure = factory_.failureFor(hash);
+        auto outcome = factory_.getOutcome(hash);
         if (auto* const gate = factory_.gate_.exchange(nullptr))
         {
             gate->hold();
-            failure = Failure::StdException;
+            outcome = Failure::StdException;
         }
+        // A read that returns a status does not throw, so it is not counted.
+        if (auto const* const status = std::get_if<node_store::Status>(&outcome))
+            return *status;
+        auto const failure = std::get<Failure>(outcome);
         if (failure == Failure::None)
             return inner_->fetch(hash, pObject);
-        // A read that returns a status does not throw, so it is not counted.
-        if (failure == Failure::Status)
-            return factory_.status_.load();
 
         ++factory_.throwCount_;
         if (failure == Failure::Other)
@@ -249,8 +251,9 @@ ThrowingBackendFactory::createInstance(
 void
 ThrowingBackendFactory::armStatus(node_store::Status status)
 {
-    status_ = status;
-    failure_ = Failure::Status;
+    if (status == node_store::Status::Ok)
+        Throw<std::logic_error>("ThrowingBackendFactory: Status::Ok is not a read error");
+    outcome_ = status;
 }
 
 void
@@ -261,11 +264,11 @@ ThrowingBackendFactory::markBad(UInt256 const& key)
     bad_.lock()->merge(bad);
 }
 
-ThrowingBackendFactory::Failure
-ThrowingBackendFactory::failureFor(UInt256 const& key) const
+ThrowingBackendFactory::Outcome
+ThrowingBackendFactory::getOutcome(UInt256 const& key) const
 {
-    if (auto const failure = failure_.load(); failure != Failure::None)
-        return failure;
+    if (auto const outcome = outcome_.load(); outcome != Outcome{Failure::None})
+        return outcome;
     return bad_.lock()->contains(key) ? Failure::StdException : Failure::None;
 }
 
