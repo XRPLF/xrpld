@@ -576,18 +576,25 @@ run(int argc, char* const* argv)
 
     auto const configFile = vm.contains("conf") ? vm["conf"].as<std::string>() : std::string();
 
-    // Setup returns false when the search found no config file, and throws for
-    // one it cannot read or whose contents are invalid. It reports the reason.
+    // Setup returns the directories it searched when it found no config file,
+    // and throws for one it cannot read or whose contents are invalid. Both
+    // end in a message on stderr.
     try
     {
         // A positional argument selects the RPC client, which needs no config
         // file. --vacuum returns before that branch and does need one.
         bool const rpcClientMode = vm.contains("parameters") && !vm.contains("vacuum");
 
-        bool const configRead = config->setup(
+        auto const setupResult = config->setup(
             configFile, vm.contains("quiet"), vm.contains("silent"), vm.contains("standalone"));
 
-        if (missingConfigIsFatal(ConfigRead{configRead}, RpcClientMode{rpcClientMode}))
+        // Report every directory searched, even when quiet, since this is the
+        // reason for the failure.
+        if (!setupResult)
+            std::cerr << configSearchReport(setupResult.error());
+
+        if (missingConfigIsFatal(
+                setupResult ? ConfigRead::Yes : ConfigRead::No, RpcClientMode{rpcClientMode}))
             return 1;
     }
     catch (std::exception const& e)
