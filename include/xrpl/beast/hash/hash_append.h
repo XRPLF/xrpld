@@ -3,12 +3,15 @@
 #include <boost/container/flat_set.hpp>
 #include <boost/endian/conversion.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
-#include <cstring>
 #include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <type_traits>
@@ -21,40 +24,46 @@ namespace beast {
 
 namespace detail {
 
+/**
+ * @brief Reverse the order of the bytes of a value.
+ *
+ * @tparam T The type of the value.
+ * @param t The value.
+ */
 template <class T>
-/*constexpr*/
 inline void
 reverseBytes(T& t)
 {
-    auto* bytes =
-        static_cast<unsigned char*>(std::memmove(std::addressof(t), std::addressof(t), sizeof(T)));
-    for (unsigned i = 0; i < sizeof(T) / 2; ++i)
-        std::swap(bytes[i], bytes[sizeof(T) - 1 - i]);
+    std::ranges::reverse(std::as_writable_bytes(std::span{std::addressof(t), 1}));
 }
 
+/**
+ * @brief Reverse the order of the bytes of a value if the byte order of the hasher is not the
+ * native order.
+ *
+ * @tparam Hasher The hasher type.
+ * @tparam T The type of the value.
+ * @param t The value.
+ */
+template <class Hasher, class T>
+inline void
+maybeReverseBytes(T& t)
+{
+    if constexpr (Hasher::kEndian != boost::endian::order::native)
+        reverseBytes(t);
+}
+
+/**
+ * @brief A type that can be the element type of a string literal.
+ *
+ * `signed char` and `unsigned char` are not such types: an array of them is a byte buffer.
+ *
+ * @tparam T The type, with or without cv-qualifiers.
+ */
 template <class T>
-/*constexpr*/
-inline void
-maybeReverseBytes(T& t, std::false_type)
-{
-}
-
-template <class T>
-/*constexpr*/
-inline void
-maybeReverseBytes(T& t, std::true_type)
-{
-    reverse_bytes(t);
-}
-
-template <class T, class Hasher>
-/*constexpr*/
-inline void
-maybeReverseBytes(T& t, Hasher&)
-{
-    maybeReverseBytes(
-        t, std::integral_constant<bool, Hasher::kEndian != boost::endian::order::native>{});
-}
+concept Character = std::same_as<std::remove_cv_t<T>, char> ||
+    std::same_as<std::remove_cv_t<T>, wchar_t> || std::same_as<std::remove_cv_t<T>, char8_t> ||
+    std::same_as<std::remove_cv_t<T>, char16_t> || std::same_as<std::remove_cv_t<T>, char32_t>;
 
 }  // namespace detail
 
@@ -207,7 +216,7 @@ hash_append(Hasher& h, T const& t) noexcept
     requires(IsContiguouslyHashable<T, Hasher>::value)
 {
     // NOLINTNEXTLINE(bugprone-sizeof-expression)
-    h(static_cast<void const*>(std::addressof(t)), sizeof(t));
+    h(std::addressof(t), sizeof(t));
 }
 
 template <class Hasher, class T>
@@ -228,7 +237,7 @@ hash_append(Hasher& h, T t) noexcept
 {
     if (t == 0)
         t = 0;
-    detail::maybeReverseBytes(t, h);
+    detail::maybeReverseBytes<Hasher>(t);
     h(&t, sizeof(t));
 }
 
@@ -237,7 +246,7 @@ inline void
 hash_append(Hasher& h, std::nullptr_t) noexcept
 {
     void const* p = nullptr;
-    detail::maybeReverseBytes(p, h);
+    detail::maybeReverseBytes<Hasher>(p);
     h(&p, sizeof(p));
 }
 
@@ -246,22 +255,34 @@ hash_append(Hasher& h, std::nullptr_t) noexcept
 template <class Hasher, class T, std::size_t N>
 void
 hash_append(Hasher& h, T (&a)[N]) noexcept
-    requires(!IsContiguouslyHashable<T, Hasher>::value);
+    requires(!IsContiguouslyHashable<T, Hasher>::value && !detail::Character<T>);
 
 template <class Hasher, class T, std::size_t N>
 void
 hash_append(Hasher& h, T (&a)[N]) noexcept
-    requires(IsContiguouslyHashable<T, Hasher>::value);
+    requires(IsContiguouslyHashable<T, Hasher>::value && !detail::Character<T>);
 
-template <class Hasher, class CharT, class Traits, class Alloc>
+// Deleted, because a string literal is an array of characters, and as an array it does not hash as
+// the string with the same text. Pass a string view for text, or an array of bytes.
+template <class Hasher, class T, std::size_t N>
 void
-hash_append(Hasher& h, std::basic_string<CharT, Traits, Alloc> const& s) noexcept
+hash_append(Hasher& h, T (&a)[N]) noexcept
+    requires(detail::Character<T>)
+= delete;
+
+template <class Hasher, class CharT, class Traits>
+void
+hash_append(Hasher& h, std::basic_string_view<CharT, Traits> s) noexcept
     requires(!IsContiguouslyHashable<CharT, Hasher>::value);
 
+template <class Hasher, class CharT, class Traits>
+void
+hash_append(Hasher& h, std::basic_string_view<CharT, Traits> s) noexcept
+    requires(IsContiguouslyHashable<CharT, Hasher>::value);
+
 template <class Hasher, class CharT, class Traits, class Alloc>
 void
-hash_append(Hasher& h, std::basic_string<CharT, Traits, Alloc> const& s) noexcept
-    requires(IsContiguouslyHashable<CharT, Hasher>::value);
+hash_append(Hasher& h, std::basic_string<CharT, Traits, Alloc> const& s) noexcept;
 
 template <class Hasher, class T, class U>
 void
@@ -310,10 +331,19 @@ hash_append(Hasher& h, T0 const& t0, T1 const& t1, T const&... t) noexcept;
 
 // c-array
 
+/**
+ * @brief Append an array to a hasher, one element at a time.
+ *
+ * @tparam Hasher The hasher type.
+ * @tparam T The element type. It is not a character type.
+ * @tparam N The number of elements.
+ * @param h The hasher.
+ * @param a The array.
+ */
 template <class Hasher, class T, std::size_t N>
 void
 hash_append(Hasher& h, T (&a)[N]) noexcept
-    requires(!IsContiguouslyHashable<T, Hasher>::value)
+    requires(!IsContiguouslyHashable<T, Hasher>::value && !detail::Character<T>)
 {
     for (auto const& t : a)
         hash_append(h, t);
@@ -326,7 +356,7 @@ hash_append(Hasher& h, T (&a)[N]) noexcept
  * scalar overload for contiguously hashable types, and the call is ambiguous.
  *
  * @tparam Hasher The hasher type.
- * @tparam T The element type.
+ * @tparam T The element type. It is not a character type.
  * @tparam N The number of elements.
  * @param h The hasher.
  * @param a The array.
@@ -334,16 +364,23 @@ hash_append(Hasher& h, T (&a)[N]) noexcept
 template <class Hasher, class T, std::size_t N>
 inline void
 hash_append(Hasher& h, T (&a)[N]) noexcept
-    requires(IsContiguouslyHashable<T, Hasher>::value)
+    requires(IsContiguouslyHashable<T, Hasher>::value && !detail::Character<T>)
 {
-    h(static_cast<void const*>(a), sizeof(a));
+    h(std::addressof(a), sizeof(a));
 }
 
-// basic_string
-
-template <class Hasher, class CharT, class Traits, class Alloc>
+/**
+ * @brief Append the characters of a string view to a hasher, one at a time, and then its size.
+ *
+ * @tparam Hasher The hasher type.
+ * @tparam CharT The character type.
+ * @tparam Traits The character traits.
+ * @param h The hasher.
+ * @param s The string view.
+ */
+template <class Hasher, class CharT, class Traits>
 inline void
-hash_append(Hasher& h, std::basic_string<CharT, Traits, Alloc> const& s) noexcept
+hash_append(Hasher& h, std::basic_string_view<CharT, Traits> s) noexcept
     requires(!IsContiguouslyHashable<CharT, Hasher>::value)
 {
     for (auto c : s)
@@ -351,13 +388,39 @@ hash_append(Hasher& h, std::basic_string<CharT, Traits, Alloc> const& s) noexcep
     hash_append(h, s.size());
 }
 
-template <class Hasher, class CharT, class Traits, class Alloc>
+/**
+ * @brief Append the characters of a string view to a hasher, in one update, and then its size.
+ *
+ * @tparam Hasher The hasher type.
+ * @tparam CharT The character type.
+ * @tparam Traits The character traits.
+ * @param h The hasher.
+ * @param s The string view.
+ */
+template <class Hasher, class CharT, class Traits>
 inline void
-hash_append(Hasher& h, std::basic_string<CharT, Traits, Alloc> const& s) noexcept
+hash_append(Hasher& h, std::basic_string_view<CharT, Traits> s) noexcept
     requires(IsContiguouslyHashable<CharT, Hasher>::value)
 {
     h(s.data(), s.size() * sizeof(CharT));
     hash_append(h, s.size());
+}
+
+/**
+ * @brief Append a string to a hasher, as the string view of the same characters.
+ *
+ * @tparam Hasher The hasher type.
+ * @tparam CharT The character type.
+ * @tparam Traits The character traits.
+ * @tparam Alloc The allocator.
+ * @param h The hasher.
+ * @param s The string.
+ */
+template <class Hasher, class CharT, class Traits, class Alloc>
+inline void
+hash_append(Hasher& h, std::basic_string<CharT, Traits, Alloc> const& s) noexcept
+{
+    hash_append(h, std::basic_string_view<CharT, Traits>{s});
 }
 
 // pair
