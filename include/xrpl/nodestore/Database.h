@@ -1,6 +1,7 @@
 #pragma once
 
 #include <xrpl/basics/Blob.h>
+#include <xrpl/basics/Mutex.hpp>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/detail/TaggedCache.ipp>  // IWYU pragma: keep
 #include <xrpl/beast/utility/Journal.h>
@@ -218,11 +219,13 @@ public:
     isStopping() const;
 
     /**
-     * @brief The number of different records that must fail to read, with no fetch that reads the
-     * backend without an error in between, before readsHealthy() reports a failure. A single record
-     * that does not decode fails on every read, and a peer can ask for it as often as it likes, so
-     * one record never counts more than once. A store that is broken fails the reads of many
-     * different records.
+     * @brief The number of different records that must fail to read before areReadsHealthy()
+     * reports a failure.
+     *
+     * A fetch that reads the backend without an error restarts the count. A single record that
+     * does not decode fails on every read, and a peer can ask for it as often as it likes, so one
+     * record never counts more than once. A store that is broken fails the reads of many different
+     * records.
      */
     static constexpr std::size_t kMaxFailedReadKeys = 16;
 
@@ -235,7 +238,7 @@ public:
      *         true.
      */
     [[nodiscard]] bool
-    readsHealthy() const;
+    areReadsHealthy() const;
 
     /**
      * @return The earliest ledger sequence allowed
@@ -282,8 +285,7 @@ protected:
     /**
      * @brief Record that a backend read failed.
      *
-     * A derived class calls this before it rethrows the exception of a read. noteReadResult()
-     * calls it for a fetch that got an error status.
+     * A derived class calls this before it rethrows the exception of a read.
      *
      * @param hash The key of the record that failed to read.
      */
@@ -292,9 +294,10 @@ protected:
 
     /**
      * @brief Record the result of a fetch whose backend reads returned without an exception,
-     * whether or not it found the record. A derived class calls this one time for each such
-     * fetch, but not for a fetch that its cache answers, because that fetch does not show that the
-     * backend works.
+     * whether or not it found the record.
+     *
+     * A derived class calls this one time for each such fetch, but not for a fetch that its cache
+     * answers, because that fetch does not show that the backend works.
      *
      * A status that shows an I/O error counts as a failure, see isReadError(). A derived class
      * that reads more than one backend for a fetch passes the error status of a read that failed,
@@ -312,9 +315,9 @@ protected:
      * @brief Check whether the status of a backend read shows that the store cannot be read.
      *
      * Ok and NotFound are answers. DataCorrupt is one bad record, which a peer can ask for again
-     * and again, so it is not an error of the store. Unknown has no producer and does not name a
-     * cause, so it does not count. BackendError and every custom code (a RocksDB status such as an
-     * I/O error) count, because the backend did not answer.
+     * and again, so it is not an error of the store. Unknown does not name a cause, so it does not
+     * count. BackendError and every custom code (a RocksDB status such as an I/O error) count,
+     * because the backend did not answer.
      *
      * @param status The status that the backend read returned.
      * @return true when the status counts as a failed read.
@@ -351,8 +354,7 @@ private:
     // without an error.
     // The set stops growing at kMaxFailedReadKeys. failedReadCount_ mirrors its size, so that
     // noteReadResult() takes no lock while nothing has failed.
-    mutable std::mutex failedReadLock_;
-    std::set<UInt256> failedReadKeys_;
+    Mutex<std::set<UInt256>> failedReadKeys_;
     std::atomic<std::size_t> failedReadCount_{0};
 
     std::atomic<bool> readStopping_ = false;

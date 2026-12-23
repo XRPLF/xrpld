@@ -1,5 +1,6 @@
 #pragma once
 
+#include <xrpl/basics/Mutex.hpp>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/BasicConfig.h>
@@ -140,11 +141,7 @@ public:
      * @param status The status that every read returns.
      */
     void
-    armStatus(node_store::Status status)
-    {
-        status_ = status;
-        failure_ = Failure::Status;
-    }
+    armStatus(node_store::Status status);
 
     /**
      * @brief Make every read throw a value that does not derive from std::exception.
@@ -211,8 +208,7 @@ private:
     std::atomic<node_store::Status> status_{node_store::Status::Ok};
     std::atomic<std::size_t> thrown_{0};
     std::atomic<Gate*> gate_{nullptr};
-    mutable std::mutex mutex_;
-    std::set<UInt256> bad_;
+    Mutex<std::set<UInt256>> bad_;
 };
 
 }  // namespace xrpl::test

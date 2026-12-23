@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -191,10 +192,18 @@ ThrowingBackendFactory::createInstance(
 }
 
 void
+ThrowingBackendFactory::armStatus(node_store::Status status)
+{
+    status_ = status;
+    failure_ = Failure::Status;
+}
+
+void
 ThrowingBackendFactory::markBad(UInt256 const& key)
 {
-    std::scoped_lock const lock(mutex_);
-    bad_.insert(key);
+    // The node of the key is allocated before the lock.
+    std::set<UInt256> bad{key};
+    bad_.lock()->merge(bad);
 }
 
 ThrowingBackendFactory::Failure
@@ -202,8 +211,7 @@ ThrowingBackendFactory::failureFor(UInt256 const& key) const
 {
     if (auto const failure = failure_.load(); failure != Failure::None)
         return failure;
-    std::scoped_lock const lock(mutex_);
-    return bad_.contains(key) ? Failure::StdException : Failure::None;
+    return bad_.lock()->contains(key) ? Failure::StdException : Failure::None;
 }
 
 }  // namespace xrpl::test

@@ -175,7 +175,7 @@ LoadManager::run()
         // with a clear reason, instead of at an arbitrary later point. A short burst of I/O
         // errors fills the failure set at once, so the reads must stay unhealthy at every tick for
         // kReadFailureStopDelay. A healthy tick restarts the count.
-        if (app_.getNodeStore().readsHealthy())
+        if (app_.getNodeStore().areReadsHealthy())
         {
             unhealthySince.reset();
         }

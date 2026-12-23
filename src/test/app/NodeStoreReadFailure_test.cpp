@@ -27,6 +27,10 @@ namespace {
 // The start of the log line that the server writes when it starts its stop.
 constexpr std::string_view kStopLine = "Server stopping";
 
+// The shortest time from the failed reads to the stop. It is below the stop delay of the load
+// manager, which reads a clock that counts whole seconds.
+constexpr std::chrono::seconds kMinStopDelay{8};
+
 /**
  * @brief A log manager that tells the test when the server starts its stop.
  *
@@ -35,7 +39,62 @@ constexpr std::string_view kStopLine = "Server stopping";
  */
 class StopLogs : public Logs
 {
+    class Sink : public beast::Journal::Sink
+    {
+        StopLogs& owner_;
+
+    public:
+        /**
+         * @brief Construct the sink.
+         *
+         * @param threshold The lowest severity that the sink gets.
+         * @param owner The log manager that keeps the flag.
+         */
+        Sink(beast::Severity threshold, StopLogs& owner)
+            : beast::Journal::Sink(threshold, false), owner_(owner)
+        {
+        }
+
+        /**
+         * @brief Signal the test when the line is the line of the stop.
+         *
+         * @param level The severity of the line, which is not used.
+         * @param text The text of the line.
+         */
+        void
+        write(beast::Severity level, std::string const& text) override
+        {
+            if (!text.starts_with(kStopLine))
+                return;
+
+            *owner_.stopping_.lock() = true;
+            owner_.signaled_.notify_all();
+        }
+
+        /**
+         * @brief Handle a line that ignores the threshold in the same way as write().
+         *
+         * @param level The severity of the line, which is not used.
+         * @param text The text of the line.
+         */
+        void
+        writeAlways(beast::Severity level, std::string const& text) override
+        {
+            write(level, text);
+        }
+    };
+
+    // The server stops only after the reads stayed unhealthy for the stop delay of the load
+    // manager, so the limit is longer than that delay.
+    static constexpr std::chrono::seconds kHangGuard{30};
+
+    Mutex<bool> stopping_;
+    std::condition_variable signaled_;
+
 public:
+    /**
+     * @brief Construct the log manager with a threshold that lets the line of the stop pass.
+     */
     StopLogs() : Logs{beast::Severity::Warning}
     {
     }
@@ -44,7 +103,7 @@ public:
      * @brief Wait for the server to start its stop.
      *
      * @return Whether the server started its stop. The wait has a time limit, so that a server
-     * that never stops fails the test and does not hang it.
+     *         that never stops fails the test and does not hang it.
      */
     [[nodiscard]] bool
     waitForStop()
@@ -65,47 +124,6 @@ public:
     {
         return std::make_unique<Sink>(threshold, *this);
     }
-
-private:
-    class Sink : public beast::Journal::Sink
-    {
-    public:
-        /**
-         * @brief Construct the sink.
-         *
-         * @param threshold The lowest severity that the sink gets.
-         * @param owner The log manager that keeps the flag.
-         */
-        Sink(beast::Severity threshold, StopLogs& owner)
-            : beast::Journal::Sink(threshold, false), owner_(owner)
-        {
-        }
-
-        void
-        write(beast::Severity level, std::string const& text) override
-        {
-            if (!text.starts_with(kStopLine))
-                return;
-
-            *owner_.stopping_.lock() = true;
-            owner_.signaled_.notify_all();
-        }
-
-        void
-        writeAlways(beast::Severity level, std::string const& text) override
-        {
-            write(level, text);
-        }
-
-    private:
-        StopLogs& owner_;
-    };
-
-    // The server stops after the reads stayed unhealthy for 10 seconds, so the limit is longer.
-    static constexpr std::chrono::seconds kHangGuard{30};
-
-    Mutex<bool> stopping_;
-    std::condition_variable signaled_;
 };
 
 }  // namespace
@@ -150,11 +168,13 @@ struct NodeStoreReadFailure_test : public beast::unit_test::Suite
         for (auto i = 0uz; i < node_store::Database::kMaxFailedReadKeys; ++i)
             BEAST_EXPECT(readThrows(env, i));
 
-        // The reads must stay unhealthy for 10 seconds of ticks before the server stops.
+        // The server must not stop at the first unhealthy tick: the reads must stay unhealthy for
+        // the stop delay of the load manager first.
         auto const start = std::chrono::steady_clock::now();
-        BEAST_EXPECT(stopLogs.waitForStop());
+        if (!BEAST_EXPECT(stopLogs.waitForStop()))
+            return;
         BEAST_EXPECT(env.app().isStopping());
-        BEAST_EXPECT(std::chrono::steady_clock::now() - start >= std::chrono::seconds{8});
+        BEAST_EXPECT(std::chrono::steady_clock::now() - start >= kMinStopDelay);
     }
 
     void
