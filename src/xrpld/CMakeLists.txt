@@ -11,6 +11,19 @@ if(NOT PROJECT_IS_TOP_LEVEL)
         PROPERTIES EXCLUDE_FROM_ALL ON EXCLUDE_FROM_DEFAULT_BUILD ON
     )
 endif()
+# Slowest first, outside unity batches: Ninja starts equal-priority compiles in source order.
+set(slowest_sources rpc/detail/ServerHandler.cpp)
+if(tests)
+    list(
+        PREPEND slowest_sources
+        "${PROJECT_SOURCE_DIR}/src/test/server/Server_test.cpp"
+    )
+endif()
+target_sources(xrpld PRIVATE ${slowest_sources})
+set_source_files_properties(
+    ${slowest_sources}
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
+)
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 target_sources(xrpld PRIVATE ${sources})
 target_include_directories(xrpld PRIVATE "${PROJECT_SOURCE_DIR}/src")
@@ -18,6 +31,13 @@ target_link_libraries(xrpld PRIVATE xrpl.libxrpl rpcspec::rpcspec)
 if(is_ci)
     # For tests that need to be excluded or run differently in CI.
     target_compile_definitions(xrpld PRIVATE XRPL_RUNNING_IN_CI)
+endif()
+# GCC's array-bounds warning fires on UBSan's null-check paths in its std::string copy.
+if(is_gcc AND SANITIZERS MATCHES "undefinedbehavior")
+    set_source_files_properties(
+        overlay/detail/PeerReservationTable.cpp
+        PROPERTIES COMPILE_OPTIONS -Wno-array-bounds
+    )
 endif()
 
 rpcspec_generate_instantiations(
