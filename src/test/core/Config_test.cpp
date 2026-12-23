@@ -1,5 +1,6 @@
 #include <test/jtx/TestSuite.h>
-#include <test/unit_test/FileDirGuard.h>
+#include <tests/libxrpl/helpers/DirGuard.h>
+#include <tests/libxrpl/helpers/FileDirGuard.h>
 
 #include <xrpld/core/Config.h>
 
@@ -21,8 +22,8 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iostream>
 #include <optional>
-#include <ostream>
 #include <regex>
 #include <stdexcept>
 #include <string>
@@ -203,7 +204,7 @@ public:
 /**
  * Write an xrpld config file and remove when done.
  */
-class FileCfgGuard : public xrpl::detail::FileDirGuard
+class FileCfgGuard : public test::FileDirGuard
 {
 private:
     Path dataDir_;
@@ -214,7 +215,6 @@ private:
 
 public:
     FileCfgGuard(
-        beast::unit_test::Suite& test,
         Path subDir,
         Path const& dbPath,
         Path const& configFile,
@@ -222,7 +222,6 @@ public:
         bool useCounter = true,
         std::string confContents = "")
         : FileDirGuard(
-              test,
               std::move(subDir),
               configFile,
               confContents.empty() ? configContents(dbPath.string(), validatorsFile.string())
@@ -276,7 +275,7 @@ public:
         catch (std::exception& e)
         {
             // if we throw here, just let it die.
-            test_.log << "Error in ~FileCfgGuard: " << e.what() << std::endl;
+            std::cerr << "Error in ~FileCfgGuard: " << e.what() << '\n';
         };
     }
 };
@@ -314,16 +313,11 @@ more-xrpl-validators.net
 /**
  * Write a validators.txt file and remove when done.
  */
-class ValidatorsTxtGuard : public detail::FileDirGuard
+class ValidatorsTxtGuard : public test::FileDirGuard
 {
 public:
-    ValidatorsTxtGuard(
-        beast::unit_test::Suite& test,
-        Path subDir,
-        Path const& validatorsFileName,
-        bool useCounter = true)
+    ValidatorsTxtGuard(Path subDir, Path const& validatorsFileName, bool useCounter = true)
         : FileDirGuard(
-              test,
               std::move(subDir),
               Path(validatorsFileName.empty() ? Config::kValidatorsFileName : validatorsFileName),
               valFileContents(),
@@ -534,11 +528,11 @@ port_wss_admin
         {
             // read from file absolute path
             auto const cwd = current_path();
-            detail::DirGuard const g0(*this, "test_db");
+            test::DirGuard const g0("test_db");
             Path const dataDirRel("test_data_dir");
             Path const dataDirAbs(cwd / g0.subdir() / dataDirRel);
             detail::FileCfgGuard const g(
-                *this, g0.subdir(), dataDirAbs, Config::kConfigFileName, "", false);
+                g0.subdir(), dataDirAbs, Config::kConfigFileName, "", false);
             auto const& c(g.config());
             BEAST_EXPECT(g.dataDirExists());
             BEAST_EXPECT(g.configFileExists());
@@ -547,7 +541,7 @@ port_wss_admin
         {
             // read from file relative path
             std::string const dbPath("my_db");
-            detail::FileCfgGuard const g(*this, "test_db", dbPath, Config::kConfigFileName, "");
+            detail::FileCfgGuard const g("test_db", dbPath, Config::kConfigFileName, "");
             auto const& c(g.config());
             std::string const nativeDbPath = absolute(Path(dbPath)).string();
             BEAST_EXPECT(g.dataDirExists());
@@ -556,7 +550,7 @@ port_wss_admin
         }
         {
             // read from file no path
-            detail::FileCfgGuard const g(*this, "test_db", "", Config::kConfigFileName, "");
+            detail::FileCfgGuard const g("test_db", "", Config::kConfigFileName, "");
             auto const& c(g.config());
             std::string const nativeDbPath =
                 absolute(g.subdir() / Path(Config::kDatabaseDirName)).string();
@@ -753,7 +747,7 @@ main
         }
         {
             // load should throw for invalid [validators_file]
-            detail::ValidatorsTxtGuard const vtg(*this, "test_cfg", "validators.cfg");
+            detail::ValidatorsTxtGuard const vtg("test_cfg", "validators.cfg");
             Path const invalidFile = current_path() / vtg.subdir();
             constexpr char const* cc = "[validators_file]\n{}\n";
             std::string error;
@@ -957,7 +951,7 @@ trust-these-validators.gov
         }
         {
             // load from specified [validators_file] absolute path
-            detail::ValidatorsTxtGuard const vtg(*this, "test_cfg", "validators.cfg");
+            detail::ValidatorsTxtGuard const vtg("test_cfg", "validators.cfg");
             BEAST_EXPECT(vtg.validatorsFileExists());
             Config c;
             constexpr char const* cc = "[validators_file]\n{}\n";
@@ -973,9 +967,9 @@ trust-these-validators.gov
             // load from specified [validators_file] file name
             // in config directory
             std::string const valFileName = "validators.txt";
-            detail::ValidatorsTxtGuard const vtg(*this, "test_cfg", valFileName);
+            detail::ValidatorsTxtGuard const vtg("test_cfg", valFileName);
             detail::FileCfgGuard const rcg(
-                *this, vtg.subdir(), "", Config::kConfigFileName, valFileName, false);
+                vtg.subdir(), "", Config::kConfigFileName, valFileName, false);
             BEAST_EXPECT(vtg.validatorsFileExists());
             BEAST_EXPECT(rcg.configFileExists());
             auto const& c(rcg.config());
@@ -989,10 +983,10 @@ trust-these-validators.gov
         {
             // load from specified [validators_file] relative path
             // to config directory
-            detail::ValidatorsTxtGuard const vtg(*this, "test_cfg", "validators.txt");
+            detail::ValidatorsTxtGuard const vtg("test_cfg", "validators.txt");
             auto const valFilePath = ".." / vtg.subdir() / "validators.txt";
             detail::FileCfgGuard const rcg(
-                *this, vtg.subdir(), "", Config::kConfigFileName, valFilePath, false);
+                vtg.subdir(), "", Config::kConfigFileName, valFilePath, false);
             BEAST_EXPECT(vtg.validatorsFileExists());
             BEAST_EXPECT(rcg.configFileExists());
             auto const& c(rcg.config());
@@ -1005,9 +999,8 @@ trust-these-validators.gov
         }
         {
             // load from validators file in default location
-            detail::ValidatorsTxtGuard const vtg(*this, "test_cfg", "validators.txt");
-            detail::FileCfgGuard const rcg(
-                *this, vtg.subdir(), "", Config::kConfigFileName, "", false);
+            detail::ValidatorsTxtGuard const vtg("test_cfg", "validators.txt");
+            detail::FileCfgGuard const rcg(vtg.subdir(), "", Config::kConfigFileName, "", false);
             BEAST_EXPECT(vtg.validatorsFileExists());
             BEAST_EXPECT(rcg.configFileExists());
             auto const& c(rcg.config());
@@ -1021,13 +1014,12 @@ trust-these-validators.gov
         {
             // load from specified [validators_file] instead
             // of default location
-            detail::ValidatorsTxtGuard const vtg(*this, "test_cfg", "validators.cfg");
+            detail::ValidatorsTxtGuard const vtg("test_cfg", "validators.cfg");
             BEAST_EXPECT(vtg.validatorsFileExists());
-            detail::ValidatorsTxtGuard const vtgDefault(
-                *this, vtg.subdir(), "validators.txt", false);
+            detail::ValidatorsTxtGuard const vtgDefault(vtg.subdir(), "validators.txt", false);
             BEAST_EXPECT(vtgDefault.validatorsFileExists());
             detail::FileCfgGuard const rcg(
-                *this, vtg.subdir(), "", Config::kConfigFileName, vtg.validatorsFile(), false);
+                vtg.subdir(), "", Config::kConfigFileName, vtg.validatorsFile(), false);
             BEAST_EXPECT(rcg.configFileExists());
             auto const& c(rcg.config());
             BEAST_EXPECT(c.legacy(Sections::kValidatorsFile) == vtg.validatorsFile());
@@ -1062,7 +1054,7 @@ trust-these-validators.gov
 [validator_list_keys]
 021A99A537FDEBC34E4FCA03B39BEADD04299BB19E85097EC92B15A3518801E566
 )xrpldConfig";
-            detail::ValidatorsTxtGuard const vtg(*this, "test_cfg", "validators.cfg");
+            detail::ValidatorsTxtGuard const vtg("test_cfg", "validators.cfg");
             BEAST_EXPECT(vtg.validatorsFileExists());
             Config c;
             c.loadFromString(std::format(cc, vtg.validatorsFile()));
@@ -1084,7 +1076,7 @@ trust-these-validators.gov
 1
 )xrpldConfig";
             std::string error;
-            detail::ValidatorsTxtGuard const vtg(*this, "test_cfg", "validators.cfg");
+            detail::ValidatorsTxtGuard const vtg("test_cfg", "validators.cfg");
             BEAST_EXPECT(vtg.validatorsFileExists());
             auto const expectedError =
                 "Config section [validator_list_threshold] should contain "
@@ -1108,7 +1100,7 @@ trust-these-validators.gov
             Config const c;
             constexpr char const* cc = "[validators_file]\n{}\n";
             std::string error;
-            detail::ValidatorsTxtGuard const vtg(*this, "test_cfg", "validators.cfg");
+            detail::ValidatorsTxtGuard const vtg("test_cfg", "validators.cfg");
             BEAST_EXPECT(vtg.validatorsFileExists());
             auto const expectedError =
                 "The file specified in [validators_file] does not contain a "
@@ -1133,7 +1125,7 @@ trust-these-validators.gov
     testSetup(bool explicitPath)
     {
         detail::FileCfgGuard const cfg(
-            *this, "testSetup", explicitPath ? "test_db" : "", Config::kConfigFileName, "");
+            "testSetup", explicitPath ? "test_db" : "", Config::kConfigFileName, "");
         /* FileCfgGuard has a Config object that gets loaded on
             construction, but Config::setup is not reentrant, so we
             need a fresh config for every test case, so ignore it.
@@ -1247,7 +1239,7 @@ trust-these-validators.gov
     void
     testPort()
     {
-        detail::FileCfgGuard const cfg(*this, "testPort", "", Config::kConfigFileName, "");
+        detail::FileCfgGuard const cfg("testPort", "", Config::kConfigFileName, "");
         auto const& conf = cfg.config();
         if (!BEAST_EXPECT(conf.exists(Sections::kPortRpc)))
             return;
@@ -1272,7 +1264,7 @@ trust-these-validators.gov
         try
         {
             detail::FileCfgGuard const cfg(
-                *this, "testPort", "", Config::kConfigFileName, "", true, contents);
+                "testPort", "", Config::kConfigFileName, "", true, contents);
             BEAST_EXPECT(false);
         }
         catch (std::exception const& ex)
