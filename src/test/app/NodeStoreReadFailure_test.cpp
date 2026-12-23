@@ -1,18 +1,114 @@
-#include <test/app/AcquireTestHelpers.h>
 #include <test/app/ThrowingNodeStore.h>
 #include <test/jtx/Env.h>
 
 #include <xrpld/app/main/Application.h>
 
+#include <xrpl/basics/Log.h>
+#include <xrpl/basics/Mutex.hpp>
 #include <xrpl/beast/unit_test/suite.h>
+#include <xrpl/beast/utility/Journal.h>
 #include <xrpl/nodestore/Database.h>
 #include <xrpl/protocol/digest.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <exception>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
 
 namespace xrpl::test {
+
+namespace {
+
+// The start of the log line that the server writes when it starts its stop.
+constexpr std::string_view kStopLine = "Server stopping";
+
+/**
+ * @brief A log manager that tells the test when the server starts its stop.
+ *
+ * The server writes one log line when it starts its stop, after it set its stop state. The load
+ * manager thread writes and the test thread reads, so a mutex guards the flag.
+ */
+class StopLogs : public Logs
+{
+public:
+    StopLogs() : Logs{beast::Severity::Warning}
+    {
+    }
+
+    /**
+     * @brief Wait for the server to start its stop.
+     *
+     * @return Whether the server started its stop. The wait has a time limit, so that a server
+     * that never stops fails the test and does not hang it.
+     */
+    [[nodiscard]] bool
+    waitForStop()
+    {
+        auto lock = stopping_.lock<std::unique_lock>();
+        return signaled_.wait_for(lock, kHangGuard, [&lock] { return *lock; });
+    }
+
+    /**
+     * @brief Make a sink that looks for the line of the stop.
+     *
+     * @param partition The name of the log partition, which is not used.
+     * @param threshold The lowest severity that the sink gets.
+     * @return The sink.
+     */
+    std::unique_ptr<beast::Journal::Sink>
+    makeSink(std::string const& partition, beast::Severity threshold) override
+    {
+        return std::make_unique<Sink>(threshold, *this);
+    }
+
+private:
+    class Sink : public beast::Journal::Sink
+    {
+    public:
+        /**
+         * @brief Construct the sink.
+         *
+         * @param threshold The lowest severity that the sink gets.
+         * @param owner The log manager that keeps the flag.
+         */
+        Sink(beast::Severity threshold, StopLogs& owner)
+            : beast::Journal::Sink(threshold, false), owner_(owner)
+        {
+        }
+
+        void
+        write(beast::Severity level, std::string const& text) override
+        {
+            if (!text.starts_with(kStopLine))
+                return;
+
+            *owner_.stopping_.lock() = true;
+            owner_.signaled_.notify_all();
+        }
+
+        void
+        writeAlways(beast::Severity level, std::string const& text) override
+        {
+            write(level, text);
+        }
+
+    private:
+        StopLogs& owner_;
+    };
+
+    // The server stops after the reads stayed unhealthy for 10 seconds, so the limit is longer.
+    static constexpr std::chrono::seconds kHangGuard{30};
+
+    Mutex<bool> stopping_;
+    std::condition_variable signaled_;
+};
+
+}  // namespace
 
 struct NodeStoreReadFailure_test : public beast::unit_test::Suite
 {
@@ -44,7 +140,9 @@ struct NodeStoreReadFailure_test : public beast::unit_test::Suite
 
         // Declared before the Env, which reads through it until the Env is gone.
         ThrowingNodeStore store;
-        jtx::Env env{*this, store.makeConfig()};
+        auto logs = std::make_unique<StopLogs>();
+        auto& stopLogs = *logs;
+        jtx::Env env{*this, store.makeConfig(), std::move(logs), beast::Severity::Warning};
 
         BEAST_EXPECT(!env.app().isStopping());
 
@@ -54,7 +152,8 @@ struct NodeStoreReadFailure_test : public beast::unit_test::Suite
 
         // The reads must stay unhealthy for 10 seconds of ticks before the server stops.
         auto const start = std::chrono::steady_clock::now();
-        BEAST_EXPECT(waitFor([&env] { return env.app().isStopping(); }, std::chrono::seconds{15}));
+        BEAST_EXPECT(stopLogs.waitForStop());
+        BEAST_EXPECT(env.app().isStopping());
         BEAST_EXPECT(std::chrono::steady_clock::now() - start >= std::chrono::seconds{8});
     }
 
