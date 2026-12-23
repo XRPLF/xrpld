@@ -232,21 +232,20 @@ public:
         slot.connectivityCheckInProgress = false;
 
         beast::WrappedSink sink{journal.sink(), slot.prefix()};
-        beast::Journal const journal{sink};
+        beast::Journal const wj{sink};
 
         if (ec)
         {
             // VFALCO TODO Should we retry depending on the error?
             slot.canAccept = false;
-            JLOG(journal.error()) << "Logic testing " << iter->first << " with error, "
-                                  << ec.message();
+            JLOG(wj.error()) << "Logic testing " << iter->first << " with error, " << ec.message();
             bootcache.onFailure(checkedAddress);
             return;
         }
 
         slot.canAccept = true;
         slot.setListeningPort(checkedAddress.port());
-        JLOG(journal.debug()) << "Logic testing " << checkedAddress << " succeeded";
+        JLOG(wj.debug()) << "Logic testing " << checkedAddress << " succeeded";
     }
 
     //--------------------------------------------------------------------------
@@ -342,9 +341,9 @@ public:
     onConnected(SlotImp::Ptr const& slot, beast::ip::Endpoint const& localEndpoint)
     {
         beast::WrappedSink sink{journal.sink(), slot->prefix()};
-        beast::Journal const journal{sink};
+        beast::Journal const wj{sink};
 
-        JLOG(journal.trace()) << "Logic connected on local " << localEndpoint;
+        JLOG(wj.trace()) << "Logic connected on local " << localEndpoint;
 
         std::scoped_lock const _(lock);
 
@@ -364,7 +363,7 @@ public:
                     iter->second->localEndpoint() == slot->remoteEndpoint(),
                     "xrpl::peer_finder::Logic::onConnected : local and remote "
                     "endpoints do match");
-                JLOG(journal.warn()) << "Logic dropping as self connect";
+                JLOG(wj.warn()) << "Logic dropping as self connect";
                 return false;
             }
         }
@@ -380,10 +379,10 @@ public:
     activate(SlotImp::Ptr const& slot, PublicKey const& key, bool reserved)
     {
         beast::WrappedSink sink{journal.sink(), slot->prefix()};
-        beast::Journal const journal{sink};
+        beast::Journal const wj{sink};
 
-        JLOG(journal.debug()) << "Logic handshake " << slot->remoteEndpoint() << " with "
-                              << (reserved ? "reserved " : "") << "key " << key;
+        JLOG(wj.debug()) << "Logic handshake " << slot->remoteEndpoint() << " with "
+                         << (reserved ? "reserved " : "") << "key " << key;
 
         std::scoped_lock const _(lock);
 
@@ -445,7 +444,7 @@ public:
             }
 
             iter->second.success(clock.now());
-            JLOG(journal.trace()) << "Logic fixed success";
+            JLOG(wj.trace()) << "Logic fixed success";
         }
 
         return Result::Success;
@@ -653,9 +652,9 @@ public:
         handout(&h, (&h) + 1, livecache.hops.begin(), livecache.hops.end());
 
         beast::WrappedSink sink{journal.sink(), slot->prefix()};
-        beast::Journal const journal{sink};
-        JLOG(journal.trace()) << "Logic sending " << h.list().size()
-                              << ((h.list().size() == 1) ? " endpoint" : " endpoints");
+        beast::Journal const wj{sink};
+        JLOG(wj.trace()) << "Logic sending " << h.list().size()
+                         << ((h.list().size() == 1) ? " endpoint" : " endpoints");
 
         return std::move(h.list());
     }
@@ -749,7 +748,7 @@ public:
     onEndpoints(SlotImp::Ptr const& slot, Endpoints list)
     {
         beast::WrappedSink sink{journal.sink(), slot->prefix()};
-        beast::Journal const journal{sink};
+        beast::Journal const wj{sink};
 
         // If we're sent too many endpoints, sample them at random:
         if (list.size() > tuning::kNumberOfEndpointsMax)
@@ -758,8 +757,8 @@ public:
             list.resize(tuning::kNumberOfEndpointsMax);
         }
 
-        JLOG(journal.trace()) << "Endpoints contained " << list.size()
-                              << ((list.size() > 1) ? " entries" : " entry");
+        JLOG(wj.trace()) << "Endpoints contained " << list.size()
+                         << ((list.size() > 1) ? " entries" : " entry");
 
         std::scoped_lock const _(lock);
 
@@ -896,7 +895,7 @@ public:
         remove(slot);
 
         beast::WrappedSink sink{journal.sink(), slot->prefix()};
-        beast::Journal const journal{sink};
+        beast::Journal const wj{sink};
 
         // Mark fixed slot failure
         if (slot->fixed() && !slot->inbound() && slot->state() != Slot::State::Active)
@@ -910,14 +909,14 @@ public:
             }
 
             iter->second.failure(clock.now());
-            JLOG(journal.debug()) << "Logic fixed failed";
+            JLOG(wj.debug()) << "Logic fixed failed";
         }
 
         // Do state specific bookkeeping
         switch (slot->state())
         {
             case Slot::State::Accept:
-                JLOG(journal.trace()) << "Logic accept failed";
+                JLOG(wj.trace()) << "Logic accept failed";
                 break;
 
             case Slot::State::Connect:
@@ -931,11 +930,11 @@ public:
                 break;
 
             case Slot::State::Active:
-                JLOG(journal.trace()) << "Logic close";
+                JLOG(wj.trace()) << "Logic close";
                 break;
 
             case Slot::State::Closing:
-                JLOG(journal.trace()) << "Logic finished";
+                JLOG(wj.trace()) << "Logic finished";
                 break;
 
             // LCOV_EXCL_START
