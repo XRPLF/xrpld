@@ -2056,10 +2056,21 @@ public:
         requires MaybeMulti;
 
 private:
+    /**
+     * Check whether more elements put the container above its maximum load factor.
+     *
+     * The check uses the division of loadFactor(), so that the two functions round in the same
+     * way.
+     *
+     * @param additional The number of elements that the caller adds.
+     * @return Whether loadFactor() would be above maxLoadFactor() with that many more elements
+     *         in the current buckets.
+     */
     bool
     wouldExceed(SizeType additional) const
     {
-        return size() + additional > bucketCount() * maxLoadFactor();
+        return static_cast<float>(size() + additional) / static_cast<float>(bucketCount()) >
+            maxLoadFactor();
     }
 
     /**
