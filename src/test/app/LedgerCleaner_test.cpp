@@ -7,6 +7,7 @@
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
+#include <xrpl/core/JobQueue.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/json/to_string.h>
 #include <xrpl/protocol/Protocol.h>
@@ -149,6 +150,19 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
     }
 
     /**
+     * @brief Send a request to the cleaner through its admin command.
+     *
+     * @param env The environment to run in.
+     * @param params The parameters of the request.
+     * @return The status of the reply.
+     */
+    static json::Value
+    requestClean(jtx::Env& env, json::Value const& params)
+    {
+        return env.rpc("json", "ledger_cleaner", to_string(params))[jss::result][jss::status];
+    }
+
+    /**
      * @brief Ask the cleaner, through its admin command, to check one ledger in full, and wait
      * for the pass to end.
      *
@@ -163,9 +177,8 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
     {
         json::Value params;
         params[jss::ledger] = seq;
-        auto const reply = env.rpc("json", "ledger_cleaner", to_string(params));
         // A command that failed starts no pass, so there is nothing to wait for.
-        if (!BEAST_EXPECT(reply[jss::result][jss::status] == "success"))
+        if (!BEAST_EXPECT(requestClean(env, params) == "success"))
             return std::nullopt;
         return logs.waitForPassEnd();
     }
@@ -190,7 +203,9 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
         auto const target = env.closed()->header().seq;
 
         // The node database cached what the closes stored. Emptied, so that the pass reads the
-        // ledger header from the backend, and that read throws.
+        // ledger header from the backend, and that read throws. A close leaves a job that can store
+        // the header again, which puts it back in the cache, so every queued job ends first.
+        env.app().getJobQueue().rendezvous();
         env.app().getNodeStore().sweep();
         store.arm(failure);
         auto const outcome = cleanAndWait(env, passLogs, target);
@@ -198,7 +213,9 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
 
         // The handler for this kind of exception abandoned the pass, which left no range. The
         // later steps need an idle cleaner, so the test stops here if it did not.
-        if (!BEAST_EXPECT(outcome == std::format("{}{}", kStoppedByException, exception)))
+        if (!BEAST_EXPECTS(
+                outcome == std::format("{}{}", kStoppedByException, exception),
+                outcome.value_or("no pass ended")))
             return;
         BEAST_EXPECT(isIdle(env));
         auto const throwCount = store.throwCount();
@@ -231,10 +248,37 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
         json::Value params;
         params[jss::ledger] = env.closed()->header().seq + 1;
         params[jss::min_ledger] = -1;
-        auto const reply = env.rpc("json", "ledger_cleaner", to_string(params));
-        BEAST_EXPECT(reply[jss::result][jss::status] == "error");
+        BEAST_EXPECT(requestClean(env, params) == "error");
 
         // The request recorded no range, so there is nothing to wait for.
+        BEAST_EXPECT(isIdle(env));
+    }
+
+    void
+    testStopRequest()
+    {
+        testcase("A stop request records no range");
+
+        auto logs = std::make_unique<PassLogs>();
+        auto& passLogs = *logs;
+        jtx::Env env{*this, jtx::envconfig(), std::move(logs), beast::Severity::Info};
+        env.close();
+        auto const closed = env.closed()->header().seq;
+        if (!BEAST_EXPECT(isIdle(env)))
+            return;
+
+        // No ledger has this sequence, so a pass over it would not end, and the status would
+        // report its range from the request on. The stop is the only thing that prevents it.
+        json::Value params;
+        params[jss::ledger] = closed + 1;
+        params[jss::stop] = true;
+        if (!BEAST_EXPECT(requestClean(env, params) == "success"))
+            return;
+        if (!BEAST_EXPECT(isIdle(env)))
+            return;
+
+        // The cleaner still takes a request.
+        BEAST_EXPECT(cleanAndWait(env, passLogs, closed) == kEnded);
         BEAST_EXPECT(isIdle(env));
     }
 
@@ -270,6 +314,7 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
             ThrowingNodeStore::Failure::Other,
             kUnknownType);
         testRequestThatFailsToParse();
+        testStopRequest();
         testRequestBeforeStart();
     }
 };
