@@ -465,6 +465,16 @@ hash_append(Hasher& h, std::array<T, N> const& a) noexcept
         hash_append(h, t);
 }
 
+/**
+ * @brief Append the keys of a flat set to a hasher, one at a time.
+ *
+ * @tparam Hasher The hasher type.
+ * @tparam Key The key type.
+ * @tparam Compare The comparison of the keys.
+ * @tparam Alloc The allocator, or the container that holds the keys.
+ * @param h The hasher.
+ * @param v The flat set.
+ */
 template <class Hasher, class Key, class Compare, class Alloc>
 void
 hash_append(Hasher& h, boost::container::flat_set<Key, Compare, Alloc> const& v) noexcept
@@ -473,13 +483,25 @@ hash_append(Hasher& h, boost::container::flat_set<Key, Compare, Alloc> const& v)
     for (auto const& t : v)
         hash_append(h, t);
 }
+
+/**
+ * @brief Append the keys of a flat set to a hasher, in one update.
+ *
+ * @tparam Hasher The hasher type.
+ * @tparam Key The key type.
+ * @tparam Compare The comparison of the keys.
+ * @tparam Alloc The allocator, or the container that holds the keys.
+ * @param h The hasher.
+ * @param v The flat set.
+ */
 template <class Hasher, class Key, class Compare, class Alloc>
 void
 hash_append(Hasher& h, boost::container::flat_set<Key, Compare, Alloc> const& v) noexcept
     requires(IsContiguouslyHashable<Key, Hasher>::value)
 {
-    h(&v.begin(), v.size() * sizeof(Key));
+    h(v.sequence().data(), v.size() * sizeof(Key));
 }
+
 // tuple
 
 template <class Hasher, class... T>
