@@ -231,9 +231,32 @@ TEST(HashAppendTest, string_view_of_wide_characters_is_the_same_as_the_string)
         reversed.updates,
         (std::vector<std::size_t>{
             sizeof(char16_t), sizeof(char16_t), sizeof(char16_t), sizeof(std::size_t)}));
-    EXPECT_EQ(
-        std::vector<std::uint8_t>(reversed.bytes.begin(), reversed.bytes.begin() + 6),
-        (std::vector<std::uint8_t>{0, 'a', 0, 'b', 0, 'c'}));
+    std::vector<std::uint8_t> expected;
+    for (auto const character : text)
+        expected.append_range(reversedBytes(character));
+    expected.append_range(reversedBytes(text.size()));
+    EXPECT_EQ(reversed.bytes, expected);
+}
+
+TEST(HashAppendTest, empty_string_view_is_only_the_size)
+{
+    // The data pointer of a default-constructed string view is null.
+    std::string_view const text;
+    ASSERT_EQ(text.data(), nullptr);
+    std::vector<std::size_t> const sizeOnly{sizeof(std::size_t)};
+    std::vector<std::uint8_t> const zeroSize(sizeof(std::size_t), 0);
+
+    auto const native = appendViewAndString<NativeHasher, char>(text);
+    EXPECT_EQ(native.updates, sizeOnly);
+    EXPECT_EQ(native.bytes, zeroSize);
+
+    auto const reversed = appendViewAndString<ReversedHasher, char>(text);
+    EXPECT_EQ(reversed.updates, sizeOnly);
+    EXPECT_EQ(reversed.bytes, zeroSize);
+
+    auto const wide = appendViewAndString<NativeHasher, char16_t>(std::u16string_view{});
+    EXPECT_EQ(wide.updates, sizeOnly);
+    EXPECT_EQ(wide.bytes, zeroSize);
 }
 
 TEST(HashAppendTest, floating_point_has_the_byte_order_of_the_hasher)

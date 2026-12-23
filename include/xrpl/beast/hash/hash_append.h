@@ -391,6 +391,8 @@ hash_append(Hasher& h, std::basic_string_view<CharT, Traits> s) noexcept
 /**
  * @brief Append the characters of a string view to a hasher, in one update, and then its size.
  *
+ * An empty string view gives no update for the characters.
+ *
  * @tparam Hasher The hasher type.
  * @tparam CharT The character type.
  * @tparam Traits The character traits.
@@ -402,7 +404,9 @@ inline void
 hash_append(Hasher& h, std::basic_string_view<CharT, Traits> s) noexcept
     requires(IsContiguouslyHashable<CharT, Hasher>::value)
 {
-    h(s.data(), s.size() * sizeof(CharT));
+    // The data pointer of an empty string view can be null.
+    if (!s.empty())
+        h(s.data(), s.size() * sizeof(CharT));
     hash_append(h, s.size());
 }
 
