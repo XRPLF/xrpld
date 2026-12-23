@@ -1230,7 +1230,7 @@ TEST(AgedUnorderedContainer, removal_does_not_copy_the_hash_function)
     EXPECT_EQ(log.live, 0u);
 }
 
-TEST(AgedUnorderedContainer, insert_keeps_the_load_factor_at_or_below_the_maximum)
+TEST(AgedUnorderedContainer, insert_keeps_the_load_factor_within_one_step_of_the_maximum)
 {
     // With 53 buckets, the product of this maximum load factor and the number of buckets rounds
     // up to 156, and 156 elements for 53 buckets round to a load factor above the maximum.
@@ -1240,8 +1240,10 @@ TEST(AgedUnorderedContainer, insert_keeps_the_load_factor_at_or_below_the_maximu
     Map map(clock);
     map.maxLoadFactor(kMaxLoad);
     ASSERT_EQ(map.maxLoadFactor(), kMaxLoad);
-    // The largest load factor that an insertion can leave.
-    auto const limit = map.maxLoadFactor();
+    // The largest load factor that an insertion can leave. The container compares the size with
+    // the rounded product of the maximum load factor and the number of buckets, so the load
+    // factor, a rounded quotient, can be one `float` step above the maximum.
+    auto const limit = std::nextafter(map.maxLoadFactor(), std::numeric_limits<float>::infinity());
 
     for (auto i = 0uz; i < kCount; ++i)
     {

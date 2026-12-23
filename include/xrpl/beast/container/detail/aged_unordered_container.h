@@ -7,7 +7,6 @@
 
 #include <boost/multi_index/hashed_index.hpp>
 
-#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <initializer_list>
@@ -494,7 +493,8 @@ public:
     }
 
     /**
-     * @return The load factor above which the container adds buckets.
+     * @return The load factor above which the container adds buckets. The rounding of the
+     *         `float` arithmetic can leave loadFactor() one `float` step above this value.
      */
     [[nodiscard]] float
     maxLoadFactor() const
@@ -560,101 +560,6 @@ public:
     keyEq() const
     {
         return this->keyIndex().key_eq();
-    }
-
-    //--------------------------------------------------------------------------
-    //
-    // Comparison
-    //
-    //--------------------------------------------------------------------------
-
-    /**
-     * Compare the keys of two containers with unique keys. This differs from the standard in
-     * that the comparison ignores the mapped values.
-     *
-     * @tparam OtherIsMap true if the value of the other container is a pair.
-     * @tparam OtherKey The key type of the other container.
-     * @tparam OtherT The mapped type of the other container.
-     * @tparam OtherDuration The clock type of the other container.
-     * @tparam OtherHash The hash function type of the other container.
-     * @tparam OtherAllocator The allocator type of the other container.
-     * @param other The other container.
-     * @return true if the containers have the same keys.
-     */
-    template <
-        bool OtherIsMap,
-        class OtherKey,
-        class OtherT,
-        class OtherDuration,
-        class OtherHash,
-        class OtherAllocator>
-    bool
-    operator==(AgedUnorderedContainer<
-               false,
-               OtherIsMap,
-               OtherKey,
-               OtherT,
-               OtherDuration,
-               OtherHash,
-               KeyEqual,
-               OtherAllocator> const& other) const
-        requires(!IsMulti)
-    {
-        if (this->size() != other.size())
-            return false;
-        for (auto iter(this->cbegin()), last(this->cend()), otherLast(other.cend()); iter != last;
-             ++iter)
-        {
-            if (other.find(Base::keyOf(*iter)) == otherLast)
-                return false;
-        }
-        return true;
-    }
-
-    /**
-     * Compare the elements of two containers that can have equal keys.
-     *
-     * @tparam OtherIsMap true if the value of the other container is a pair.
-     * @tparam OtherKey The key type of the other container.
-     * @tparam OtherT The mapped type of the other container.
-     * @tparam OtherDuration The clock type of the other container.
-     * @tparam OtherHash The hash function type of the other container.
-     * @tparam OtherAllocator The allocator type of the other container.
-     * @param other The other container.
-     * @return true if, for each key, the values of one container are a permutation of the values
-     *         of the other container.
-     */
-    template <
-        bool OtherIsMap,
-        class OtherKey,
-        class OtherT,
-        class OtherDuration,
-        class OtherHash,
-        class OtherAllocator>
-    bool
-    operator==(AgedUnorderedContainer<
-               true,
-               OtherIsMap,
-               OtherKey,
-               OtherT,
-               OtherDuration,
-               OtherHash,
-               KeyEqual,
-               OtherAllocator> const& other) const
-        requires IsMulti
-    {
-        if (this->size() != other.size())
-            return false;
-        for (auto iter(this->cbegin()), last(this->cend()); iter != last;)
-        {
-            auto const& k(Base::keyOf(*iter));
-            auto const eq(this->equalRange(k));
-            auto const oeq(other.equalRange(k));
-            if (!std::is_permutation(eq.first, eq.second, oeq.first, oeq.second))
-                return false;
-            iter = eq.second;
-        }
-        return true;
     }
 
 private:

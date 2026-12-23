@@ -1092,7 +1092,6 @@ expectEmptyAndUsable(Cont& c, TestClock& clock, Values<Cont> const& values)
         EXPECT_TRUE(c.find(key) == c.end()) << key;
         EXPECT_TRUE(c.equalRange(key).first == c.end()) << key;
     }
-    EXPECT_TRUE(c == Cont(clock));
 
     Cont copy(c);
     ASSERT_NO_FATAL_FAILURE(expectContents(copy, Values<Cont>{}));
@@ -1512,9 +1511,9 @@ TYPED_TEST(AgedAssociativeContainer, copy_gives_an_equal_container_with_new_time
     this->clock.advance(10s);
 
     auto const expectCopy = [&](TypeParam& copy) {
+        // The copy and its source have the same elements.
         ASSERT_NO_FATAL_FAILURE(expectContents(copy, v));
-        EXPECT_TRUE(c == copy);
-        EXPECT_FALSE(c != copy);
+        ASSERT_NO_FATAL_FAILURE(expectContents(c, v));
         expectEachTime(copy, this->clock.now());
         EXPECT_EQ(&copy.clock(), &this->clock);
     };
@@ -1538,7 +1537,6 @@ TYPED_TEST(AgedAssociativeContainer, copy_gives_an_equal_container_with_new_time
         ASSERT_NO_FATAL_FAILURE(expectCopy(copy));
     }
 
-    ASSERT_NO_FATAL_FAILURE(expectContents(c, v));
     EXPECT_EQ(agesOf(c), ages);
 }
 
@@ -2379,97 +2377,6 @@ TYPED_TEST(AgedAssociativeContainer, erase_of_a_key_removes_each_element_with_th
 
     c.insert(this->extra);
     ASSERT_NO_FATAL_FAILURE(expectContents(c, Values<TypeParam>{this->extra}));
-}
-
-TYPED_TEST(AgedAssociativeContainer, equality_compares_the_keys)
-{
-    auto const& v = this->values;
-    TypeParam const c1(v.begin(), v.end(), this->clock);
-    TypeParam const empty(this->clock);
-
-    // The order of the insertions and the times have no effect.
-    ++this->clock;
-    TypeParam c2(v.rbegin(), v.rend(), this->clock);
-    EXPECT_TRUE(c1 == c2);
-    EXPECT_FALSE(c1 != c2);
-    EXPECT_TRUE(empty == TypeParam(this->clock));
-    EXPECT_FALSE(c1 == empty);
-    EXPECT_TRUE(c1 != empty);
-    EXPECT_TRUE(empty != c1);
-
-    auto const middle = c2.find(keyOf(v[2]));
-    ASSERT_TRUE(middle != c2.end());
-    c2.erase(middle);
-    EXPECT_FALSE(c1 == c2);
-    EXPECT_TRUE(c1 != c2);
-    EXPECT_FALSE(c2 == c1);
-    EXPECT_TRUE(c2 != c1);
-
-    // The sizes are equal and one key is different.
-    c2.insert(this->extra);
-    ASSERT_EQ(c1.size(), c2.size());
-    EXPECT_FALSE(c1 == c2);
-    EXPECT_TRUE(c1 != c2);
-
-    // The comparison ignores the mapped values. AgedUnorderedMultimap does not obey this rule,
-    // so this test has no expectation for it.
-    if constexpr (
-        TypeParam::IsMapType::value &&
-        !(TypeParam::IsUnorderedType::value && TypeParam::IsMultiType::value))
-    {
-        TypeParam c3(this->clock);
-        for (auto const& value : v)
-            c3.insert(withOtherMapped<TypeParam>(value));
-        EXPECT_TRUE(c1 == c3);
-        EXPECT_FALSE(c1 != c3);
-    }
-}
-
-TYPED_TEST(AgedMultiContainer, equality_counts_the_equal_keys)
-{
-    auto const& v = this->values;
-    TypeParam c1(v.begin(), v.end(), this->clock);
-    TypeParam c2(v.begin(), v.end(), this->clock);
-    c1.insert(v[0]);
-    c2.insert(v[1]);
-    ASSERT_EQ(c1.size(), c2.size());
-    EXPECT_FALSE(c1 == c2);
-    EXPECT_TRUE(c1 != c2);
-
-    c1.insert(v[1]);
-    c2.insert(v[0]);
-    EXPECT_TRUE(c1 == c2);
-    EXPECT_FALSE(c1 != c2);
-}
-
-TYPED_TEST(AgedOrderedAssociativeContainer, comparison_is_lexicographical)
-{
-    auto const& v = this->values;
-    TypeParam const c1(v.begin(), v.end(), this->clock);
-    TypeParam c2(v.begin(), v.end(), this->clock);
-    ASSERT_TRUE(c2.cbegin() != c2.cend());
-    c2.erase(c2.cbegin());
-
-    EXPECT_TRUE(c1 != c2);
-    EXPECT_FALSE(c1 == c2);
-    EXPECT_TRUE(c1 < c2);
-    EXPECT_TRUE(c1 <= c2);
-    EXPECT_FALSE(c1 > c2);
-    EXPECT_FALSE(c1 >= c2);
-
-    // A container orders before a container that it is the start of.
-    TypeParam const start(v.begin(), v.end() - 1, this->clock);
-    EXPECT_TRUE(start < c1);
-    EXPECT_TRUE(start <= c1);
-    EXPECT_TRUE(c1 > start);
-    EXPECT_TRUE(c1 >= start);
-    EXPECT_FALSE(c1 < start);
-
-    TypeParam const same(v.rbegin(), v.rend(), this->clock);
-    EXPECT_FALSE(c1 < same);
-    EXPECT_FALSE(c1 > same);
-    EXPECT_TRUE(c1 <= same);
-    EXPECT_TRUE(c1 >= same);
 }
 
 TYPED_TEST(AgedOrderedAssociativeContainer, observers_give_the_comparisons)

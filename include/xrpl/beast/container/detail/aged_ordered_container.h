@@ -1,13 +1,11 @@
 #pragma once
 
 #include <xrpl/beast/container/aged_container.h>
-#include <xrpl/beast/container/detail/aged_associative_container.h>
 #include <xrpl/beast/container/detail/aged_container_base.h>
 #include <xrpl/beast/container/detail/aged_container_iterator.h>
 
 #include <boost/multi_index/ordered_index.hpp>
 
-#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <initializer_list>
@@ -473,173 +471,6 @@ public:
     valueComp() const
     {
         return ValueCompare(keyComp());
-    }
-
-    //--------------------------------------------------------------------------
-    //
-    // Comparison
-    //
-    //--------------------------------------------------------------------------
-
-    /**
-     * Compare the keys of two containers. This differs from the standard in that the comparison
-     * ignores the mapped values.
-     *
-     * @tparam OtherIsMulti true if the other container can have equal keys.
-     * @tparam OtherIsMap true if the value of the other container is a pair.
-     * @tparam OtherT The mapped type of the other container.
-     * @tparam OtherDuration The clock type of the other container.
-     * @tparam OtherAllocator The allocator type of the other container.
-     * @param other The other container.
-     * @return true if the containers have equal keys in the same order.
-     */
-    template <
-        bool OtherIsMulti,
-        bool OtherIsMap,
-        class OtherT,
-        class OtherDuration,
-        class OtherAllocator>
-    bool
-    operator==(AgedOrderedContainer<
-               OtherIsMulti,
-               OtherIsMap,
-               Key,
-               OtherT,
-               OtherDuration,
-               Compare,
-               OtherAllocator> const& other) const
-    {
-        return this->size() == other.size() &&
-            std::equal(
-                   this->cbegin(),
-                   this->cend(),
-                   other.cbegin(),
-                   other.cend(),
-                   [](ValueType const& lhs, auto const& rhs) {
-                       return Base::keyOf(lhs) ==
-                           AgedAssociativeContainerExtractT<OtherIsMap>()(rhs);
-                   });
-    }
-
-    /**
-     * Compare two containers in the order of their values.
-     *
-     * @tparam OtherIsMulti true if the other container can have equal keys.
-     * @tparam OtherIsMap true if the value of the other container is a pair.
-     * @tparam OtherT The mapped type of the other container.
-     * @tparam OtherDuration The clock type of the other container.
-     * @tparam OtherAllocator The allocator type of the other container.
-     * @param other The other container.
-     * @return true if this container orders before the other container.
-     */
-    template <
-        bool OtherIsMulti,
-        bool OtherIsMap,
-        class OtherT,
-        class OtherDuration,
-        class OtherAllocator>
-    bool
-    operator<(AgedOrderedContainer<
-              OtherIsMulti,
-              OtherIsMap,
-              Key,
-              OtherT,
-              OtherDuration,
-              Compare,
-              OtherAllocator> const& other) const
-    {
-        return std::lexicographical_compare(
-            this->cbegin(), this->cend(), other.cbegin(), other.cend(), valueComp());
-    }
-
-    /**
-     * Compare two containers in the order of their values.
-     *
-     * @tparam OtherIsMulti true if the other container can have equal keys.
-     * @tparam OtherIsMap true if the value of the other container is a pair.
-     * @tparam OtherT The mapped type of the other container.
-     * @tparam OtherDuration The clock type of the other container.
-     * @tparam OtherAllocator The allocator type of the other container.
-     * @param other The other container.
-     * @return true if this container does not order after the other container.
-     */
-    template <
-        bool OtherIsMulti,
-        bool OtherIsMap,
-        class OtherT,
-        class OtherDuration,
-        class OtherAllocator>
-    bool
-    operator<=(AgedOrderedContainer<
-               OtherIsMulti,
-               OtherIsMap,
-               Key,
-               OtherT,
-               OtherDuration,
-               Compare,
-               OtherAllocator> const& other) const
-    {
-        return !(other < *this);
-    }
-
-    /**
-     * Compare two containers in the order of their values.
-     *
-     * @tparam OtherIsMulti true if the other container can have equal keys.
-     * @tparam OtherIsMap true if the value of the other container is a pair.
-     * @tparam OtherT The mapped type of the other container.
-     * @tparam OtherDuration The clock type of the other container.
-     * @tparam OtherAllocator The allocator type of the other container.
-     * @param other The other container.
-     * @return true if this container orders after the other container.
-     */
-    template <
-        bool OtherIsMulti,
-        bool OtherIsMap,
-        class OtherT,
-        class OtherDuration,
-        class OtherAllocator>
-    bool
-    operator>(AgedOrderedContainer<
-              OtherIsMulti,
-              OtherIsMap,
-              Key,
-              OtherT,
-              OtherDuration,
-              Compare,
-              OtherAllocator> const& other) const
-    {
-        return other < *this;
-    }
-
-    /**
-     * Compare two containers in the order of their values.
-     *
-     * @tparam OtherIsMulti true if the other container can have equal keys.
-     * @tparam OtherIsMap true if the value of the other container is a pair.
-     * @tparam OtherT The mapped type of the other container.
-     * @tparam OtherDuration The clock type of the other container.
-     * @tparam OtherAllocator The allocator type of the other container.
-     * @param other The other container.
-     * @return true if this container does not order before the other container.
-     */
-    template <
-        bool OtherIsMulti,
-        bool OtherIsMap,
-        class OtherT,
-        class OtherDuration,
-        class OtherAllocator>
-    bool
-    operator>=(AgedOrderedContainer<
-               OtherIsMulti,
-               OtherIsMap,
-               Key,
-               OtherT,
-               OtherDuration,
-               Compare,
-               OtherAllocator> const& other) const
-    {
-        return !(*this < other);
     }
 
 private:
