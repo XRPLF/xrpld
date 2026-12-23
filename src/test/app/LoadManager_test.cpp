@@ -252,10 +252,6 @@ class LoadManager_test : public beast::unit_test::Suite
         };
         auto const hasJobQueueState = [&] { return sink.messages().str().contains("JobQueue: "); };
 
-        // From this stall time on, a report always has the state of the job queue. It has the
-        // value of the limit that LoadManager::tick() keeps to itself.
-        static constexpr auto kLongStall = 90s;
-
         // The longest stall that the detector does not report.
         static constexpr auto kShortStall = LoadManager::kStallReportInterval - 1s;
 
@@ -290,10 +286,10 @@ class LoadManager_test : public beast::unit_test::Suite
         BEAST_EXPECT(reportCount() == 2);
 
         // A long stall also reports the state of the job queue.
-        clock.advance(kLongStall - kShortStall);
+        clock.advance(LoadManager::kStallFatalLogMessageTimeLimit - kShortStall);
         manager->tick();
         BEAST_EXPECT(reportCount() == 3);
-        BEAST_EXPECT(hasReport(kLongStall));
+        BEAST_EXPECT(hasReport(LoadManager::kStallFatalLogMessageTimeLimit));
         BEAST_EXPECT(hasJobQueueState());
     }
 

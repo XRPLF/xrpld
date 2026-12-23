@@ -84,6 +84,13 @@ public:
      */
     static constexpr std::chrono::seconds kStallReportInterval{10};
 
+    /**
+     * How long a stall lasts before its reports become fatal.
+     *
+     * From then on each report also has the state of the job queue.
+     */
+    static constexpr std::chrono::seconds kStallFatalLogMessageTimeLimit{90};
+
     LoadManager() = delete;
     LoadManager(LoadManager const&) = delete;
     LoadManager&
