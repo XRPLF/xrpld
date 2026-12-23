@@ -130,7 +130,6 @@ LoadManager::tick()
     using namespace std::chrono;
     auto const timeSpentStalled = duration_cast<seconds>(clock_.now() - lastHeartbeat);
 
-    static constexpr auto kStallFatalLogMessageTimeLimit = 90s;
     static constexpr auto kStallLogicErrorTimeLimit = 600s;
 
     if (armed && (timeSpentStalled >= kStallReportInterval))
