@@ -101,6 +101,12 @@ if(tests)
             PRIVATE <test/jtx/Env.h>
         )
     endif()
+    # xrpl_tests compiles its own copy of this shared test helper.
+    target_sources(
+        xrpl.xrpld.legacy_tests
+        PRIVATE
+            "${PROJECT_SOURCE_DIR}/src/tests/libxrpl/helpers/ThrowingNodeStore.cpp"
+    )
     target_sources(xrpld PRIVATE $<TARGET_OBJECTS:xrpl.xrpld.legacy_tests>)
 endif()
 

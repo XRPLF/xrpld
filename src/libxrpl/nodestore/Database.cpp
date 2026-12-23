@@ -25,6 +25,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -284,6 +285,54 @@ Database::fetchNodeObject(
     fetchReport.elapsed = duration_cast<milliseconds>(dur);
     scheduler_.onFetch(fetchReport);
     return nodeObject;
+}
+
+bool
+Database::areReadsHealthy() const
+{
+    return failedReadCount_.load(std::memory_order_relaxed) < kMaxFailedReadKeys;
+}
+
+void
+Database::noteReadFailure(UInt256 const& hash)
+{
+    // A full set does not grow, so there is nothing to record.
+    if (failedReadCount_.load(std::memory_order_relaxed) >= kMaxFailedReadKeys)
+        return;
+
+    // The node of the key is allocated before the lock and, if it is not used, freed after it.
+    std::set<UInt256> failed{hash};
+
+    auto keys = failedReadKeys_.lock();
+    if (keys->size() < kMaxFailedReadKeys)
+        keys->merge(failed);
+    failedReadCount_.store(keys->size(), std::memory_order_relaxed);
+}
+
+bool
+Database::isReadError(Status status)
+{
+    return status == Status::BackendError || status >= Status::CustomCode;
+}
+
+void
+Database::noteReadResult(UInt256 const& hash, Status status)
+{
+    if (isReadError(status))
+    {
+        noteReadFailure(hash);
+        return;
+    }
+
+    if (failedReadCount_.load(std::memory_order_relaxed) == 0)
+        return;
+
+    // The keys are freed after the lock.
+    std::set<UInt256> dropped;
+
+    auto keys = failedReadKeys_.lock();
+    keys->swap(dropped);
+    failedReadCount_.store(0, std::memory_order_relaxed);
 }
 
 void
