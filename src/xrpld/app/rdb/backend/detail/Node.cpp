@@ -278,8 +278,7 @@ saveValidatedLedger(
     {
         JLOG(j.warn()) << "An accepted ledger was missing nodes";
         app.getLedgerMaster().failedSave(seq, ledger->header().hash);
-        // The caller finishes the pending save on every exit. Finishing it here as well would
-        // erase a claim another thread makes between the two calls.
+        // The caller owns the pending save and finishes it on every exit.
         return false;
     }
 

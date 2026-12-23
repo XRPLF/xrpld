@@ -6,6 +6,7 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/ledger/LedgerPersistence.h>
 
+#include <xrpl/basics/scope.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/core/HashRouter.h>
 #include <xrpl/core/Job.h>
@@ -42,11 +43,11 @@ class LedgerPersistence_test : public beast::unit_test::Suite
     closeAndSettle(jtx::Env& env)
     {
         env.close();
-        auto& lm = env.app().getLedgerMaster();
-        auto const ledger = lm.getClosedLedger();
+        auto& ledgerMaster = env.app().getLedgerMaster();
+        auto const ledger = ledgerMaster.getClosedLedger();
 
         env.app().getJobQueue().rendezvous();
-        auto const published = lm.getPublishedLedger();
+        auto const published = ledgerMaster.getPublishedLedger();
         BEAST_EXPECT(published && published->header().seq >= ledger->header().seq);
         return ledger;
     }
@@ -71,7 +72,7 @@ class LedgerPersistence_test : public beast::unit_test::Suite
         // The state a failed save leaves behind between its two cleanup steps.
         db.deleteBeforeLedgerSeq(seq + 1);
         BEAST_EXPECT(!db.getLedgerInfoByIndex(seq).has_value());
-        BEAST_EXPECT(!env.app().getPendingSaves().pending(seq));
+        BEAST_EXPECT(!env.app().getPendingSaves().getSnapshot().contains(seq));
 
         // A synchronous retry writes the row again.
         BEAST_EXPECT(pendSaveValidated(env.app(), ledger, true, false));
@@ -91,7 +92,7 @@ class LedgerPersistence_test : public beast::unit_test::Suite
         auto& saves = env.app().getPendingSaves();
 
         // Another thread is saving this ledger and has deleted its row so far.
-        BEAST_EXPECT(saves.shouldWork(seq));
+        BEAST_EXPECT(saves.scheduleWork(seq));
         BEAST_EXPECT(saves.startWork(seq));
         db.deleteBeforeLedgerSeq(seq + 1);
 
@@ -108,7 +109,7 @@ class LedgerPersistence_test : public beast::unit_test::Suite
         saves.finishWork(seq);
         saver.join();
         BEAST_EXPECT(db.getLedgerInfoByIndex(seq).has_value());
-        BEAST_EXPECT(!saves.pending(seq));
+        BEAST_EXPECT(!saves.getSnapshot().contains(seq));
     }
 
     void
@@ -121,7 +122,7 @@ class LedgerPersistence_test : public beast::unit_test::Suite
         auto const ledger = closeAndSettle(env);
         auto const seq = ledger->header().seq;
         auto& db = env.app().getRelationalDatabase();
-        auto& saves = env.app().getPendingSaves();
+        auto const& saves = env.app().getPendingSaves();
 
         // The close saved the ledger, so the flag is cleared to let the request schedule a save.
         BEAST_EXPECT(
@@ -133,12 +134,12 @@ class LedgerPersistence_test : public beast::unit_test::Suite
         BEAST_EXPECT(pendSaveValidated(env.app(), ledger, false, false));
         env.app().getJobQueue().rendezvous();
         BEAST_EXPECT(db.getLedgerInfoByIndex(seq).has_value());
-        BEAST_EXPECT(!saves.pending(seq));
+        BEAST_EXPECT(!saves.getSnapshot().contains(seq));
 
         // A repeat is deduplicated by the flag, so nothing is scheduled.
         db.deleteBeforeLedgerSeq(seq + 1);
         BEAST_EXPECT(pendSaveValidated(env.app(), ledger, false, false));
-        BEAST_EXPECT(!saves.pending(seq));
+        BEAST_EXPECT(!saves.getSnapshot().contains(seq));
         env.app().getJobQueue().rendezvous();
         BEAST_EXPECT(!db.getLedgerInfoByIndex(seq).has_value());
     }
@@ -165,39 +166,46 @@ class LedgerPersistence_test : public beast::unit_test::Suite
         auto const seq = ledger->header().seq;
         auto& db = env.app().getRelationalDatabase();
         auto& jobs = env.app().getJobQueue();
-        auto& saves = env.app().getPendingSaves();
+        auto const& saves = env.app().getPendingSaves();
 
         std::latch holding{slots};
         std::latch release{1};
-        for (int i = 0; i < slots; ++i)
         {
-            BEAST_EXPECT(jobs.addJob(JtPuboldledger, "hold", [&] {
-                holding.count_down();
-                release.wait();
-            }));
+            // The held jobs use the latches, so every exit releases the jobs and waits for them.
+            ScopeExit const releaseHeldJobs{[&] {
+                release.count_down();
+                jobs.rendezvous();
+            }};
+            for (auto i = 0uz; std::cmp_less(i, slots); ++i)
+            {
+                auto const added = jobs.addJob(JtPuboldledger, "hold", [&] {
+                    holding.count_down();
+                    release.wait();
+                });
+                if (!BEAST_EXPECT(added))
+                    return;
+            }
+            // Every slot is taken once every job has started.
+            holding.wait();
+
+            BEAST_EXPECT(env.app().getHashRouter().clearFlags(
+                ledger->header().hash, HashRouterFlags::SAVED));
+            db.deleteBeforeLedgerSeq(seq + 1);
+
+            // The save job is queued behind the held slots.
+            BEAST_EXPECT(pendSaveValidated(env.app(), ledger, false, false));
+            BEAST_EXPECT(saves.getSnapshot().contains(seq));
+            BEAST_EXPECT(!db.getLedgerInfoByIndex(seq).has_value());
+
+            // A synchronous caller takes the scheduled work and writes.
+            BEAST_EXPECT(pendSaveValidated(env.app(), ledger, true, false));
+            BEAST_EXPECT(db.getLedgerInfoByIndex(seq).has_value());
+            BEAST_EXPECT(!saves.getSnapshot().contains(seq));
         }
-        // Every slot is taken once every job has started.
-        holding.wait();
 
-        BEAST_EXPECT(
-            env.app().getHashRouter().clearFlags(ledger->header().hash, HashRouterFlags::SAVED));
-        db.deleteBeforeLedgerSeq(seq + 1);
-
-        // The save job is queued behind the held slots.
-        BEAST_EXPECT(pendSaveValidated(env.app(), ledger, false, false));
-        BEAST_EXPECT(saves.pending(seq));
-        BEAST_EXPECT(!db.getLedgerInfoByIndex(seq).has_value());
-
-        // A synchronous caller takes the scheduled work and writes.
-        BEAST_EXPECT(pendSaveValidated(env.app(), ledger, true, false));
+        // The released save job found the work gone and left the row alone.
         BEAST_EXPECT(db.getLedgerInfoByIndex(seq).has_value());
-        BEAST_EXPECT(!saves.pending(seq));
-
-        // The job now runs, finds the work gone, and leaves the row alone.
-        release.count_down();
-        jobs.rendezvous();
-        BEAST_EXPECT(db.getLedgerInfoByIndex(seq).has_value());
-        BEAST_EXPECT(!saves.pending(seq));
+        BEAST_EXPECT(!saves.getSnapshot().contains(seq));
     }
 
     /**
@@ -236,11 +244,11 @@ class LedgerPersistence_test : public beast::unit_test::Suite
         next->txMap().visitNodes([&](SHAMapTreeNode& node) {
             if (stored)
                 return false;
-            Serializer s;
-            node.serializeWithPrefix(s);
+            Serializer serializer;
+            node.serializeWithPrefix(serializer);
             family.db().store(
                 NodeObjectType::TransactionNode,
-                std::move(s.modData()),
+                std::move(serializer.modData()),
                 node.getHash().asUInt256(),
                 next->header().seq);
             stored = true;
@@ -263,7 +271,8 @@ class LedgerPersistence_test : public beast::unit_test::Suite
         Account const alice{"alice"};
         env.fund(XRP(10000), alice);
         auto const closed = closeAndSettle(env);
-        BEAST_EXPECT(closed->txs.begin() != closed->txs.end());
+        if (!BEAST_EXPECT(closed->txs.begin() != closed->txs.end()))
+            return;
 
         // The backend returns false, without throwing, when the accepted ledger is missing nodes.
         auto const ledger = ledgerMissingTransactionNodes(env, closed);
@@ -271,27 +280,27 @@ class LedgerPersistence_test : public beast::unit_test::Suite
             return;
         auto const seq = ledger->header().seq;
         auto& db = env.app().getRelationalDatabase();
-        auto& lm = env.app().getLedgerMaster();
+        auto& ledgerMaster = env.app().getLedgerMaster();
         auto& router = env.app().getHashRouter();
 
         // The synchronous save reports failure, and the flag it set is gone again.
         BEAST_EXPECT(!pendSaveValidated(env.app(), ledger, true, false));
         BEAST_EXPECT(!db.getLedgerInfoByIndex(seq).has_value());
         BEAST_EXPECT(!any(router.getFlags(ledger->header().hash) & HashRouterFlags::SAVED));
-        BEAST_EXPECT(!env.app().getPendingSaves().pending(seq));
+        BEAST_EXPECT(!env.app().getPendingSaves().getSnapshot().contains(seq));
 
         // Accepting the ledger does not advertise a sequence the database does not hold.
-        lm.setFullLedger(ledger, true, false);
-        BEAST_EXPECT(!lm.haveLedger(seq));
+        ledgerMaster.setFullLedger(ledger, true, false);
+        BEAST_EXPECT(!ledgerMaster.haveLedger(seq));
         BEAST_EXPECT(!any(router.getFlags(ledger->header().hash) & HashRouterFlags::SAVED));
 
         // Nor does an asynchronous acceptance, whose save fails on a job thread. The range is
         // registered before the job is queued, so the job's removal cannot be undone by it.
-        lm.setFullLedger(ledger, false, false);
+        ledgerMaster.setFullLedger(ledger, false, false);
         env.app().getJobQueue().rendezvous();
-        BEAST_EXPECT(!lm.haveLedger(seq));
+        BEAST_EXPECT(!ledgerMaster.haveLedger(seq));
         BEAST_EXPECT(!any(router.getFlags(ledger->header().hash) & HashRouterFlags::SAVED));
-        BEAST_EXPECT(!env.app().getPendingSaves().pending(seq));
+        BEAST_EXPECT(!env.app().getPendingSaves().getSnapshot().contains(seq));
     }
 
     void

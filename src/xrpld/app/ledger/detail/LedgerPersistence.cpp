@@ -126,11 +126,9 @@ pendSaveValidated(
 {
     if (!registry.getHashRouter().setFlags(ledger->header().hash, HashRouterFlags::SAVED))
     {
-        // We have tried to save this ledger recently. That is enough for an asynchronous
-        // caller: the earlier save, or the retry after its failure, covers it. A synchronous
-        // caller must not trust the flag, since a save that failed clears it separately from
-        // its pending entry, so a retry could read the flag before that cleanup and the entry
-        // after it. It always claims and performs the write itself.
+        // We have tried to save this ledger recently. That covers an asynchronous caller. A
+        // synchronous caller still writes, since a failed save releases its pending entry before
+        // it clears the flag, so a set flag does not prove that the database holds the ledger.
         auto const stream = registry.getJournal("Ledger").debug();
         JLOG(stream) << "Double pend save for " << ledger->header().seq;
 
@@ -149,7 +147,7 @@ pendSaveValidated(
         return writeValidatedLedger(registry, ledger, isCurrent);
     }
 
-    if (!registry.getPendingSaves().shouldWork(ledger->header().seq))
+    if (!registry.getPendingSaves().scheduleWork(ledger->header().seq))
     {
         auto const stream = registry.getJournal("Ledger").debug();
         JLOG(stream) << "Pend save with seq in pending saves " << ledger->header().seq;

@@ -10,11 +10,11 @@ namespace xrpl {
 bool
 PendingSaves::startWork(LedgerIndex seq)
 {
-    std::scoped_lock const lock(mutex_);
+    auto map = map_.lock();
 
-    auto const it = map_.find(seq);
+    auto const it = map->find(seq);
 
-    if ((it == map_.end()) || it->second)
+    if ((it == map->end()) || it->second)
     {
         // Work done or another thread is doing it.
         return false;
@@ -27,33 +27,23 @@ PendingSaves::startWork(LedgerIndex seq)
 void
 PendingSaves::finishWork(LedgerIndex seq)
 {
-    std::scoped_lock const lock(mutex_);
-
-    map_.erase(seq);
+    map_.lock()->erase(seq);
     await_.notify_all();
 }
 
 bool
-PendingSaves::pending(LedgerIndex seq)
+PendingSaves::scheduleWork(LedgerIndex seq)
 {
-    std::scoped_lock const lock(mutex_);
-    return map_.contains(seq);
-}
-
-bool
-PendingSaves::shouldWork(LedgerIndex seq)
-{
-    std::scoped_lock const lock(mutex_);
-    return map_.try_emplace(seq, false).second;
+    return map_.lock()->try_emplace(seq, false).second;
 }
 
 void
 PendingSaves::claimWork(LedgerIndex seq)
 {
-    std::unique_lock<std::mutex> lock(mutex_);
+    auto map = map_.lock<std::unique_lock>();
     while (true)
     {
-        auto const [it, inserted] = map_.try_emplace(seq, true);
+        auto const [it, inserted] = map->try_emplace(seq, true);
         if (inserted || !it->second)
         {
             // Nobody was saving it, or it was scheduled but not dispatched.
@@ -62,16 +52,14 @@ PendingSaves::claimWork(LedgerIndex seq)
         }
 
         // Already in progress, wait for that save to finish.
-        await_.wait(lock);
+        await_.wait(map);
     }
 }
 
 std::map<LedgerIndex, bool>
 PendingSaves::getSnapshot() const
 {
-    std::scoped_lock const lock(mutex_);
-
-    return map_;
+    return *map_.lock();
 }
 
 }  // namespace xrpl

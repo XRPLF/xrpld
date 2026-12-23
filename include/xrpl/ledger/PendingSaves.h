@@ -1,10 +1,10 @@
 #pragma once
 
+#include <xrpl/basics/Mutex.hpp>
 #include <xrpl/protocol/Protocol.h>
 
 #include <condition_variable>
 #include <map>
-#include <mutex>
 
 namespace xrpl {
 
@@ -18,8 +18,7 @@ namespace xrpl {
 class PendingSaves
 {
 private:
-    std::mutex mutable mutex_;
-    std::map<LedgerIndex, bool> map_;
+    Mutex<std::map<LedgerIndex, bool>> map_;
     std::condition_variable await_;
 
 public:
@@ -47,15 +46,6 @@ public:
     finishWork(LedgerIndex seq);
 
     /**
-     * @brief Check whether the save of a ledger is scheduled or in progress.
-     *
-     * @param seq The sequence of the ledger to look up.
-     * @return Whether the ledger has a pending save.
-     */
-    bool
-    pending(LedgerIndex seq);
-
-    /**
      * @brief Schedule the save of a ledger, unless one is scheduled or in progress.
      *
      * Called before an asynchronous save is dispatched. A synchronous caller
@@ -65,13 +55,13 @@ public:
      * @return Whether the caller should dispatch the save.
      */
     bool
-    shouldWork(LedgerIndex seq);
+    scheduleWork(LedgerIndex seq);
 
     /**
      * @brief Claim the save of a ledger for the caller.
      *
      * Waits while another thread is saving the sequence, then marks it as in
-     * progress for the caller. Where shouldWork() followed by startWork() lets
+     * progress for the caller. Where scheduleWork() followed by startWork() lets
      * another thread take the work between the two calls, this claim happens
      * under one lock, so the caller always owns the save when it returns. It
      * must call finishWork() afterwards.
