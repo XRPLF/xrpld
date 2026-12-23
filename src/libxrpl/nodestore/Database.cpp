@@ -296,6 +296,10 @@ Database::areReadsHealthy() const
 void
 Database::noteReadFailure(UInt256 const& hash)
 {
+    // A full set does not grow, so there is nothing to record.
+    if (failedReadCount_.load(std::memory_order_relaxed) >= kMaxFailedReadKeys)
+        return;
+
     // The node of the key is allocated before the lock and, if it is not used, freed after it.
     std::set<UInt256> failed{hash};
 
