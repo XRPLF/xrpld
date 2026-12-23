@@ -177,7 +177,7 @@ private:
     std::thread thread_;
     Mutex<State> state_;
 
-    // Wakes the thread when stop() is called. It waits on the mutex of state_.
+    // Wakes the thread when stop() is called. The thread waits on it with the lock of state_.
     std::condition_variable cv_;
 
     friend std::unique_ptr<LoadManager>

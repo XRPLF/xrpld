@@ -17,14 +17,14 @@ LoadMonitor::Stats::Stats() : latencyAvg(0), latencyPeak(0)
 
 //------------------------------------------------------------------------------
 
-LoadMonitor::LoadMonitor(beast::Journal j, Clock const& clock)
+LoadMonitor::LoadMonitor(beast::Journal journal, Clock const& clock)
     : latencyMSAvg_(0)
     , latencyMSPeak_(0)
     , targetLatencyAvg_(0)
     , targetLatencyPk_(0)
     , clock_(clock)
     , lastUpdate_(clock.now())
-    , j_(j)
+    , j_(journal)
 {
 }
 

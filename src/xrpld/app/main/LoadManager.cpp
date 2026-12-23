@@ -56,9 +56,10 @@ LoadManager::~LoadManager()
 void
 LoadManager::activateStallDetector()
 {
+    auto const now = clock_.now();
     auto state = state_.lock();
     state->armed = true;
-    state->lastHeartbeat = clock_.now();
+    state->lastHeartbeat = now;
 }
 
 void

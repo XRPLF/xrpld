@@ -51,14 +51,24 @@ class LoadManager_test : public beast::unit_test::Suite
      * A load manager that only the test ticks, with a job queue and a fee track of its own.
      *
      * The load monitors of the job queue read a manual clock. Thus the load samples decay only
-     * when the test advances that clock, and the jobs of the application add no samples.
+     * when the test advances that clock, and the jobs of the application add no samples. The
+     * stall checks read a manual stopwatch that stays at its start time.
      */
     struct ManualLoadManager
     {
         beast::ManualClock<UptimeClock> uptime;
+        TestStopwatch stallClock;
         JobQueue jobQueue;
         LoadFeeTrack feeTrack;
         std::unique_ptr<LoadManager> manager;
+
+        /**
+         * Stops the job queue, which waits for the jobs that report a fee change.
+         */
+        ~ManualLoadManager()
+        {
+            jobQueue.stop();
+        }
 
         /**
          * Creates the job queue, the fee track and the load manager.
@@ -81,21 +91,13 @@ class LoadManager_test : public beast::unit_test::Suite
                   env.app().getOPs(),
                   env.app().config(),
                   env.journal,
-                  stopwatch()))
+                  stallClock))
         {
         }
 
         ManualLoadManager(ManualLoadManager const&) = delete;
         ManualLoadManager&
         operator=(ManualLoadManager const&) = delete;
-
-        /**
-         * Stops the job queue, which waits for the jobs that report a fee change.
-         */
-        ~ManualLoadManager()
-        {
-            jobQueue.stop();
-        }
 
         /**
          * Overloads the job queue.
@@ -141,13 +143,15 @@ class LoadManager_test : public beast::unit_test::Suite
         BEAST_EXPECT(feeTrack.getLocalFee() == LoadFeeTrack::getLoadBase());
         parts.manager->tick();
         auto const raisedFee = feeTrack.getLocalFee();
-        BEAST_EXPECT(raisedFee > LoadFeeTrack::getLoadBase());
+        if (!BEAST_EXPECT(raisedFee > LoadFeeTrack::getLoadBase()))
+            return;
 
         // The overload ends when the last sample decays. A tick then lowers the fee.
         parts.advanceUptime(std::chrono::seconds{kOverloadSamples - 1});
         BEAST_EXPECT(parts.jobQueue.isOverloaded());
         parts.advanceUptime(1s);
-        BEAST_EXPECT(!parts.jobQueue.isOverloaded());
+        if (!BEAST_EXPECT(!parts.jobQueue.isOverloaded()))
+            return;
         parts.manager->tick();
         BEAST_EXPECT(feeTrack.getLocalFee() < raisedFee);
     }

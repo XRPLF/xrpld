@@ -26,11 +26,10 @@ public:
     /**
      * Creates a monitor that has no samples.
      *
-     * @param j Where slow jobs are logged.
-     * @param clock The time source for the decay of the samples, which must step in whole
-     *     seconds. It must outlive the monitor.
+     * @param journal Where slow jobs are logged.
+     * @param clock The time source for the decay of the samples. It must outlive the monitor.
      */
-    LoadMonitor(beast::Journal j, Clock const& clock);
+    LoadMonitor(beast::Journal journal, Clock const& clock);
 
     void
     addLoadSample(LoadEvent const& sample);
