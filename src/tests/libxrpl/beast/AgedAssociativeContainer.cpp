@@ -1693,7 +1693,7 @@ TYPED_TEST(AgedAssociativeContainer, iterator_converts_to_const_iterator)
     for (auto const& converted :
          {constIter, constIterCopy, constIterAssigned, fromIter, fromAssigned})
     {
-        ASSERT_TRUE(converted != c.cend());
+        ASSERT_TRUE(converted == iter);
         EXPECT_EQ(&*converted, &*iter);
         EXPECT_EQ(converted.operator->(), &*iter);
         EXPECT_EQ(converted.when(), iter.when());
@@ -1748,11 +1748,11 @@ TYPED_TEST(AgedOrderedAssociativeContainer, reverse_iterator_converts_to_const_r
     for (auto const& converted :
          {constIter, constIterAssigned, fromIter, constFromForward, constFromConstForward})
     {
-        ASSERT_TRUE(converted != c.crend());
+        ASSERT_TRUE(converted == iter);
         EXPECT_EQ(&*converted, &*iter);
         EXPECT_EQ(converted.when(), iter.when());
     }
-    ASSERT_TRUE(fromForward != c.rend());
+    ASSERT_TRUE(fromForward == iter);
     EXPECT_EQ(&*fromForward, &*iter);
     EXPECT_FALSE(constIter == c.crend());
     EXPECT_FALSE(constIter == std::next(constIter));
@@ -1854,7 +1854,12 @@ TYPED_TEST(AgedMultiContainer, insert_of_a_key_that_exists_adds_an_element)
             EXPECT_EQ(c.count(key), 2u) << key;
 
             auto const range = c.equalRange(key);
-            Values<TypeParam> found(range.first, range.second);
+            Values<TypeParam> found;
+            for (auto reach = range.first; reach != range.second; ++reach)
+            {
+                ASSERT_TRUE(reach != c.end()) << key;
+                found.emplace_back(*reach);
+            }
             Values<TypeParam> wanted{value, withOtherMapped<TypeParam>(value)};
             std::ranges::sort(found);
             std::ranges::sort(wanted);
@@ -2056,7 +2061,10 @@ TYPED_TEST(AgedOrderedAssociativeContainer, lower_and_upper_bound_enclose_the_eq
         ASSERT_TRUE(lower != c.end()) << key;
         EXPECT_EQ(keyOf(*lower), key);
         EXPECT_TRUE(lower == c.begin() || keyOf(*std::prev(lower)) < key) << key;
-        EXPECT_EQ(static_cast<std::size_t>(std::distance(lower, upper)), c.count(key)) << key;
+        auto steps = 0uz;
+        for (auto reach = lower; reach != upper; ++reach, ++steps)
+            ASSERT_TRUE(reach != c.end()) << key;
+        EXPECT_EQ(steps, c.count(key)) << key;
         EXPECT_TRUE(upper == c.end() || key < keyOf(*upper)) << key;
 
         EXPECT_TRUE(constC.lowerBound(key) == lower) << key;
@@ -2098,6 +2106,9 @@ TYPED_TEST(AgedAssociativeContainer, touch_of_a_key_makes_its_elements_the_newes
     ASSERT_EQ(c.size(), v.size() + count - 1);
     ASSERT_EQ(
         std::distance(c.chronological.cbegin(), c.chronological.cend()),
+        static_cast<std::ptrdiff_t>(c.size()));
+    ASSERT_EQ(
+        std::distance(c.chronological.crbegin(), c.chronological.crend()),
         static_cast<std::ptrdiff_t>(c.size()));
     auto newest = c.chronological.crbegin();
     for (auto i = 0uz; i < count; ++i, ++newest)
@@ -2167,9 +2178,11 @@ TYPED_TEST(AgedUniqueMapContainer, subscript_of_a_key_that_exists_gives_its_elem
     {
         auto const found = c.find(value.first);
         ASSERT_TRUE(found != c.end()) << value.first;
-        EXPECT_EQ(&c[value.first], &found->second) << value.first;
+        ASSERT_EQ(&c[value.first], &found->second) << value.first;
         auto key = value.first;
-        EXPECT_EQ(c[std::move(key)], value.second) << value.first;
+        auto const& again = c[std::move(key)];
+        ASSERT_EQ(&again, &found->second) << value.first;
+        EXPECT_EQ(again, value.second) << value.first;
     }
     ASSERT_NO_FATAL_FAILURE(expectContents(c, v));
     EXPECT_EQ(agesOf(c), ages);
@@ -2188,12 +2201,12 @@ TYPED_TEST(AgedUniqueMapContainer, at_gives_the_mapped_value_or_throws)
 
     for (auto const& value : v)
     {
-        EXPECT_EQ(c.at(value.first), value.second) << value.first;
-        EXPECT_EQ(constC.at(value.first), value.second) << value.first;
         auto const found = c.find(value.first);
         ASSERT_TRUE(found != c.end()) << value.first;
-        EXPECT_EQ(&c.at(value.first), &found->second) << value.first;
-        EXPECT_EQ(&constC.at(value.first), &found->second) << value.first;
+        ASSERT_EQ(&c.at(value.first), &found->second) << value.first;
+        ASSERT_EQ(&constC.at(value.first), &found->second) << value.first;
+        EXPECT_EQ(c.at(value.first), value.second) << value.first;
+        EXPECT_EQ(constC.at(value.first), value.second) << value.first;
     }
     EXPECT_EQ(c.at("banana"), v[1].second);
 
@@ -2384,7 +2397,9 @@ TYPED_TEST(AgedAssociativeContainer, equality_compares_the_keys)
     EXPECT_TRUE(c1 != empty);
     EXPECT_TRUE(empty != c1);
 
-    c2.erase(c2.find(keyOf(v[2])));
+    auto const middle = c2.find(keyOf(v[2]));
+    ASSERT_TRUE(middle != c2.end());
+    c2.erase(middle);
     EXPECT_FALSE(c1 == c2);
     EXPECT_TRUE(c1 != c2);
     EXPECT_FALSE(c2 == c1);
@@ -2432,6 +2447,7 @@ TYPED_TEST(AgedOrderedAssociativeContainer, comparison_is_lexicographical)
     auto const& v = this->values;
     TypeParam const c1(v.begin(), v.end(), this->clock);
     TypeParam c2(v.begin(), v.end(), this->clock);
+    ASSERT_TRUE(c2.cbegin() != c2.cend());
     c2.erase(c2.cbegin());
 
     EXPECT_TRUE(c1 != c2);
