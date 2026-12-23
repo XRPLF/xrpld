@@ -688,7 +688,7 @@ struct InboundLedger_test : public beast::unit_test::Suite
 
         // Nothing is stored yet, so the read misses the node database cache and reaches the
         // backend, which throws.
-        store.arm(true);
+        store.arm(ThrowingNodeStore::Failure::StdException);
         try
         {
             inboundLedgers.acquire(header.hash, header.seq, InboundLedger::Reason::GENERIC);
@@ -698,8 +698,8 @@ struct InboundLedger_test : public beast::unit_test::Suite
         {
             pass();
         }
-        store.arm(false);
-        BEAST_EXPECT(store.thrown() == 1);
+        store.arm(ThrowingNodeStore::Failure::None);
+        BEAST_EXPECT(store.throwCount() == 1);
 
         // The read error says nothing about the ledger, so the hash is neither tracked nor
         // remembered as a failure.
@@ -714,9 +714,9 @@ struct InboundLedger_test : public beast::unit_test::Suite
         storeStateNodes(env, header, chain, chain.deepestDepth);
         auto const acquired =
             inboundLedgers.acquire(header.hash, header.seq, InboundLedger::Reason::GENERIC);
-        BEAST_EXPECT(acquired != nullptr);
-        if (acquired)
-            BEAST_EXPECT(acquired->header().hash == header.hash);
+        if (!BEAST_EXPECT(acquired != nullptr))
+            return;
+        BEAST_EXPECT(acquired->header().hash == header.hash);
     }
 
     void
@@ -740,7 +740,7 @@ struct InboundLedger_test : public beast::unit_test::Suite
         storeStateNodes(env, header, chain, chain.deepestDepth);
         env.app().getNodeStore().sweep();
 
-        store.holdNextRead(gate);
+        store.holdNextReadThenThrow(gate);
         bool threw = false;
         std::shared_ptr<InboundLedger> replacement;
         {
@@ -779,7 +779,7 @@ struct InboundLedger_test : public beast::unit_test::Suite
 
         // The read of the original threw, and that acquisition did not remove the replacement.
         BEAST_EXPECT(threw);
-        BEAST_EXPECT(store.thrown() == 1);
+        BEAST_EXPECT(store.throwCount() == 1);
         BEAST_EXPECT(inboundLedgers.find(header.hash) == replacement);
     }
 
