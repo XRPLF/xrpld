@@ -135,7 +135,7 @@ LoadManager::tick()
 
     if (armed && (timeSpentStalled >= kStallReportInterval))
     {
-        // Report the stalled condition every kStallReportInterval
+        // Report the stalled condition every kStallReportInterval.
         if ((timeSpentStalled % kStallReportInterval) == 0s)
         {
             if (timeSpentStalled < kStallFatalLogMessageTimeLimit)

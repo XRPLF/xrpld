@@ -14,8 +14,9 @@ namespace xrpl {
 class Application;
 
 /**
- * Runs a thread that checks for server stalls once a tick, which is a second
- * in production. The same tick updates the local load fee.
+ * Runs a thread that checks for server stalls once a tick.
+ *
+ * The same tick updates the local load fee.
  *
  * While the job queue is overloaded, a tick asks LoadFeeTrack to raise the
  * local load fee. Otherwise it asks LoadFeeTrack to lower it. No other
@@ -47,12 +48,20 @@ class Application;
  */
 class LoadManager
 {
+    /**
+     * Creates a LoadManager that does not run its thread yet.
+     *
+     * @param app The application whose services the thread calls.
+     * @param journal Where stall reports and fee changes are logged.
+     * @param clock The time source for heartbeats and stall checks.
+     */
     LoadManager(Application& app, beast::Journal journal, Stopwatch const& clock);
 
 public:
     /**
-     * How long the thread sleeps between ticks. Stall reports need a tick in
-     * every second, or one can be skipped.
+     * How long the thread sleeps between ticks.
+     *
+     * Stall reports need a tick in every second, or one can be skipped.
      */
     static constexpr std::chrono::milliseconds kTickInterval{std::chrono::seconds{1}};
 
@@ -107,11 +116,13 @@ public:
     stop();
 
     /**
-     * Does the work of one tick. It checks for a stall when the detector is
-     * armed. Then it updates the fee, if Config::localLoadFeeUpdatesEnabled
-     * is true. It calls raiseLocalFee() while the job queue is overloaded.
-     * Otherwise it calls lowerLocalFee(). When the fee changed, it posts a
-     * job that calls NetworkOPs::reportFeeChange().
+     * Does the work of one tick.
+     *
+     * It checks for a stall when the detector is armed. Then it updates the
+     * fee, if Config::localLoadFeeUpdatesEnabled is true. It calls
+     * raiseLocalFee() while the job queue is overloaded. Otherwise it calls
+     * lowerLocalFee(). When the fee changed, it posts a job that calls
+     * NetworkOPs::reportFeeChange().
      *
      * The thread calls it once a tick. Any thread can call it.
      */
@@ -120,8 +131,9 @@ public:
 
 private:
     /**
-     * Runs the thread until stop() is called. It sleeps one tick interval
-     * at a time and calls tick() after each one.
+     * Runs the thread until stop() is called.
+     *
+     * It sleeps one tick interval at a time and calls tick() after each one.
      */
     void
     run();
@@ -145,7 +157,9 @@ private:
 };
 
 /**
- * Creates a LoadManager. Call start() to run its thread.
+ * Creates a LoadManager.
+ *
+ * Call start() to run its thread.
  *
  * @param app The application whose services the thread calls.
  * @param journal Where stall reports and fee changes are logged.
