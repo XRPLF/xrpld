@@ -7,8 +7,8 @@
 #include <xrpl/core/ServiceRegistry.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/ReadView.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/entries/SponsorshipEntry.h>
-#include <xrpl/ledger/helpers/AccountRootHelpers.h>
 #include <xrpl/ledger/helpers/DirectoryHelpers.h>
 #include <xrpl/ledger/helpers/SponsorHelpers.h>
 #include <xrpl/protocol/AccountID.h>
@@ -24,7 +24,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <memory>
 #include <optional>
 #include <utility>
 
@@ -124,16 +123,16 @@ SponsorshipSet::preclaim(PreclaimContext const& ctx)
     if (sponseeID == sponsorID)
         return tecINTERNAL;  // LCOV_EXCL_LINE
 
-    auto const sponsorAccSle = ctx.view.read(keylet::account(sponsorID));
+    AccountRootEntryR const sponsorAccSle(sponsorID, ctx.view);
     if (!sponsorAccSle)
         return tecNO_DST;
 
-    auto const sponseeSle = ctx.view.read(keylet::account(sponseeID));
+    auto const sponseeSle = AccountRootEntryR(sponseeID, ctx.view);
     if (!sponseeSle)
         return tecNO_DST;
 
     // Pseudo-accounts cannot participate in sponsorship.
-    if (isPseudoAccount(sponsorAccSle) || isPseudoAccount(sponseeSle))
+    if (sponsorAccSle.isPseudoAccount() || sponseeSle.isPseudoAccount())
         return tecPSEUDO_ACCOUNT;
 
     SponsorshipEntryR const sponsorship(sponsorID, sponseeID, ctx.view, ctx.j);
@@ -165,8 +164,8 @@ SponsorshipSet::createSponsorship(
     SponsorshipEntryW sponsorship,
     AccountID const& sponsorID,
     AccountID const& sponseeID,
-    SLE::Ref sponsorAccSle,
-    SLE::Ref reserveSponsorAccSle)
+    AccountRootEntryW& sponsorAccSle,
+    std::optional<AccountRootEntryW>& reserveSponsorAccSle)
 {
     auto const feeAmountDelta = ctx_.tx[~sfFeeAmountDelta];
     auto const maxFee = ctx_.tx[~sfMaxFee];
@@ -191,13 +190,11 @@ SponsorshipSet::createSponsorship(
     if (hasPositiveFeeAmount)
         sponsorBalanceAfterFee -= *feeAmountDelta;
 
-    if (auto const ret = checkReserve(
+    if (auto const ret = sponsorAccSle.checkReserve(
             ctx_.getApplyViewContext(),
-            sponsorAccSle,
             sponsorBalanceAfterFee.xrp(),
-            reserveSponsorAccSle,
+            sponsorPtr(reserveSponsorAccSle),
             {.ownerCountDelta = 1},
-            ctx_.journal,
             tecUNFUNDED);
         !isTesSuccess(ret))
     {
@@ -238,8 +235,8 @@ SponsorshipSet::createSponsorship(
     sponsorship->at(sfSponseeNode) = *sponseePage;
 
     // NOLINTNEXTLINE(readability-suspicious-call-argument)
-    increaseOwnerCount(view(), sponsorAccSle, reserveSponsorAccSle, 1, ctx_.journal);
-    addSponsorToLedgerEntry(sponsorship.mutableRawSle(), reserveSponsorAccSle);
+    sponsorAccSle.increaseOwnerCount(1, sponsorPtr(reserveSponsorAccSle));
+    addSponsorToLedgerEntry(sponsorship.mutableRawSle(), rawSleOrNull(reserveSponsorAccSle));
 
     sponsorship.insertIntoView();
     return tesSUCCESS;
@@ -254,7 +251,7 @@ SponsorshipSet::doApply()
     if (sponseeID == sponsorID)
         return tecINTERNAL;  // LCOV_EXCL_LINE
 
-    auto const sponsorAccSle = ctx_.view().peek(keylet::account(sponsorID));
+    AccountRootEntryW sponsorAccSle(sponsorID, ctx_.view(), ctx_.journal);
     if (!sponsorAccSle)
         return tecINTERNAL;  // LCOV_EXCL_LINE
 
@@ -280,7 +277,7 @@ SponsorshipSet::doApply()
     auto const maxFee = ctx_.tx[~sfMaxFee];
     auto const remainingOwnerCountDelta = ctx_.tx[~sfRemainingOwnerCountDelta];
 
-    auto reserveSponsorAccSle = getTxReserveSponsor(ctx_.getApplyViewContext());
+    auto reserveSponsorAccSle = getTxReserveSponsor(ctx_.getApplyViewContext(), ctx_.journal);
     if (!reserveSponsorAccSle)
         return reserveSponsorAccSle.error();  // LCOV_EXCL_LINE
 
@@ -307,14 +304,12 @@ SponsorshipSet::doApply()
         // object.
         (*sponsorAccSle)[sfBalance] -= actualDelta;
 
-        if (auto const ret = checkReserve(
+        if (auto const ret = sponsorAccSle.checkReserve(
                 ctx_.getApplyViewContext(),
-                sponsorAccSle,
                 (*sponsorAccSle)[sfBalance]->xrp(),
-                *reserveSponsorAccSle,
+                sponsorPtr(*reserveSponsorAccSle),
                 // NOLINTNEXTLINE(readability-trailing-comma) fix-it drops comma after `{}`
                 {},
-                ctx_.journal,
                 tecUNFUNDED);
             !isTesSuccess(ret))
         {
@@ -333,7 +328,7 @@ SponsorshipSet::doApply()
         {
             sponsorship->at(sfFeeAmount) = newFee;
         }
-        ctx_.view().update(sponsorAccSle);
+        sponsorAccSle.updateInView();
     }
 
     if (maxFee)
