@@ -10,7 +10,6 @@
 #include <boost/intrusive/set.hpp>
 #include <boost/version.hpp>
 
-#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -1012,109 +1011,6 @@ public:
         return ValueCompare(config_.compare());
     }
 
-    //--------------------------------------------------------------------------
-    //
-    // Comparison
-    //
-    //--------------------------------------------------------------------------
-
-    // This differs from the standard in that the comparison
-    // is only done on the key portion of the value type, ignoring
-    // the mapped type.
-    //
-    template <
-        bool OtherIsMulti,
-        bool OtherIsMap,
-        class OtherT,
-        class OtherDuration,
-        class OtherAllocator>
-    bool
-    operator==(AgedOrderedContainer<
-               OtherIsMulti,
-               OtherIsMap,
-               Key,
-               OtherT,
-               OtherDuration,
-               Compare,
-               OtherAllocator> const& other) const;
-
-    template <
-        bool OtherIsMulti,
-        bool OtherIsMap,
-        class OtherT,
-        class OtherDuration,
-        class OtherAllocator>
-    bool
-    operator<(AgedOrderedContainer<
-              OtherIsMulti,
-              OtherIsMap,
-              Key,
-              OtherT,
-              OtherDuration,
-              Compare,
-              OtherAllocator> const& other) const
-    {
-        ValueCompare const comp(valueComp());
-        return std::lexicographical_compare(cbegin(), cend(), other.cbegin(), other.cend(), comp);
-    }
-
-    template <
-        bool OtherIsMulti,
-        bool OtherIsMap,
-        class OtherT,
-        class OtherDuration,
-        class OtherAllocator>
-    bool
-    operator<=(AgedOrderedContainer<
-               OtherIsMulti,
-               OtherIsMap,
-               Key,
-               OtherT,
-               OtherDuration,
-               Compare,
-               OtherAllocator> const& other) const
-    {
-        return !(other < *this);
-    }
-
-    template <
-        bool OtherIsMulti,
-        bool OtherIsMap,
-        class OtherT,
-        class OtherDuration,
-        class OtherAllocator>
-    bool
-    operator>(AgedOrderedContainer<
-              OtherIsMulti,
-              OtherIsMap,
-              Key,
-              OtherT,
-              OtherDuration,
-              Compare,
-              OtherAllocator> const& other) const
-    {
-        return other < *this;
-    }
-
-    template <
-        bool OtherIsMulti,
-        bool OtherIsMap,
-        class OtherT,
-        class OtherDuration,
-        class OtherAllocator>
-    bool
-    operator>=(AgedOrderedContainer<
-               OtherIsMulti,
-               OtherIsMap,
-               Key,
-               OtherT,
-               OtherDuration,
-               Compare,
-               OtherAllocator> const& other) const
-    {
-        return !(*this < other);
-    }
-
 private:
     template <bool IsConst, class OtherIterator>
     void
@@ -1670,47 +1566,6 @@ AgedOrderedContainer<IsMulti, IsMap, Key, T, Clock, Compare, Allocator>::touch(K
         ++n;
     }
     return n;
-}
-
-//------------------------------------------------------------------------------
-
-template <bool IsMulti, bool IsMap, class Key, class T, class Clock, class Compare, class Allocator>
-template <
-    bool OtherIsMulti,
-    bool OtherIsMap,
-    class OtherT,
-    class OtherDuration,
-    class OtherAllocator>
-bool
-AgedOrderedContainer<IsMulti, IsMap, Key, T, Clock, Compare, Allocator>::operator==(
-    AgedOrderedContainer<
-        OtherIsMulti,
-        OtherIsMap,
-        Key,
-        OtherT,
-        OtherDuration,
-        Compare,
-        OtherAllocator> const& other) const
-{
-    using Other = AgedOrderedContainer<
-        OtherIsMulti,
-        OtherIsMap,
-        Key,
-        OtherT,
-        OtherDuration,
-        Compare,
-        OtherAllocator>;
-    if (size() != other.size())
-        return false;
-    std::equal_to<void> eq;
-    return std::equal(
-        cbegin(),
-        cend(),
-        other.cbegin(),
-        other.cend(),
-        [&eq, &other](ValueType const& lhs, Other::ValueType const& rhs) {
-            return eq(extract(lhs), other.extract(rhs));
-        });
 }
 
 //------------------------------------------------------------------------------

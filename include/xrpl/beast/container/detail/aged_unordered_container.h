@@ -33,13 +33,7 @@ TODO
 
 - Review for noexcept and exception guarantees
 
-- Call the safe version of is_permutation that takes 4 iterators
-
 */
-
-#ifndef BEAST_NO_CXX14_IS_PERMUTATION
-#define BEAST_NO_CXX14_IS_PERMUTATION 1
-#endif
 
 namespace beast {
 namespace detail {
@@ -2005,61 +1999,22 @@ public:
         return table_.keyEq();
     }
 
-    //--------------------------------------------------------------------------
-    //
-    // Comparison
-    //
-    //--------------------------------------------------------------------------
-
-    // This differs from the standard in that the comparison
-    // is only done on the key portion of the value type, ignoring
-    // the mapped type.
-    //
-    template <
-        bool OtherIsMap,
-        class OtherKey,
-        class OtherT,
-        class OtherDuration,
-        class OtherHash,
-        class OtherAllocator,
-        bool MaybeMulti = IsMulti>
-    bool
-    operator==(AgedUnorderedContainer<
-               false,
-               OtherIsMap,
-               OtherKey,
-               OtherT,
-               OtherDuration,
-               OtherHash,
-               KeyEqual,
-               OtherAllocator> const& other) const
-        requires(!MaybeMulti);
-
-    template <
-        bool OtherIsMap,
-        class OtherKey,
-        class OtherT,
-        class OtherDuration,
-        class OtherHash,
-        class OtherAllocator,
-        bool MaybeMulti = IsMulti>
-    bool
-    operator==(AgedUnorderedContainer<
-               true,
-               OtherIsMap,
-               OtherKey,
-               OtherT,
-               OtherDuration,
-               OtherHash,
-               KeyEqual,
-               OtherAllocator> const& other) const
-        requires MaybeMulti;
-
 private:
+    /**
+     * Check whether more elements put the container above its maximum load factor.
+     *
+     * The check uses the division of loadFactor(), so that the two functions round in the same
+     * way.
+     *
+     * @param additional The number of elements that the caller adds.
+     * @return Whether loadFactor() would be above maxLoadFactor() with that many more elements
+     *         in the current buckets.
+     */
     bool
     wouldExceed(SizeType additional) const
     {
-        return size() + additional > bucketCount() * maxLoadFactor();
+        return static_cast<float>(size() + additional) / static_cast<float>(bucketCount()) >
+            maxLoadFactor();
     }
 
     /**
@@ -3189,97 +3144,6 @@ AgedUnorderedContainer<IsMulti, IsMap, Key, T, Clock, Hash, KeyEqual, Allocator>
         ++n;
     }
     return n;
-}
-
-template <
-    bool IsMulti,
-    bool IsMap,
-    class Key,
-    class T,
-    class Clock,
-    class Hash,
-    class KeyEqual,
-    class Allocator>
-template <
-    bool OtherIsMap,
-    class OtherKey,
-    class OtherT,
-    class OtherDuration,
-    class OtherHash,
-    class OtherAllocator,
-    bool MaybeMulti>
-bool
-AgedUnorderedContainer<IsMulti, IsMap, Key, T, Clock, Hash, KeyEqual, Allocator>::operator==(
-    AgedUnorderedContainer<
-        false,
-        OtherIsMap,
-        OtherKey,
-        OtherT,
-        OtherDuration,
-        OtherHash,
-        KeyEqual,
-        OtherAllocator> const& other) const
-    requires(!MaybeMulti)
-{
-    if (size() != other.size())
-        return false;
-    for (auto iter(cbegin()), last(cend()), otherLast(other.cend()); iter != last; ++iter)
-    {
-        auto const otherIter(other.find(extract(*iter)));
-        if (otherIter == otherLast)
-            return false;
-    }
-    return true;
-}
-
-template <
-    bool IsMulti,
-    bool IsMap,
-    class Key,
-    class T,
-    class Clock,
-    class Hash,
-    class KeyEqual,
-    class Allocator>
-template <
-    bool OtherIsMap,
-    class OtherKey,
-    class OtherT,
-    class OtherDuration,
-    class OtherHash,
-    class OtherAllocator,
-    bool MaybeMulti>
-bool
-AgedUnorderedContainer<IsMulti, IsMap, Key, T, Clock, Hash, KeyEqual, Allocator>::operator==(
-    AgedUnorderedContainer<
-        true,
-        OtherIsMap,
-        OtherKey,
-        OtherT,
-        OtherDuration,
-        OtherHash,
-        KeyEqual,
-        OtherAllocator> const& other) const
-    requires MaybeMulti
-{
-    if (size() != other.size())
-        return false;
-    for (auto iter(cbegin()), last(cend()); iter != last;)
-    {
-        auto const& k(extract(*iter));
-        auto const eq(equalRange(k));
-        auto const oeq(other.equalRange(k));
-#if BEAST_NO_CXX14_IS_PERMUTATION
-        if (std::distance(eq.first, eq.second) != std::distance(oeq.first, oeq.second) ||
-            !std::is_permutation(eq.first, eq.second, oeq.first))
-            return false;
-#else
-        if (!std::is_permutation(eq.first, eq.second, oeq.first, oeq.second))
-            return false;
-#endif
-        iter = eq.second;
-    }
-    return true;
 }
 
 //------------------------------------------------------------------------------
