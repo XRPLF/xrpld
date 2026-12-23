@@ -3,6 +3,7 @@
 #include <test/jtx/envconfig.h>
 
 #include <xrpl/basics/Log.h>
+#include <xrpl/basics/Mutex.hpp>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
@@ -14,7 +15,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <format>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -40,7 +40,64 @@ constexpr std::string_view kUnknownType = "unknown type";
  */
 class PassLogs : public Logs
 {
+    class Sink : public beast::Journal::Sink
+    {
+        PassLogs& owner_;
+
+    public:
+        /**
+         * @brief Construct the sink.
+         *
+         * @param threshold The lowest severity that the sink gets.
+         * @param owner The log manager that keeps the outcome.
+         */
+        Sink(beast::Severity threshold, PassLogs& owner)
+            : beast::Journal::Sink(threshold, false), owner_(owner)
+        {
+        }
+
+        /**
+         * @brief Give the outcome of a pass to the log manager, if the line is that of an ended
+         * pass.
+         *
+         * @param level The severity of the line, which is not used.
+         * @param text The log line.
+         */
+        void
+        write(beast::Severity level, std::string const& text) override
+        {
+            if (!text.starts_with(kPassLine))
+                return;
+
+            // Made before the lock, so that the lock covers the move only.
+            auto outcome = text.substr(kPassLine.size());
+            *owner_.outcome_.lock() = std::move(outcome);
+            owner_.ended_.notify_all();
+        }
+
+        /**
+         * @brief Do what write() does, because the line of a pass counts at each threshold.
+         *
+         * @param level The severity of the line, which is not used.
+         * @param text The log line.
+         */
+        void
+        writeAlways(beast::Severity level, std::string const& text) override
+        {
+            write(level, text);
+        }
+    };
+
+    static constexpr std::chrono::seconds kHangGuard{10};
+
+    // What followed kPassLine in the line of the last pass that ended, until the test takes it.
+    Mutex<std::optional<std::string>> outcome_;
+    std::condition_variable ended_;
+
 public:
+    /**
+     * @brief Construct the log manager with a threshold that lets the line of a pass through.
+     */
     PassLogs() : Logs{beast::Severity::Info}
     {
     }
@@ -55,9 +112,9 @@ public:
     [[nodiscard]] std::optional<std::string>
     waitForPassEnd()
     {
-        std::unique_lock lock(mutex_);
-        ended_.wait_for(lock, kHangGuard, [this] { return outcome_.has_value(); });
-        return std::exchange(outcome_, std::nullopt);
+        auto outcome = outcome_.lock<std::unique_lock>();
+        ended_.wait_for(outcome, kHangGuard, [&outcome] { return outcome->has_value(); });
+        return std::exchange(*outcome, std::nullopt);
     }
 
     /**
@@ -72,50 +129,6 @@ public:
     {
         return std::make_unique<Sink>(threshold, *this);
     }
-
-private:
-    class Sink : public beast::Journal::Sink
-    {
-    public:
-        /**
-         * @brief Construct the sink.
-         *
-         * @param threshold The lowest severity that the sink gets.
-         * @param owner The log manager that keeps the outcome.
-         */
-        Sink(beast::Severity threshold, PassLogs& owner)
-            : beast::Journal::Sink(threshold, false), owner_(owner)
-        {
-        }
-
-        void
-        write(beast::Severity level, std::string const& text) override
-        {
-            if (!text.starts_with(kPassLine))
-                return;
-
-            {
-                std::scoped_lock const lock(owner_.mutex_);
-                owner_.outcome_ = text.substr(kPassLine.size());
-            }
-            owner_.ended_.notify_all();
-        }
-
-        void
-        writeAlways(beast::Severity level, std::string const& text) override
-        {
-            write(level, text);
-        }
-
-    private:
-        PassLogs& owner_;
-    };
-
-    static constexpr std::chrono::seconds kHangGuard{10};
-
-    std::mutex mutex_;
-    std::condition_variable ended_;
-    std::optional<std::string> outcome_;
 };
 
 }  // namespace
@@ -123,15 +136,16 @@ private:
 struct LedgerCleaner_test : public beast::unit_test::Suite
 {
     /**
-     * @brief Get the cleaner's report on itself, as the print admin command gives it.
+     * @brief Get whether the cleaner reports itself idle, as the print admin command gives it.
      *
      * @param env The environment to run in.
-     * @return The report.
+     * @return Whether the status of the cleaner is idle.
      */
-    static json::Value
-    report(jtx::Env& env)
+    static bool
+    isIdle(jtx::Env& env)
     {
-        return env.rpc("print", "ledgercleaner")[jss::result]["ledgercleaner"];
+        auto const report = env.rpc("print", "ledgercleaner")[jss::result]["ledgercleaner"];
+        return report[jss::status] == "idle";
     }
 
     /**
@@ -141,7 +155,8 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
      * @param env The environment to run in.
      * @param logs The log manager of the environment.
      * @param seq The ledger to clean.
-     * @return How the pass ended, as PassLogs::waitForPassEnd() gives it.
+     * @return How the pass ended, as PassLogs::waitForPassEnd() gives it, or nullopt if the
+     * command failed.
      */
     std::optional<std::string>
     cleanAndWait(jtx::Env& env, PassLogs& logs, LedgerIndex seq)
@@ -149,14 +164,16 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
         json::Value params;
         params[jss::ledger] = seq;
         auto const reply = env.rpc("json", "ledger_cleaner", to_string(params));
-        BEAST_EXPECT(reply[jss::result][jss::status] == "success");
+        // A command that failed starts no pass, so there is nothing to wait for.
+        if (!BEAST_EXPECT(reply[jss::result][jss::status] == "success"))
+            return std::nullopt;
         return logs.waitForPassEnd();
     }
 
     void
     testPassThatThrows(
         char const* name,
-        std::function<void(ThrowingNodeStore&)> const& arm,
+        ThrowingNodeStore::Failure failure,
         std::string_view exception)
     {
         testcase(name);
@@ -175,30 +192,30 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
         // The node database cached what the closes stored. Emptied, so that the pass reads the
         // ledger header from the backend, and that read throws.
         env.app().getNodeStore().sweep();
-        arm(store);
+        store.arm(failure);
         auto const outcome = cleanAndWait(env, passLogs, target);
-        store.arm(false);
+        store.arm(ThrowingNodeStore::Failure::None);
 
         // The handler for this kind of exception abandoned the pass, which left no range. The
         // later steps need an idle cleaner, so the test stops here if it did not.
         if (!BEAST_EXPECT(outcome == std::format("{}{}", kStoppedByException, exception)))
             return;
-        BEAST_EXPECT(report(env)[jss::status] == "idle");
-        auto const thrown = store.thrown();
-        BEAST_EXPECT(thrown > 0);
+        BEAST_EXPECT(isIdle(env));
+        auto const throwCount = store.throwCount();
+        BEAST_EXPECT(throwCount > 0);
 
         // The thread is still there: a pass over another ledger runs to its end. A pass that
         // cannot clean its ledger tries again without limit, so a pass that ended cleaned it.
         if (!BEAST_EXPECT(cleanAndWait(env, passLogs, target - 1) == kEnded))
             return;
-        BEAST_EXPECT(report(env)[jss::status] == "idle");
+        BEAST_EXPECT(isIdle(env));
 
         // The ledger whose read threw can be cleaned as well, now that the store can be read.
         if (!BEAST_EXPECT(cleanAndWait(env, passLogs, target) == kEnded))
             return;
-        BEAST_EXPECT(report(env)[jss::status] == "idle");
+        BEAST_EXPECT(isIdle(env));
 
-        BEAST_EXPECT(store.thrown() == thrown);
+        BEAST_EXPECT(store.throwCount() == throwCount);
     }
 
     void
@@ -207,7 +224,7 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
         testcase("A request that fails to parse changes nothing");
 
         jtx::Env env{*this};
-        BEAST_EXPECT(report(env)[jss::status] == "idle");
+        BEAST_EXPECT(isIdle(env));
 
         // The ledger is valid and the lower bound is not. No ledger has this sequence, so a pass
         // over it would not end.
@@ -218,7 +235,7 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
         BEAST_EXPECT(reply[jss::result][jss::status] == "error");
 
         // The request recorded no range, so there is nothing to wait for.
-        BEAST_EXPECT(report(env)[jss::status] == "idle");
+        BEAST_EXPECT(isIdle(env));
     }
 
     void
@@ -228,17 +245,17 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
 
         // A startup command runs before the cleaner thread starts. The range of this one is
         // empty, so the pass that it wakes the thread for ends at once.
-        auto cfg = jtx::envconfig();
-        cfg->section(Sections::kRpcStartup)
+        auto config = jtx::envconfig();
+        config->section(Sections::kRpcStartup)
             .append(R"({"command":"ledger_cleaner","min_ledger":2,"max_ledger":1})");
         auto logs = std::make_unique<PassLogs>();
         auto& passLogs = *logs;
-        jtx::Env env{*this, std::move(cfg), std::move(logs), beast::Severity::Info};
+        jtx::Env env{*this, std::move(config), std::move(logs), beast::Severity::Info};
 
         // The status reports the range until a pass clears it, and no second request is made.
         if (!BEAST_EXPECT(passLogs.waitForPassEnd() == kEnded))
             return;
-        BEAST_EXPECT(report(env)[jss::status] == "idle");
+        BEAST_EXPECT(isIdle(env));
     }
 
     void
@@ -246,11 +263,11 @@ struct LedgerCleaner_test : public beast::unit_test::Suite
     {
         testPassThatThrows(
             "A pass that throws leaves the cleaner usable",
-            [](auto& store) { store.arm(true); },
+            ThrowingNodeStore::Failure::StdException,
             ThrowingNodeStore::kReadError);
         testPassThatThrows(
             "A pass that throws a non-exception leaves the cleaner usable",
-            [](auto& store) { store.armNotAnException(); },
+            ThrowingNodeStore::Failure::Other,
             kUnknownType);
         testRequestThatFailsToParse();
         testRequestBeforeStart();

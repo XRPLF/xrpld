@@ -2,6 +2,7 @@
 
 #include <xrpld/core/Config.h>
 
+#include <xrpl/basics/Mutex.hpp>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/BasicConfig.h>
 #include <xrpl/nodestore/Backend.h>
@@ -15,7 +16,6 @@
 #include <format>
 #include <latch>
 #include <memory>
-#include <mutex>
 #include <string>
 
 namespace xrpl::test {
@@ -42,6 +42,13 @@ public:
      */
     class Gate
     {
+        static constexpr std::chrono::seconds kHangGuard{10};
+
+        // Whether the read reached the backend.
+        Mutex<bool> entered_;
+        std::condition_variable arrived_;
+        std::latch released_{1};
+
     public:
         /**
          * @brief Signal that the read reached the backend, and wait for the release.
@@ -66,25 +73,45 @@ public:
         {
             released_.count_down();
         }
-
-    private:
-        static constexpr std::chrono::seconds kHangGuard{10};
-
-        std::mutex mutex_;
-        std::condition_variable arrived_;
-        bool entered_ = false;
-        std::latch released_{1};
     };
+
+    /**
+     * @brief What a read does.
+     */
+    enum class Failure {
+        // The read works.
+        None,
+        // The read throws a std::runtime_error with the text kReadError.
+        StdException,
+        // The read throws a value that does not derive from std::exception.
+        Other,
+    };
+
+private:
+    /**
+     * @brief A backend that forwards to another backend, except that a read throws while the
+     * factory is armed, or after a gate held it.
+     */
+    class Backend;
+
+    // The number of objects made so far, which gives each object its own path.
+    static inline std::atomic<std::size_t> created{0};
+
+    std::string const path_{std::format("ThrowingNodeStore-{}", created++)};
+    std::atomic<Failure> failure_{Failure::None};
+    std::atomic<std::size_t> throwCount_{0};
+    std::atomic<Gate*> gate_{nullptr};
+
+public:
+    /**
+     * @brief Remove the backend type from the node store manager.
+     */
+    ~ThrowingNodeStore() override;
 
     /**
      * @brief Register the backend type with the node store manager.
      */
     ThrowingNodeStore();
-
-    /**
-     * @brief Remove the backend type from the node store manager.
-     */
-    ~ThrowingNodeStore() override;
 
     ThrowingNodeStore(ThrowingNodeStore const&) = delete;
     ThrowingNodeStore&
@@ -134,25 +161,14 @@ public:
     makeConfig() const;
 
     /**
-     * @brief Set whether the reads throw.
+     * @brief Set what every read does from now on.
      *
-     * @param armed True to make every read throw, false to make the reads work.
+     * @param failure What every read does.
      */
     void
-    arm(bool armed)
+    arm(Failure failure)
     {
-        failure_ = armed ? Failure::StdException : Failure::None;
-    }
-
-    /**
-     * @brief Make every read throw a value that does not derive from std::exception.
-     *
-     * Call arm(false) to make the reads work again.
-     */
-    void
-    armNotAnException()
-    {
-        failure_ = Failure::Other;
+        failure_ = failure;
     }
 
     /**
@@ -163,7 +179,7 @@ public:
      * @param gate The gate, which must outlive the read.
      */
     void
-    holdNextRead(Gate& gate)
+    holdNextReadThenThrow(Gate& gate)
     {
         gate_ = &gate;
     }
@@ -174,27 +190,10 @@ public:
      * @return The number of reads.
      */
     [[nodiscard]] std::size_t
-    thrown() const
+    throwCount() const
     {
-        return thrown_;
+        return throwCount_;
     }
-
-private:
-    /**
-     * @brief A backend that forwards to another backend, except that a read throws while the
-     * factory is armed, or after a gate held it.
-     */
-    class Backend;
-
-    enum class Failure { None, StdException, Other };
-
-    // The number of objects made so far, which gives each object its own path.
-    static inline std::atomic<std::size_t> created{0};
-
-    std::string const path_{std::format("ThrowingNodeStore-{}", created++)};
-    std::atomic<Failure> failure_{Failure::None};
-    std::atomic<std::size_t> thrown_{0};
-    std::atomic<Gate*> gate_{nullptr};
 };
 
 }  // namespace xrpl::test

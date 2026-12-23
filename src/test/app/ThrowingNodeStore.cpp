@@ -39,6 +39,9 @@ struct NotAnException
 
 class ThrowingNodeStore::Backend final : public node_store::Backend
 {
+    ThrowingNodeStore& factory_;
+    std::unique_ptr<node_store::Backend> inner_;
+
 public:
     /**
      * @brief Construct the backend.
@@ -51,30 +54,58 @@ public:
     {
     }
 
+    /**
+     * @brief Get the name of the inner backend.
+     *
+     * @return The name.
+     */
     std::string
     getName() override
     {
         return inner_->getName();
     }
 
+    /**
+     * @brief Open the inner backend.
+     *
+     * @param createIfMissing Whether to create the database if it does not exist.
+     */
     void
     open(bool createIfMissing) override
     {
         inner_->open(createIfMissing);
     }
 
+    /**
+     * @brief Get whether the inner backend is open.
+     *
+     * @return Whether it is open.
+     */
     bool
     isOpen() override
     {
         return inner_->isOpen();
     }
 
+    /**
+     * @brief Close the inner backend.
+     */
     void
     close() override
     {
         inner_->close();
     }
 
+    /**
+     * @brief Fetch one object from the inner backend, or throw.
+     *
+     * The read throws while the factory is armed. A read that the factory holds at a gate waits
+     * for the release and then throws.
+     *
+     * @param hash The hash of the object.
+     * @param pObject Where to put the object.
+     * @return The result of the inner backend.
+     */
     node_store::Status
     fetch(UInt256 const& hash, std::shared_ptr<NodeObject>* pObject) override
     {
@@ -87,7 +118,7 @@ public:
         if (failure == Failure::None)
             return inner_->fetch(hash, pObject);
 
-        ++factory_.thrown_;
+        ++factory_.throwCount_;
         if (failure == Failure::Other)
         {
             // The type is not a std::exception on purpose, to reach a catch-all handler.
@@ -97,6 +128,11 @@ public:
         Throw<std::runtime_error>(kReadError);
     }
 
+    /**
+     * @brief Store a copy of one object in the inner backend.
+     *
+     * @param object The object to store.
+     */
     void
     store(std::shared_ptr<NodeObject> const& object) override
     {
@@ -104,9 +140,14 @@ public:
         // cache of the node database is the only owner of its object and a sweep can drop it.
         inner_->store(
             NodeObject::createObject(
-                object->getType(), Blob{object->getData()}, object->getHash()));
+                object->getType(), Blob(object->getData()), object->getHash()));
     }
 
+    /**
+     * @brief Store a copy of each object of a batch in the inner backend.
+     *
+     * @param batch The objects to store.
+     */
     void
     storeBatch(node_store::Batch const& batch) override
     {
@@ -114,48 +155,62 @@ public:
             store(object);
     }
 
+    /**
+     * @brief Synchronize the inner backend.
+     */
     void
     sync() override
     {
         inner_->sync();
     }
 
+    /**
+     * @brief Visit every object of the inner backend.
+     *
+     * @param visitor The function to call with each object.
+     */
     void
-    forEach(std::function<void(std::shared_ptr<NodeObject>)> f) override
+    forEach(std::function<void(std::shared_ptr<NodeObject>)> visitor) override
     {
-        inner_->forEach(std::move(f));
+        inner_->forEach(std::move(visitor));
     }
 
+    /**
+     * @brief Get the number of pending writes of the inner backend.
+     *
+     * @return The number of writes.
+     */
     int
     getWriteLoad() override
     {
         return inner_->getWriteLoad();
     }
 
+    /**
+     * @brief Make the inner backend remove its contents when it is destroyed.
+     */
     void
     setDeletePath() override
     {
         inner_->setDeletePath();
     }
 
+    /**
+     * @brief Get the number of file descriptors that the inner backend needs.
+     *
+     * @return The number of file descriptors.
+     */
     [[nodiscard]] int
     fdRequired() const override
     {
         return inner_->fdRequired();
     }
-
-private:
-    ThrowingNodeStore& factory_;
-    std::unique_ptr<node_store::Backend> inner_;
 };
 
 void
 ThrowingNodeStore::Gate::hold()
 {
-    {
-        std::scoped_lock const lock(mutex_);
-        entered_ = true;
-    }
+    *entered_.lock() = true;
     arrived_.notify_all();
     released_.wait();
 }
@@ -163,8 +218,8 @@ ThrowingNodeStore::Gate::hold()
 bool
 ThrowingNodeStore::Gate::waitForRead()
 {
-    std::unique_lock lock(mutex_);
-    return arrived_.wait_for(lock, kHangGuard, [this] { return entered_; });
+    auto entered = entered_.lock<std::unique_lock>();
+    return arrived_.wait_for(entered, kHangGuard, [&entered] { return *entered; });
 }
 
 ThrowingNodeStore::ThrowingNodeStore()
@@ -195,11 +250,11 @@ ThrowingNodeStore::createInstance(
 std::unique_ptr<Config>
 ThrowingNodeStore::makeConfig() const
 {
-    auto cfg = jtx::envconfig();
-    cfg->overwrite(Sections::kNodeDatabase, Keys::kType, getName());
-    cfg->overwrite(Sections::kNodeDatabase, Keys::kPath, path_);
-    cfg->overwrite(Sections::kNodeDatabase, Keys::kCacheAge, "0");
-    return cfg;
+    auto config = jtx::envconfig();
+    config->overwrite(Sections::kNodeDatabase, Keys::kType, getName());
+    config->overwrite(Sections::kNodeDatabase, Keys::kPath, path_);
+    config->overwrite(Sections::kNodeDatabase, Keys::kCacheAge, "0");
+    return config;
 }
 
 }  // namespace xrpl::test

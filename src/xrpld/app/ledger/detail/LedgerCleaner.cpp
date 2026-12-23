@@ -180,7 +180,7 @@ public:
         // A value of the wrong type makes the parse throw, so the request is parsed in full before
         // it changes the state that the thread and the status read.
 
-        // Quick way to fix a single ledger
+        // Quick way to fix a single ledger.
         if (params.isMember(jss::ledger))
         {
             maxRange = params[jss::ledger].asUInt();
@@ -262,9 +262,9 @@ private:
                 doLedgerCleaner();
                 JLOG(j_.info()) << "Ledger cleaner pass ended";
             }
-            catch (std::exception const& e)
+            catch (std::exception const& exception)
             {
-                abandonPass(e.what());
+                abandonPass(exception.what());
             }
             catch (...)
             {
