@@ -26,11 +26,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <exception>
-#include <format>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <string>
+#include <string_view>
 #include <thread>
 
 namespace xrpl {
@@ -145,77 +144,79 @@ public:
         LedgerIndex minRange = 0;
         LedgerIndex maxRange = 0;
         app_.getLedgerMaster().getFullValidatedRange(minRange, maxRange);
+        bool checkNodes = false;
+        bool fixTxns = false;
 
+        /*
+        JSON Parameters:
+
+            All parameters are optional. By default the cleaner cleans
+            things it thinks are necessary. This behavior can be modified
+            using the following options supplied via JSON RPC:
+
+            "ledger"
+                A single unsigned integer representing an individual
+                ledger to clean.
+
+            "min_ledger", "max_ledger"
+                Unsigned integers representing the starting and ending
+                ledger numbers to clean. If unspecified, clean all ledgers.
+
+            "full"
+                A boolean. When true, means clean everything possible.
+
+            "fix_txns"
+                A boolean value indicating whether or not to fix the
+                transactions in the database as well.
+
+            "check_nodes"
+                A boolean, when set to true means check the nodes.
+
+            "stop"
+                A boolean, when true informs the cleaner to gracefully
+                stop its current activities if any cleaning is taking place.
+        */
+
+        // A value of the wrong type makes the parse throw, so the request is parsed in full before
+        // it changes the state that the thread and the status read.
+
+        // Quick way to fix a single ledger
+        if (params.isMember(jss::ledger))
         {
-            std::scoped_lock const lock(mutex_);
-
-            maxRange_ = maxRange;
-            minRange_ = minRange;
-            checkNodes_ = false;
-            fixTxns_ = false;
-            failures_ = 0;
-
-            /*
-            JSON Parameters:
-
-                All parameters are optional. By default the cleaner cleans
-                things it thinks are necessary. This behavior can be modified
-                using the following options supplied via JSON RPC:
-
-                "ledger"
-                    A single unsigned integer representing an individual
-                    ledger to clean.
-
-                "min_ledger", "max_ledger"
-                    Unsigned integers representing the starting and ending
-                    ledger numbers to clean. If unspecified, clean all ledgers.
-
-                "full"
-                    A boolean. When true, means clean everything possible.
-
-                "fix_txns"
-                    A boolean value indicating whether or not to fix the
-                    transactions in the database as well.
-
-                "check_nodes"
-                    A boolean, when set to true means check the nodes.
-
-                "stop"
-                    A boolean, when true informs the cleaner to gracefully
-                    stop its current activities if any cleaning is taking place.
-            */
-
-            // Quick way to fix a single ledger
-            if (params.isMember(jss::ledger))
-            {
-                maxRange_ = params[jss::ledger].asUInt();
-                minRange_ = params[jss::ledger].asUInt();
-                fixTxns_ = true;
-                checkNodes_ = true;
-            }
-
-            if (params.isMember(jss::max_ledger))
-                maxRange_ = params[jss::max_ledger].asUInt();
-
-            if (params.isMember(jss::min_ledger))
-                minRange_ = params[jss::min_ledger].asUInt();
-
-            if (params.isMember(jss::full))
-                fixTxns_ = checkNodes_ = params[jss::full].asBool();
-
-            if (params.isMember(jss::fix_txns))
-                fixTxns_ = params[jss::fix_txns].asBool();
-
-            if (params.isMember(jss::check_nodes))
-                checkNodes_ = params[jss::check_nodes].asBool();
-
-            if (params.isMember(jss::stop) && params[jss::stop].asBool())
-                minRange_ = maxRange_ = 0;
-
-            // A range wakes the thread. The thread clears the range only under this mutex, when it
-            // ends a pass, so a request made at any other time is never lost.
-            wakeup_.notify_one();
+            maxRange = params[jss::ledger].asUInt();
+            minRange = maxRange;
+            fixTxns = true;
+            checkNodes = true;
         }
+
+        if (params.isMember(jss::max_ledger))
+            maxRange = params[jss::max_ledger].asUInt();
+
+        if (params.isMember(jss::min_ledger))
+            minRange = params[jss::min_ledger].asUInt();
+
+        if (params.isMember(jss::full))
+            fixTxns = checkNodes = params[jss::full].asBool();
+
+        if (params.isMember(jss::fix_txns))
+            fixTxns = params[jss::fix_txns].asBool();
+
+        if (params.isMember(jss::check_nodes))
+            checkNodes = params[jss::check_nodes].asBool();
+
+        if (params.isMember(jss::stop) && params[jss::stop].asBool())
+            minRange = maxRange = 0;
+
+        std::scoped_lock const lock(mutex_);
+        minRange_ = minRange;
+        maxRange_ = maxRange;
+        checkNodes_ = checkNodes;
+        fixTxns_ = fixTxns;
+        failures_ = 0;
+
+        // A request made during a pass replaces the range of that pass, and is dropped if that
+        // pass throws.
+        wakeup_.notify_one();
     }
 
     //--------------------------------------------------------------------------
@@ -227,17 +228,25 @@ private:
     /**
      * @brief Run the body of the cleaner thread.
      *
-     * Parks until a range is set (by clean()) or stop() is called, then runs one cleaning pass.
-     * The range is the only record of a request. A pass clears it under the mutex when it ends,
-     * and the thread tests it under the same mutex before it parks, so a request that arrives
-     * between two passes is not lost. A pass that throws is logged and abandoned, and the thread
-     * parks again, so no exception leaves this thread.
+     * Parks until clean() sets a range or stop() is called, then runs one pass. The range is the
+     * only record of a request. It is set, tested and cleared under the mutex, so a request that
+     * arrives between two passes is not lost. No exception leaves the thread: a pass that throws
+     * is abandoned. Each pass writes one log line when it ends, after the status changed.
      */
     void
     run()
     {
         beast::setCurrentThreadName("LedgerCleaner");
         JLOG(j_.debug()) << "Started";
+
+        auto const abandonPass = [this](std::string_view exception) {
+            {
+                // Nothing is running anymore, so the status must not report a range.
+                std::scoped_lock const lock(mutex_);
+                minRange_ = maxRange_ = 0;
+            }
+            JLOG(j_.error()) << "Ledger cleaner pass stopped by exception: " << exception;
+        };
 
         while (true)
         {
@@ -248,27 +257,18 @@ private:
                     break;
             }
 
-            // The thread's only exception boundary. The loop above then parks the thread.
-            auto const abandon = [this](std::string const& reason) {
-                JLOG(j_.error()) << "Ledger cleaner pass stopped by " << reason;
-
-                // Nothing is running anymore, so the status must not report a range.
-                std::scoped_lock const lock(mutex_);
-                minRange_ = maxRange_ = 0;
-            };
             try
             {
                 doLedgerCleaner();
+                JLOG(j_.info()) << "Ledger cleaner pass ended";
             }
             catch (std::exception const& e)
             {
-                abandon(std::format("exception: {}", e.what()));
+                abandonPass(e.what());
             }
             catch (...)
             {
-                // An exception that is not a std::exception has no message, but it must not leave
-                // the thread either.
-                abandon("an unknown exception");
+                abandonPass("unknown type");
             }
         }
     }

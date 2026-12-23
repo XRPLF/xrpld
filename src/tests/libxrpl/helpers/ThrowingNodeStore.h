@@ -1,26 +1,22 @@
 #pragma once
 
-#include <xrpl/basics/Blob.h>
 #include <xrpl/basics/base_uint.h>
-#include <xrpl/basics/contract.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/BasicConfig.h>
 #include <xrpl/nodestore/Backend.h>
 #include <xrpl/nodestore/Factory.h>
-#include <xrpl/nodestore/Manager.h>
-#include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/nodestore/Scheduler.h>
 #include <xrpl/nodestore/Types.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
-#include <functional>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <set>
-#include <stdexcept>
 #include <string>
-#include <utility>
 
 namespace xrpl::test {
 
@@ -37,15 +33,59 @@ namespace xrpl::test {
 class ThrowingBackendFactory : public node_store::Factory
 {
 public:
-    ThrowingBackendFactory()
-    {
-        node_store::Manager::instance().insert(*this);
-    }
+    /**
+     * @brief The message of the exception that a read throws.
+     */
+    static constexpr auto kReadError = "ThrowingBackendFactory: the read failed";
 
-    ~ThrowingBackendFactory() override
+    /**
+     * @brief A gate that holds one read until the test releases it.
+     */
+    class Gate
     {
-        node_store::Manager::instance().erase(*this);
-    }
+    public:
+        /**
+         * @brief Signal that the read reached the backend, and wait for the release.
+         */
+        void
+        hold();
+
+        /**
+         * @brief Wait for the read to reach the backend.
+         *
+         * @return Whether the read arrived. The wait has a time limit, so that a read that never
+         * comes fails the test and does not hang it.
+         */
+        [[nodiscard]] bool
+        waitForRead();
+
+        /**
+         * @brief Let the read go on.
+         */
+        void
+        release()
+        {
+            released_.count_down();
+        }
+
+    private:
+        static constexpr std::chrono::seconds kHangGuard{10};
+
+        std::mutex mutex_;
+        std::condition_variable arrived_;
+        bool entered_ = false;
+        std::latch released_{1};
+    };
+
+    /**
+     * @brief Register the backend type with the node store manager.
+     */
+    ThrowingBackendFactory();
+
+    /**
+     * @brief Remove the backend type from the node store manager.
+     */
+    ~ThrowingBackendFactory() override;
 
     ThrowingBackendFactory(ThrowingBackendFactory const&) = delete;
     ThrowingBackendFactory&
@@ -78,14 +118,7 @@ public:
         Section const& parameters,
         std::size_t burstSize,
         node_store::Scheduler& scheduler,
-        beast::Journal journal) override
-    {
-        auto* const memory = node_store::Manager::instance().find("memory");
-        if (memory == nullptr)
-            Throw<std::logic_error>("ThrowingBackendFactory: no memory backend");
-        return std::make_unique<Backend>(
-            *this, memory->createInstance(keyBytes, parameters, burstSize, scheduler, journal));
-    }
+        beast::Journal journal) override;
 
     /**
      * @brief Set whether every read throws.
@@ -130,10 +163,19 @@ public:
      * @param key The key of the bad record.
      */
     void
-    markBad(UInt256 const& key)
+    markBad(UInt256 const& key);
+
+    /**
+     * @brief Make the next read wait at a gate for its release, and then throw.
+     *
+     * This does not depend on the armed state, and it applies to one read only.
+     *
+     * @param gate The gate, which must outlive the read.
+     */
+    void
+    holdNextRead(Gate& gate)
     {
-        std::scoped_lock const lock(mutex_);
-        bad_.insert(key);
+        gate_ = &gate;
     }
 
     /**
@@ -149,11 +191,10 @@ public:
 
 private:
     /**
-     * @brief A type that a read throws and that does not derive from std::exception.
+     * @brief A backend that forwards to another backend, except that a read can throw, return a
+     * status, or wait at a gate first.
      */
-    struct NotAnException
-    {
-    };
+    class Backend;
 
     enum class Failure { None, StdException, Other, Status };
 
@@ -164,130 +205,12 @@ private:
      * @return The failure that the read must show.
      */
     [[nodiscard]] Failure
-    failureFor(UInt256 const& key) const
-    {
-        if (auto const failure = failure_.load(); failure != Failure::None)
-            return failure;
-        std::scoped_lock const lock(mutex_);
-        return bad_.contains(key) ? Failure::StdException : Failure::None;
-    }
-
-    /**
-     * @brief A backend that forwards to another backend, except that a read can throw.
-     */
-    class Backend final : public node_store::Backend
-    {
-    public:
-        /**
-         * @brief Construct the backend.
-         *
-         * @param factory The factory that holds the throw state.
-         * @param inner The backend that holds the nodes.
-         */
-        Backend(ThrowingBackendFactory& factory, std::unique_ptr<node_store::Backend> inner)
-            : factory_(factory), inner_(std::move(inner))
-        {
-        }
-
-        std::string
-        getName() override
-        {
-            return inner_->getName();
-        }
-
-        void
-        open(bool createIfMissing) override
-        {
-            inner_->open(createIfMissing);
-        }
-
-        bool
-        isOpen() override
-        {
-            return inner_->isOpen();
-        }
-
-        void
-        close() override
-        {
-            inner_->close();
-        }
-
-        node_store::Status
-        fetch(UInt256 const& hash, std::shared_ptr<NodeObject>* pObject) override
-        {
-            auto const failure = factory_.failureFor(hash);
-            if (failure != Failure::None)
-            {
-                if (failure == Failure::Status)
-                    return factory_.status_.load();
-                ++factory_.thrown_;
-                if (failure == Failure::Other)
-                {
-                    // The type is not a std::exception on purpose, to reach a catch-all handler.
-                    // NOLINTNEXTLINE(bugprone-std-exception-baseclass)
-                    throw NotAnException{};
-                }
-                Throw<std::runtime_error>("ThrowingBackendFactory: the read failed");
-            }
-            return inner_->fetch(hash, pObject);
-        }
-
-        void
-        store(std::shared_ptr<NodeObject> const& object) override
-        {
-            // The memory backend keeps the pointer it is given. A copy is stored, so that the
-            // cache of the node database is the only owner of its object and a sweep can drop it.
-            inner_->store(
-                NodeObject::createObject(
-                    object->getType(), Blob{object->getData()}, object->getHash()));
-        }
-
-        void
-        storeBatch(node_store::Batch const& batch) override
-        {
-            for (auto const& object : batch)
-                store(object);
-        }
-
-        void
-        sync() override
-        {
-            inner_->sync();
-        }
-
-        void
-        forEach(std::function<void(std::shared_ptr<NodeObject>)> f) override
-        {
-            inner_->forEach(std::move(f));
-        }
-
-        int
-        getWriteLoad() override
-        {
-            return inner_->getWriteLoad();
-        }
-
-        void
-        setDeletePath() override
-        {
-            inner_->setDeletePath();
-        }
-
-        [[nodiscard]] int
-        fdRequired() const override
-        {
-            return inner_->fdRequired();
-        }
-
-    private:
-        ThrowingBackendFactory& factory_;
-        std::unique_ptr<node_store::Backend> inner_;
-    };
+    failureFor(UInt256 const& key) const;
 
     std::atomic<Failure> failure_{Failure::None};
     std::atomic<node_store::Status> status_{node_store::Status::Ok};
     std::atomic<std::size_t> thrown_{0};
+    std::atomic<Gate*> gate_{nullptr};
     mutable std::mutex mutex_;
     std::set<UInt256> bad_;
 };
