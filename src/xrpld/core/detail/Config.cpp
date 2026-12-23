@@ -34,6 +34,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <iostream>
@@ -365,7 +366,7 @@ Config::setupControl(bool bQuiet, bool bSilent, bool bStandalone)
     XRPL_ASSERT(nodeSize <= 4, "xrpl::Config::setupControl : node size is set");
 }
 
-bool
+std::expected<void, std::vector<std::filesystem::path>>
 Config::setup(std::string const& strConf, bool bQuiet, bool bSilent, bool bStandalone)
 {
     setupControl(bQuiet, bSilent, bStandalone);
@@ -380,6 +381,10 @@ Config::setup(std::string const& strConf, bool bQuiet, bool bSilent, bool bStand
     // The config file to read. It stays unset when the search for one finds
     // nothing.
     std::optional<std::filesystem::path> configFile;
+
+    // The directories that the search tried, in search order. Set only when the
+    // search finds nothing.
+    std::vector<std::filesystem::path> searched;
 
     if (!strConf.empty())
     {
@@ -416,12 +421,8 @@ Config::setup(std::string const& strConf, bool bQuiet, bool bSilent, bool bStand
 
         if (!configFile)
         {
-            // Report every directory searched, even when quiet, since this is
-            // the reason for the failure.
-            std::cerr << std::format(
-                "No {} or {} found. Searched:\n", kConfigFileName, kConfigLegacyName);
             for (auto const& candidate : candidates)
-                std::cerr << std::format("  {}\n", candidate.configDir.string());
+                searched.push_back(candidate.configDir);
         }
     }
 
@@ -471,7 +472,10 @@ Config::setup(std::string const& strConf, bool bQuiet, bool bSilent, bool bStand
     Section const& nodeDbSection{section(Sections::kNodeDatabase)};
     getIfExists(nodeDbSection, Keys::kFastLoad, fastLoad);
 
-    return configFile.has_value();
+    if (!configFile)
+        return std::unexpected(std::move(searched));
+
+    return {};
 }
 
 // 0 ports are allowed for unit tests, but still not allowed to be present in

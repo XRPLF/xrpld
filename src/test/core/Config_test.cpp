@@ -1,6 +1,5 @@
 #include <test/jtx/TestSuite.h>
 #include <test/unit_test/FileDirGuard.h>
-#include <tests/libxrpl/helpers/StreamRedirectGuard.h>
 
 #include <xrpld/core/Config.h>
 
@@ -552,29 +551,18 @@ port_wss_admin
                 detail::EnvVarGuard const homeGuard("HOME", tc.path());
                 detail::EnvVarGuard const xdgGuard("XDG_CONFIG_HOME", std::nullopt);
 
-                // The three directories setup() reports. Read the working
+                // The three directories setup() returns. Read the working
                 // directory back, because current_path() can resolve a symlink.
-                Path const searchedCwd = current_path();
-                Path const searchedXdgDir = Path(tc.path()) / ".config" / systemName();
-                std::string const searchedSystemDir = systemDir.string();
+                std::vector<Path> const expected{
+                    current_path(),
+                    Path(tc.path()) / ".config" / systemName(),
+                    systemDir,
+                };
 
-                // Capture stderr around the setup() call only, so the
-                // assertions below keep their own output.
                 Config c;
-                bool setupResult = true;
-                std::string reported;
-                {
-                    test::StreamRedirectGuard const capture(std::cerr);
-                    setupResult = c.setup("", true, false, true);
-                    reported = capture.str();
-                }
+                auto const setupResult = c.setup("", true, false, true);
 
-                BEAST_EXPECT(!setupResult);
-
-                // Assert the directory paths, not the wording of the header.
-                BEAST_EXPECT(reported.contains(searchedCwd.string()));
-                BEAST_EXPECT(reported.contains(searchedXdgDir.string()));
-                BEAST_EXPECT(reported.contains(searchedSystemDir));
+                BEAST_EXPECT(!setupResult && setupResult.error() == expected);
 
                 // A run with no config file names no data directory. This call
                 // is standalone, which clears it anyway, so the check states the

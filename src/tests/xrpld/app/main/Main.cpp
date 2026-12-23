@@ -2,8 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace xrpl {
 
@@ -83,5 +85,26 @@ INSTANTIATE_TEST_SUITE_P(
     [](::testing::TestParamInfo<MissingConfigCase> const& info) {
         return std::string{info.param.name};
     });
+
+TEST(ConfigSearchReport, names_every_directory_in_search_order)
+{
+    std::vector<std::filesystem::path> const searched{
+        "/work",
+        "/home/user/.config/xrpld",
+        "/etc/xrpld",
+    };
+
+    EXPECT_EQ(
+        configSearchReport(searched),
+        "No xrpld.cfg or rippled.cfg found. Searched:\n"
+        "  /work\n"
+        "  /home/user/.config/xrpld\n"
+        "  /etc/xrpld\n");
+}
+
+TEST(ConfigSearchReport, names_no_directory_when_none_was_searched)
+{
+    EXPECT_EQ(configSearchReport({}), "No xrpld.cfg or rippled.cfg found. Searched:\n");
+}
 
 }  // namespace xrpl

@@ -1,5 +1,12 @@
 #pragma once
 
+#include <xrpld/core/Config.h>
+
+#include <filesystem>
+#include <format>
+#include <string>
+#include <vector>
+
 namespace xrpl {
 
 /**
@@ -27,6 +34,23 @@ enum class RpcClientMode : bool { No = false, Yes };
 missingConfigIsFatal(ConfigRead configRead, RpcClientMode rpcClientMode)
 {
     return configRead == ConfigRead::No && rpcClientMode == RpcClientMode::No;
+}
+
+/**
+ * The text that names the directories where the config file search found no
+ * file.
+ *
+ * @param searched The directories that Config::setup tried, in search order.
+ * @return The text to write to the console, with a line for each directory.
+ */
+[[nodiscard]] inline std::string
+configSearchReport(std::vector<std::filesystem::path> const& searched)
+{
+    auto report = std::format(
+        "No {} or {} found. Searched:\n", Config::kConfigFileName, Config::kConfigLegacyName);
+    for (auto const& directory : searched)
+        report += std::format("  {}\n", directory.string());
+    return report;
 }
 
 }  // namespace xrpl
