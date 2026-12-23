@@ -757,12 +757,12 @@ struct InboundLedger_test : public beast::unit_test::Suite
             // Runs on every way out of this block, so the read always goes on and the thread
             // always ends.
             ScopeExit const finish{[&] {
-                gate.release.count_down();
+                gate.release();
                 original.join();
             }};
 
             // The original acquisition is tracked, and its read waits at the gate.
-            if (!BEAST_EXPECT(waitFor([&gate] { return gate.entered.try_wait(); })))
+            if (!BEAST_EXPECT(gate.waitForRead()))
                 return;
             auto const tracked = inboundLedgers.find(header.hash);
             BEAST_EXPECT(tracked != nullptr);

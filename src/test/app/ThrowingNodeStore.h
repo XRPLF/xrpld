@@ -1,31 +1,22 @@
 #pragma once
 
-#include <test/jtx/envconfig.h>
-
 #include <xrpld/core/Config.h>
 
-#include <xrpl/basics/Blob.h>
-#include <xrpl/basics/base_uint.h>
-#include <xrpl/basics/contract.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/BasicConfig.h>
-#include <xrpl/config/Constants.h>
 #include <xrpl/nodestore/Backend.h>
 #include <xrpl/nodestore/Factory.h>
-#include <xrpl/nodestore/Manager.h>
-#include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/nodestore/Scheduler.h>
-#include <xrpl/nodestore/Types.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <format>
-#include <functional>
 #include <latch>
 #include <memory>
-#include <stdexcept>
+#include <mutex>
 #include <string>
-#include <utility>
 
 namespace xrpl::test {
 
@@ -33,7 +24,7 @@ namespace xrpl::test {
  * @brief A node store backend type whose reads throw on demand.
  *
  * The object registers itself with the node store manager for its lifetime. An Env configured
- * with config() keeps its nodes in a memory backend that no other object shares, and every read
+ * with makeConfig() keeps its nodes in a memory backend that no other object shares, and every read
  * of that backend throws while the object is armed, as a disk backend does on an I/O error.
  *
  * @note Declare the object before the Env that uses it, so that it outlives the Env.
@@ -49,28 +40,51 @@ public:
     /**
      * @brief A gate that holds one read until the test releases it.
      */
-    struct Gate
+    class Gate
     {
+    public:
         /**
-         * @brief Counted down by the read when it reaches the backend.
+         * @brief Signal that the read reached the backend, and wait for the release.
          */
-        std::latch entered{1};
+        void
+        hold();
 
         /**
-         * @brief Counted down by the test to let the read go on.
+         * @brief Wait for the read to reach the backend.
+         *
+         * @return Whether the read arrived. The wait has a time limit, so that a read that never
+         * comes fails the test and does not hang it.
          */
-        std::latch release{1};
+        [[nodiscard]] bool
+        waitForRead();
+
+        /**
+         * @brief Let the read go on.
+         */
+        void
+        release()
+        {
+            released_.count_down();
+        }
+
+    private:
+        static constexpr std::chrono::seconds kHangGuard{10};
+
+        std::mutex mutex_;
+        std::condition_variable arrived_;
+        bool entered_ = false;
+        std::latch released_{1};
     };
 
-    ThrowingNodeStore()
-    {
-        node_store::Manager::instance().insert(*this);
-    }
+    /**
+     * @brief Register the backend type with the node store manager.
+     */
+    ThrowingNodeStore();
 
-    ~ThrowingNodeStore() override
-    {
-        node_store::Manager::instance().erase(*this);
-    }
+    /**
+     * @brief Remove the backend type from the node store manager.
+     */
+    ~ThrowingNodeStore() override;
 
     ThrowingNodeStore(ThrowingNodeStore const&) = delete;
     ThrowingNodeStore&
@@ -103,49 +117,21 @@ public:
         Section const& parameters,
         std::size_t burstSize,
         node_store::Scheduler& scheduler,
-        beast::Journal journal) override
-    {
-        auto* const memory = node_store::Manager::instance().find("memory");
-        if (memory == nullptr)
-            Throw<std::logic_error>("ThrowingNodeStore: no memory backend");
-        return std::make_unique<Backend>(
-            *this, memory->createInstance(keyBytes, parameters, burstSize, scheduler, journal));
-    }
-
-    /**
-     * @brief Make an Env configuration keep its nodes in a backend of this type.
-     *
-     * The memory backend keeps one table for each path for the life of the process. The path is
-     * unique for this object, so the Env starts with an empty table.
-     *
-     * The node database keeps a cache in front of the backend. A test that must read an object
-     * it stored earlier from the backend needs the cache age at zero, so that a sweep of the node
-     * database drops every cached object that nothing else holds. This function sets it, and
-     * the backend stores a copy of each object for the same reason. A test that arms the object
-     * before it stores anything does not depend on either.
-     *
-     * @param cfg The configuration to change.
-     * @return The changed configuration.
-     */
-    [[nodiscard]] std::unique_ptr<Config>
-    config(std::unique_ptr<Config> cfg) const
-    {
-        cfg->overwrite(Sections::kNodeDatabase, Keys::kType, getName());
-        cfg->overwrite(Sections::kNodeDatabase, Keys::kPath, path_);
-        cfg->overwrite(Sections::kNodeDatabase, Keys::kCacheAge, "0");
-        return cfg;
-    }
+        beast::Journal journal) override;
 
     /**
      * @brief Make the configuration of an Env that keeps its nodes in a backend of this type.
      *
-     * @return The default Env configuration, changed by config().
+     * The memory backend keeps one table for each path for the life of the process. The path is
+     * unique for this object, so the Env starts with an empty table.
+     *
+     * The cache age of the node database is zero, so that a sweep drops every cached object that
+     * nothing else holds, and a later read of that object reaches the backend.
+     *
+     * @return The default Env configuration with the node database changed.
      */
     [[nodiscard]] std::unique_ptr<Config>
-    makeConfig() const
-    {
-        return config(jtx::envconfig());
-    }
+    makeConfig() const;
 
     /**
      * @brief Set whether the reads throw.
@@ -170,7 +156,7 @@ public:
     }
 
     /**
-     * @brief Make the next read signal a gate, wait for its release, and then throw.
+     * @brief Make the next read wait at a gate for its release, and then throw.
      *
      * This does not depend on the armed state, and it applies to one read only.
      *
@@ -198,128 +184,7 @@ private:
      * @brief A backend that forwards to another backend, except that a read throws while the
      * factory is armed, or after a gate held it.
      */
-    class Backend final : public node_store::Backend
-    {
-    public:
-        /**
-         * @brief Construct the backend.
-         *
-         * @param factory The factory that holds the armed state.
-         * @param inner The backend that holds the nodes.
-         */
-        Backend(ThrowingNodeStore& factory, std::unique_ptr<node_store::Backend> inner)
-            : factory_(factory), inner_(std::move(inner))
-        {
-        }
-
-        std::string
-        getName() override
-        {
-            return inner_->getName();
-        }
-
-        void
-        open(bool createIfMissing) override
-        {
-            inner_->open(createIfMissing);
-        }
-
-        bool
-        isOpen() override
-        {
-            return inner_->isOpen();
-        }
-
-        void
-        close() override
-        {
-            inner_->close();
-        }
-
-        node_store::Status
-        fetch(UInt256 const& hash, std::shared_ptr<NodeObject>* pObject) override
-        {
-            if (auto* const gate = factory_.gate_.exchange(nullptr))
-            {
-                gate->entered.count_down();
-                gate->release.wait();
-                ++factory_.thrown_;
-                Throw<std::runtime_error>(kReadError);
-            }
-
-            auto const failure = factory_.failure_.load();
-            if (failure != Failure::None)
-            {
-                ++factory_.thrown_;
-                if (failure == Failure::Other)
-                {
-                    // The type is not a std::exception on purpose, to reach a catch-all handler.
-                    // NOLINTNEXTLINE(bugprone-std-exception-baseclass)
-                    throw NotAnException{};
-                }
-                Throw<std::runtime_error>(kReadError);
-            }
-            return inner_->fetch(hash, pObject);
-        }
-
-        void
-        store(std::shared_ptr<NodeObject> const& object) override
-        {
-            // The memory backend keeps the pointer it is given. A copy is stored, so that the
-            // cache of the node database is the only owner of its object and a sweep can drop it.
-            inner_->store(
-                NodeObject::createObject(
-                    object->getType(), Blob{object->getData()}, object->getHash()));
-        }
-
-        void
-        storeBatch(node_store::Batch const& batch) override
-        {
-            for (auto const& object : batch)
-                store(object);
-        }
-
-        void
-        sync() override
-        {
-            inner_->sync();
-        }
-
-        void
-        forEach(std::function<void(std::shared_ptr<NodeObject>)> f) override
-        {
-            inner_->forEach(std::move(f));
-        }
-
-        int
-        getWriteLoad() override
-        {
-            return inner_->getWriteLoad();
-        }
-
-        void
-        setDeletePath() override
-        {
-            inner_->setDeletePath();
-        }
-
-        [[nodiscard]] int
-        fdRequired() const override
-        {
-            return inner_->fdRequired();
-        }
-
-    private:
-        ThrowingNodeStore& factory_;
-        std::unique_ptr<node_store::Backend> inner_;
-    };
-
-    /**
-     * @brief A type that a read throws and that does not derive from std::exception.
-     */
-    struct NotAnException
-    {
-    };
+    class Backend;
 
     enum class Failure { None, StdException, Other };
 

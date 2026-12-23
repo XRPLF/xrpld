@@ -26,11 +26,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <exception>
-#include <format>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <string>
+#include <string_view>
 #include <thread>
 
 namespace xrpl {
@@ -178,8 +177,8 @@ public:
                 stop its current activities if any cleaning is taking place.
         */
 
-        // The request is parsed into locals. A value of the wrong type makes the parse throw, and
-        // such a request must not change the state that the thread and the status read.
+        // A value of the wrong type makes the parse throw, so the request is parsed in full before
+        // it changes the state that the thread and the status read.
 
         // Quick way to fix a single ledger
         if (params.isMember(jss::ledger))
@@ -215,9 +214,8 @@ public:
         fixTxns_ = fixTxns;
         failures_ = 0;
 
-        // A range wakes the thread. The thread clears the range only under this mutex, when a
-        // pass ends or is abandoned, so a request made between two passes is not lost. A request
-        // made during a pass replaces the range of that pass, and is dropped if that pass throws.
+        // A request made during a pass replaces the range of that pass, and is dropped if that
+        // pass throws.
         wakeup_.notify_one();
     }
 
@@ -230,17 +228,25 @@ private:
     /**
      * @brief Run the body of the cleaner thread.
      *
-     * Parks until a range is set (by clean()) or stop() is called, then runs one cleaning pass.
-     * The range is the only record of a request. A pass clears it under the mutex when it ends,
-     * and the thread tests it under the same mutex before it parks, so a request that arrives
-     * between two passes is not lost. A pass that throws is logged and abandoned, and the thread
-     * parks again, so no exception leaves this thread.
+     * Parks until clean() sets a range or stop() is called, then runs one pass. The range is the
+     * only record of a request. It is set, tested and cleared under the mutex, so a request that
+     * arrives between two passes is not lost. No exception leaves the thread: a pass that throws
+     * is abandoned. Each pass writes one log line when it ends, after the status changed.
      */
     void
     run()
     {
         beast::setCurrentThreadName("LedgerCleaner");
         JLOG(j_.debug()) << "Started";
+
+        auto const abandonPass = [this](std::string_view exception) {
+            {
+                // Nothing is running anymore, so the status must not report a range.
+                std::scoped_lock const lock(mutex_);
+                minRange_ = maxRange_ = 0;
+            }
+            JLOG(j_.error()) << "Ledger cleaner pass stopped by exception: " << exception;
+        };
 
         while (true)
         {
@@ -251,27 +257,18 @@ private:
                     break;
             }
 
-            // The thread's only exception boundary. The loop above then parks the thread.
-            auto const abandon = [this](std::string const& reason) {
-                JLOG(j_.error()) << "Ledger cleaner pass stopped by " << reason;
-
-                // Nothing is running anymore, so the status must not report a range.
-                std::scoped_lock const lock(mutex_);
-                minRange_ = maxRange_ = 0;
-            };
             try
             {
                 doLedgerCleaner();
+                JLOG(j_.info()) << "Ledger cleaner pass ended";
             }
             catch (std::exception const& e)
             {
-                abandon(std::format("exception: {}", e.what()));
+                abandonPass(e.what());
             }
             catch (...)
             {
-                // An exception that is not a std::exception has no message, but it must not leave
-                // the thread either.
-                abandon("an unknown exception");
+                abandonPass("unknown type");
             }
         }
     }
