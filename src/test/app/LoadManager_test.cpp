@@ -16,6 +16,7 @@
 #include <xrpl/server/LoadFeeTrack.h>
 
 #include <chrono>
+#include <format>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -31,6 +32,20 @@ class LoadManager_test : public beast::unit_test::Suite
     // With four samples or fewer, that is one sample for each second, so the overload continues
     // for one second for each sample.
     static constexpr int kOverloadSamples = 4;
+
+    /**
+     * Makes a configuration in which the load manager updates the local load fee.
+     *
+     * @return The configuration.
+     */
+    static std::unique_ptr<Config>
+    makeFeeUpdatesConfig()
+    {
+        return jtx::envconfig([](std::unique_ptr<Config> cfg) {
+            cfg->localLoadFeeUpdatesEnabled = true;
+            return cfg;
+        });
+    }
 
     /**
      * A load manager that only the test ticks, with a job queue and a fee track of its own.
@@ -114,13 +129,11 @@ class LoadManager_test : public beast::unit_test::Suite
 
         using namespace jtx;
         using namespace std::chrono_literals;
-        Env env{*this, envconfig([](std::unique_ptr<Config> cfg) {
-                    cfg->localLoadFeeUpdatesEnabled = true;
-                    return cfg;
-                })};
+        Env env{*this, makeFeeUpdatesConfig()};
         ManualLoadManager parts{env};
         auto const& feeTrack = parts.feeTrack;
-        BEAST_EXPECT(!feeTrack.isLoadedLocal());
+        if (!BEAST_EXPECT(!feeTrack.isLoadedLocal()))
+            return;
 
         // The fee track ignores the first raise in a row, so the second tick raises the fee.
         parts.overload();
@@ -146,19 +159,19 @@ class LoadManager_test : public beast::unit_test::Suite
 
         using namespace jtx;
         using namespace std::chrono_literals;
-        Env env{*this, envconfig([](std::unique_ptr<Config> cfg) {
-                    cfg->localLoadFeeUpdatesEnabled = true;
-                    return cfg;
-                })};
+        Env env{*this, makeFeeUpdatesConfig()};
         ManualLoadManager parts{env};
         auto& feeTrack = parts.feeTrack;
-        BEAST_EXPECT(!parts.jobQueue.isOverloaded());
+        if (!BEAST_EXPECT(!parts.jobQueue.isOverloaded()))
+            return;
 
-        // Raise the fee far enough that one tick cannot make it normal again.
-        for (auto i = 0uz; i < 3uz; ++i)
+        // Enough raises that one tick cannot make the fee normal again.
+        static constexpr auto kRaises = 3uz;
+        for (auto i = 0uz; i < kRaises; ++i)
             feeTrack.raiseLocalFee();
         auto const raisedFee = feeTrack.getLocalFee();
-        BEAST_EXPECT(raisedFee > LoadFeeTrack::getLoadBase());
+        if (!BEAST_EXPECT(raisedFee > LoadFeeTrack::getLoadBase()))
+            return;
 
         // Each tick lowers the fee, until it is normal. The load sample of the job that reports
         // the first change decays before the second tick, so that job cannot overload the queue.
@@ -177,15 +190,18 @@ class LoadManager_test : public beast::unit_test::Suite
 
         using namespace jtx;
         Env env{*this};
-        BEAST_EXPECT(!env.app().config().localLoadFeeUpdatesEnabled);
+        if (!BEAST_EXPECT(!env.app().config().localLoadFeeUpdatesEnabled))
+            return;
         ManualLoadManager parts{env};
         auto& feeTrack = parts.feeTrack;
-        BEAST_EXPECT(!parts.jobQueue.isOverloaded());
+        if (!BEAST_EXPECT(!parts.jobQueue.isOverloaded()))
+            return;
 
         feeTrack.raiseLocalFee();
         feeTrack.raiseLocalFee();
         auto const raisedFee = feeTrack.getLocalFee();
-        BEAST_EXPECT(raisedFee > LoadFeeTrack::getLoadBase());
+        if (!BEAST_EXPECT(raisedFee > LoadFeeTrack::getLoadBase()))
+            return;
 
         // A tick does not lower the raised fee while the job queue is not overloaded.
         parts.manager->tick();
@@ -193,7 +209,8 @@ class LoadManager_test : public beast::unit_test::Suite
 
         // A tick does not raise the fee more while the job queue is overloaded.
         parts.overload();
-        BEAST_EXPECT(parts.jobQueue.isOverloaded());
+        if (!BEAST_EXPECT(parts.jobQueue.isOverloaded()))
+            return;
         parts.manager->tick();
         BEAST_EXPECT(feeTrack.getLocalFee() == raisedFee);
     }
@@ -225,9 +242,18 @@ class LoadManager_test : public beast::unit_test::Suite
                 ++count;
             return count;
         };
-        auto const hasReport = [&](std::string const& text) {
-            return sink.messages().str().contains(text);
+        auto const hasReport = [&](std::chrono::seconds stalled) {
+            return sink.messages().str().contains(
+                std::format("Server stalled for {} seconds.", stalled.count()));
         };
+        auto const hasJobQueueState = [&] { return sink.messages().str().contains("JobQueue: "); };
+
+        // From this stall time on, a report always has the state of the job queue. It has the
+        // value of the limit that LoadManager::tick() keeps to itself.
+        static constexpr auto kLongStall = 90s;
+
+        // The longest stall that the detector does not report.
+        static constexpr auto kShortStall = LoadManager::kStallReportInterval - 1s;
 
         // The detector does not report a stall before it is armed.
         clock.advance(LoadManager::kStallReportInterval);
@@ -236,13 +262,13 @@ class LoadManager_test : public beast::unit_test::Suite
 
         // The first report comes when the stall reaches the report interval.
         manager->activateStallDetector();
-        clock.advance(LoadManager::kStallReportInterval - 1s);
+        clock.advance(kShortStall);
         manager->tick();
         BEAST_EXPECT(reportCount() == 0);
         clock.advance(1s);
         manager->tick();
         BEAST_EXPECT(reportCount() == 1);
-        BEAST_EXPECT(hasReport("Server stalled for 10 seconds."));
+        BEAST_EXPECT(hasReport(LoadManager::kStallReportInterval));
 
         // The next report comes at the next multiple of the report interval.
         clock.advance(1s);
@@ -251,20 +277,20 @@ class LoadManager_test : public beast::unit_test::Suite
         clock.advance(LoadManager::kStallReportInterval - 1s);
         manager->tick();
         BEAST_EXPECT(reportCount() == 2);
-        BEAST_EXPECT(hasReport("Server stalled for 20 seconds."));
+        BEAST_EXPECT(hasReport(2 * LoadManager::kStallReportInterval));
 
         // A heartbeat ends the stall.
         manager->heartbeat();
-        clock.advance(LoadManager::kStallReportInterval - 1s);
+        clock.advance(kShortStall);
         manager->tick();
         BEAST_EXPECT(reportCount() == 2);
 
         // A long stall also reports the state of the job queue.
-        clock.advance(81s);
+        clock.advance(kLongStall - kShortStall);
         manager->tick();
         BEAST_EXPECT(reportCount() == 3);
-        BEAST_EXPECT(hasReport("Server stalled for 90 seconds."));
-        BEAST_EXPECT(hasReport("JobQueue: "));
+        BEAST_EXPECT(hasReport(kLongStall));
+        BEAST_EXPECT(hasJobQueueState());
     }
 
 public:
