@@ -309,6 +309,26 @@ parseSingleSection(IniFileSections& secSource, std::string const& strSection, be
     return parseSectionValue<T>(strSection, strValue);
 }
 
+/**
+ * Read a single-value section and parse its value into a variable.
+ *
+ * @tparam T The type of the variable, and the type to parse the value as.
+ * @param secSource The parsed config file.
+ * @param strSection The section to read.
+ * @param out The variable to set. It keeps its value if the section does not
+ *        hold exactly one line.
+ * @param j Journal for the warning when the section is present but empty.
+ * @throws std::runtime_error if its line does not parse as T. Propagates the
+ *         error that getSingleSection throws for a repeated section.
+ */
+template <class T>
+void
+parseInto(IniFileSections& secSource, std::string const& strSection, T& out, beast::Journal j)
+{
+    if (auto const value = parseSingleSection<T>(secSource, strSection, j))
+        out = *value;
+}
+
 }  // namespace
 
 //------------------------------------------------------------------------------
@@ -628,8 +648,7 @@ Config::loadFromString(std::string const& fileContents)
         }
     }
 
-    if (auto const value = parseSingleSection<bool>(secConfig, Sections::kPeerPrivate, j_))
-        peerPrivate = *value;
+    parseInto(secConfig, Sections::kPeerPrivate, peerPrivate, j_);
 
     if (auto const value = parseSingleSection<std::size_t>(secConfig, Sections::kPeersMax, j_))
     {
@@ -707,14 +726,12 @@ Config::loadFromString(std::string const& fileContents)
         }
     }
 
-    if (auto const value = parseSingleSection<bool>(secConfig, Sections::kSigningSupport, j_))
-        signingEnabled_ = *value;
+    parseInto(secConfig, Sections::kSigningSupport, signingEnabled_, j_);
 
     if (auto const s = getIniFileSection(secConfig, Sections::kDisabledPublicRpcs))
         disabledPublicRpcs_.insert_range(*s);
 
-    if (auto const value = parseSingleSection<bool>(secConfig, Sections::kElbSupport, j_))
-        elbSupport = *value;
+    parseInto(secConfig, Sections::kElbSupport, elbSupport, j_);
 
     if (getSingleSection(secConfig, Sections::kLocalLoadFeeUpdates, strTemp, j_) &&
         !beast::lexicalCastChecked(localLoadFeeUpdatesEnabled, strTemp))
@@ -726,8 +743,7 @@ Config::loadFromString(std::string const& fileContents)
     getSingleSection(secConfig, Sections::kSslVerifyFile, sslVerifyFile, j_);
     getSingleSection(secConfig, Sections::kSslVerifyDir, sslVerifyDir, j_);
 
-    if (auto const value = parseSingleSection<bool>(secConfig, Sections::kSslVerify, j_))
-        sslVerify = *value;
+    parseInto(secConfig, Sections::kSslVerify, sslVerify, j_);
 
     if (getSingleSection(secConfig, Sections::kRelayValidations, strTemp, j_))
     {
@@ -779,8 +795,7 @@ Config::loadFromString(std::string const& fileContents)
             Sections::kValidatorToken));
     }
 
-    if (auto const value = parseSingleSection<std::size_t>(secConfig, Sections::kNetworkQuorum, j_))
-        networkQuorum = *value;
+    parseInto(secConfig, Sections::kNetworkQuorum, networkQuorum, j_);
 
     if (getSingleSection(secConfig, Sections::kMaxSubscriptionsPerConnection, strTemp, j_))
     {
@@ -842,14 +857,10 @@ Config::loadFromString(std::string const& fileContents)
     if (exists(Sections::kValidationSeed) || exists(Sections::kValidatorToken))
         pathSearchMax = 0;
 
-    if (auto const value = parseSingleSection<int>(secConfig, Sections::kPathSearchOld, j_))
-        pathSearchOld = *value;
-    if (auto const value = parseSingleSection<int>(secConfig, Sections::kPathSearch, j_))
-        pathSearch = *value;
-    if (auto const value = parseSingleSection<int>(secConfig, Sections::kPathSearchFast, j_))
-        pathSearchFast = *value;
-    if (auto const value = parseSingleSection<int>(secConfig, Sections::kPathSearchMax, j_))
-        pathSearchMax = *value;
+    parseInto(secConfig, Sections::kPathSearchOld, pathSearchOld, j_);
+    parseInto(secConfig, Sections::kPathSearch, pathSearch, j_);
+    parseInto(secConfig, Sections::kPathSearchFast, pathSearchFast, j_);
+    parseInto(secConfig, Sections::kPathSearchMax, pathSearchMax, j_);
 
     if (getSingleSection(secConfig, Sections::kDebugLogfile, strTemp, j_))
         debugLogfile_ = strTemp;
@@ -898,11 +909,9 @@ Config::loadFromString(std::string const& fileContents)
         }
     }
 
-    if (auto const value = parseSingleSection<bool>(secConfig, Sections::kCompression, j_))
-        compression = *value;
+    parseInto(secConfig, Sections::kCompression, compression, j_);
 
-    if (auto const value = parseSingleSection<bool>(secConfig, Sections::kLedgerReplay, j_))
-        ledgerReplay = *value;
+    parseInto(secConfig, Sections::kLedgerReplay, ledgerReplay, j_);
 
     if (exists(Sections::kLedgerBuild))
     {
@@ -1146,8 +1155,7 @@ Config::loadFromString(std::string const& fileContents)
         }
     }
 
-    if (auto const value = parseSingleSection<bool>(secConfig, Sections::kBetaRpcApi, j_))
-        betaRpcApi = *value;
+    parseInto(secConfig, Sections::kBetaRpcApi, betaRpcApi, j_);
 
     // Standalone mode does not load the trusted validator configuration.
     if (!runStandalone_)
