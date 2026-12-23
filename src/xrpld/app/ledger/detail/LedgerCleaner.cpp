@@ -145,77 +145,80 @@ public:
         LedgerIndex minRange = 0;
         LedgerIndex maxRange = 0;
         app_.getLedgerMaster().getFullValidatedRange(minRange, maxRange);
+        bool checkNodes = false;
+        bool fixTxns = false;
 
+        /*
+        JSON Parameters:
+
+            All parameters are optional. By default the cleaner cleans
+            things it thinks are necessary. This behavior can be modified
+            using the following options supplied via JSON RPC:
+
+            "ledger"
+                A single unsigned integer representing an individual
+                ledger to clean.
+
+            "min_ledger", "max_ledger"
+                Unsigned integers representing the starting and ending
+                ledger numbers to clean. If unspecified, clean all ledgers.
+
+            "full"
+                A boolean. When true, means clean everything possible.
+
+            "fix_txns"
+                A boolean value indicating whether or not to fix the
+                transactions in the database as well.
+
+            "check_nodes"
+                A boolean, when set to true means check the nodes.
+
+            "stop"
+                A boolean, when true informs the cleaner to gracefully
+                stop its current activities if any cleaning is taking place.
+        */
+
+        // The request is parsed into locals. A value of the wrong type makes the parse throw, and
+        // such a request must not change the state that the thread and the status read.
+
+        // Quick way to fix a single ledger
+        if (params.isMember(jss::ledger))
         {
-            std::scoped_lock const lock(mutex_);
-
-            maxRange_ = maxRange;
-            minRange_ = minRange;
-            checkNodes_ = false;
-            fixTxns_ = false;
-            failures_ = 0;
-
-            /*
-            JSON Parameters:
-
-                All parameters are optional. By default the cleaner cleans
-                things it thinks are necessary. This behavior can be modified
-                using the following options supplied via JSON RPC:
-
-                "ledger"
-                    A single unsigned integer representing an individual
-                    ledger to clean.
-
-                "min_ledger", "max_ledger"
-                    Unsigned integers representing the starting and ending
-                    ledger numbers to clean. If unspecified, clean all ledgers.
-
-                "full"
-                    A boolean. When true, means clean everything possible.
-
-                "fix_txns"
-                    A boolean value indicating whether or not to fix the
-                    transactions in the database as well.
-
-                "check_nodes"
-                    A boolean, when set to true means check the nodes.
-
-                "stop"
-                    A boolean, when true informs the cleaner to gracefully
-                    stop its current activities if any cleaning is taking place.
-            */
-
-            // Quick way to fix a single ledger
-            if (params.isMember(jss::ledger))
-            {
-                maxRange_ = params[jss::ledger].asUInt();
-                minRange_ = params[jss::ledger].asUInt();
-                fixTxns_ = true;
-                checkNodes_ = true;
-            }
-
-            if (params.isMember(jss::max_ledger))
-                maxRange_ = params[jss::max_ledger].asUInt();
-
-            if (params.isMember(jss::min_ledger))
-                minRange_ = params[jss::min_ledger].asUInt();
-
-            if (params.isMember(jss::full))
-                fixTxns_ = checkNodes_ = params[jss::full].asBool();
-
-            if (params.isMember(jss::fix_txns))
-                fixTxns_ = params[jss::fix_txns].asBool();
-
-            if (params.isMember(jss::check_nodes))
-                checkNodes_ = params[jss::check_nodes].asBool();
-
-            if (params.isMember(jss::stop) && params[jss::stop].asBool())
-                minRange_ = maxRange_ = 0;
-
-            // A range wakes the thread. The thread clears the range only under this mutex, when it
-            // ends a pass, so a request made at any other time is never lost.
-            wakeup_.notify_one();
+            maxRange = params[jss::ledger].asUInt();
+            minRange = maxRange;
+            fixTxns = true;
+            checkNodes = true;
         }
+
+        if (params.isMember(jss::max_ledger))
+            maxRange = params[jss::max_ledger].asUInt();
+
+        if (params.isMember(jss::min_ledger))
+            minRange = params[jss::min_ledger].asUInt();
+
+        if (params.isMember(jss::full))
+            fixTxns = checkNodes = params[jss::full].asBool();
+
+        if (params.isMember(jss::fix_txns))
+            fixTxns = params[jss::fix_txns].asBool();
+
+        if (params.isMember(jss::check_nodes))
+            checkNodes = params[jss::check_nodes].asBool();
+
+        if (params.isMember(jss::stop) && params[jss::stop].asBool())
+            minRange = maxRange = 0;
+
+        std::scoped_lock const lock(mutex_);
+        minRange_ = minRange;
+        maxRange_ = maxRange;
+        checkNodes_ = checkNodes;
+        fixTxns_ = fixTxns;
+        failures_ = 0;
+
+        // A range wakes the thread. The thread clears the range only under this mutex, when a
+        // pass ends or is abandoned, so a request made between two passes is not lost. A request
+        // made during a pass replaces the range of that pass, and is dropped if that pass throws.
+        wakeup_.notify_one();
     }
 
     //--------------------------------------------------------------------------

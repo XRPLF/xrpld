@@ -8,6 +8,7 @@
 
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
+#include <xrpl/basics/scope.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/nodestore/NodeObject.h>
@@ -24,6 +25,7 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -701,6 +703,9 @@ struct InboundLedger_test : public beast::unit_test::Suite
         // The read error says nothing about the ledger, so the hash is neither tracked nor
         // remembered as a failure.
         BEAST_EXPECT(inboundLedgers.find(header.hash) == nullptr);
+
+        // A failure is recorded by a job, so the list is read after every queued job has run.
+        env.app().getJobQueue().rendezvous();
         BEAST_EXPECT(!inboundLedgers.isFailure(header.hash));
 
         // The whole ledger is in the store, so an acquire that can read it finishes on the spot.
@@ -711,6 +716,70 @@ struct InboundLedger_test : public beast::unit_test::Suite
         BEAST_EXPECT(acquired != nullptr);
         if (acquired)
             BEAST_EXPECT(acquired->header().hash == header.hash);
+    }
+
+    void
+    testThrowingReadKeepsReplacement()
+    {
+        testcase("An acquire whose local read throws keeps a replacement");
+
+        // Declared before the Env, which reads through both until the Env is gone.
+        ThrowingNodeStore store;
+        ThrowingNodeStore::Gate gate;
+        jtx::Env env{*this, store.makeConfig()};
+
+        auto const chain = DeepChain::toLeaf(2, nextSeed());
+        auto const header = makeHeader(chain);
+        auto& inboundLedgers = env.app().getInboundLedgers();
+
+        // The whole ledger is in the store, so the replacement below completes on the spot and
+        // leaves no timer. The node database cached what was stored. Emptied, so that the first
+        // read reaches the backend.
+        storeHeader(env, header);
+        storeStateNodes(env, header, chain, chain.deepestDepth);
+        env.app().getNodeStore().sweep();
+
+        store.holdNextRead(gate);
+        bool threw = false;
+        std::shared_ptr<InboundLedger> replacement;
+        {
+            std::thread original{[&] {
+                try
+                {
+                    inboundLedgers.acquire(header.hash, header.seq, InboundLedger::Reason::GENERIC);
+                }
+                catch (std::runtime_error const&)
+                {
+                    threw = true;
+                }
+            }};
+            // Runs on every way out of this block, so the read always goes on and the thread
+            // always ends.
+            ScopeExit const finish{[&] {
+                gate.release.count_down();
+                original.join();
+            }};
+
+            // The original acquisition is tracked, and its read waits at the gate.
+            if (!BEAST_EXPECT(waitFor([&gate] { return gate.entered.try_wait(); })))
+                return;
+            auto const tracked = inboundLedgers.find(header.hash);
+            BEAST_EXPECT(tracked != nullptr);
+
+            // The collection forgets the original, so the next acquire makes a replacement.
+            inboundLedgers.clearFailures();
+            BEAST_EXPECT(
+                inboundLedgers.acquire(header.hash, header.seq, InboundLedger::Reason::GENERIC) !=
+                nullptr);
+            replacement = inboundLedgers.find(header.hash);
+            BEAST_EXPECT(replacement != nullptr);
+            BEAST_EXPECT(replacement != tracked);
+        }
+
+        // The read of the original threw, and that acquisition did not remove the replacement.
+        BEAST_EXPECT(threw);
+        BEAST_EXPECT(store.thrown() == 1);
+        BEAST_EXPECT(inboundLedgers.find(header.hash) == replacement);
     }
 
     void
@@ -732,6 +801,7 @@ struct InboundLedger_test : public beast::unit_test::Suite
 
         // Has an Env of its own, because the node store of that Env must be able to throw.
         testThrowingReadIsNotKept();
+        testThrowingReadKeepsReplacement();
     }
 
 private:
