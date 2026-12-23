@@ -409,6 +409,8 @@ struct ThrowingCopyHash
 {
     CopySwitch* copies;
 
+    ~ThrowingCopyHash() = default;
+
     /**
      * @param copies The switch of this hash function and of its copies.
      */
@@ -425,12 +427,11 @@ struct ThrowingCopyHash
             throw std::runtime_error("The copy of the hash function fails.");
     }
 
-    ThrowingCopyHash(ThrowingCopyHash&&) noexcept = default;
     ThrowingCopyHash&
     operator=(ThrowingCopyHash const&) = default;
+    ThrowingCopyHash(ThrowingCopyHash&&) noexcept = default;
     ThrowingCopyHash&
     operator=(ThrowingCopyHash&&) noexcept = default;
-    ~ThrowingCopyHash() = default;
 
     /**
      * Hash a key.
