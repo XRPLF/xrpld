@@ -15,6 +15,7 @@
 #]===================================================================]
 
 include_guard(GLOBAL)
+include(CompilationEnv)
 include(Options)
 
 if(verify_headers)
@@ -50,8 +51,11 @@ function(xrpl_verify_headers target headers_dir)
     set(verify ${target}.verify)
     if(NOT TARGET ${verify})
         add_library(${verify} OBJECT EXCLUDE_FROM_ALL)
-        # A unity build could satisfy a missing include from a preceding header.
-        set_target_properties(${verify} PROPERTIES UNITY_BUILD OFF)
+        # A unity build or a PCH could satisfy a missing include.
+        set_target_properties(
+            ${verify}
+            PROPERTIES UNITY_BUILD OFF DISABLE_PRECOMPILE_HEADERS ON
+        )
         target_include_directories(
             ${verify}
             PRIVATE $<TARGET_PROPERTY:${target},INCLUDE_DIRECTORIES>
@@ -74,12 +78,17 @@ function(xrpl_verify_headers target headers_dir)
     # LANGUAGE CXX compiles a header as a translation unit instead of precompiling it.
     # On its own, a header legitimately has `#pragma once` in the main file
     # and entities nothing in the translation unit uses.
+    set(options)
+    if(NOT is_msvc)
+        set(options
+            -Wno-pragma-once-outside-header
+            -Wno-unused-const-variable
+            -Wno-unused-function
+        )
+    endif()
     set_source_files_properties(
         ${headers}
-        PROPERTIES
-            LANGUAGE CXX
-            COMPILE_OPTIONS
-                "-Wno-pragma-once-outside-header;-Wno-unused-const-variable;-Wno-unused-function"
+        PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "${options}"
     )
     target_sources(${verify} PRIVATE ${headers})
 endfunction()
