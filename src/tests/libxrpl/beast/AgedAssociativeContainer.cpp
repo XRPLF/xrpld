@@ -333,6 +333,16 @@ struct TrackingAllocator
 };
 
 /**
+ * What the constructor of a Fragile key does.
+ */
+enum class Construction : bool { Succeeds = false, Throws };
+
+/**
+ * The member function that constructs an element in place.
+ */
+enum class EmplaceForm : bool { Emplace = false, EmplaceHint };
+
+/**
  * A key with a constructor that throws on request.
  */
 struct Fragile
@@ -341,11 +351,11 @@ struct Fragile
 
     /**
      * @param id The value of the key.
-     * @param fail true to throw std::runtime_error.
+     * @param construction Construction::Throws to throw std::runtime_error.
      */
-    Fragile(int id, bool fail) : id(id)
+    Fragile(int id, Construction construction) : id(id)
     {
-        if (fail)
+        if (construction == Construction::Throws)
             throw std::runtime_error("Fragile");
     }
 
@@ -1180,18 +1190,18 @@ forEachInsertForm(Check const& check)
  * @tparam Cont The container type.
  * @param c The container.
  * @param id The value of the key.
- * @param fail true to make the constructor of the key throw.
- * @param hint true to use emplaceHint(), false to use emplace().
+ * @param construction What the constructor of the key does.
+ * @param form The member function to call.
  */
 template <class Cont>
 void
-emplaceFragile(Cont& c, int id, bool fail, bool hint)
+emplaceFragile(Cont& c, int id, Construction construction, EmplaceForm form)
 {
     if constexpr (Cont::IsMapType::value)
     {
-        auto const key = std::make_tuple(id, fail);
+        auto const key = std::make_tuple(id, construction);
         auto const mapped = std::make_tuple(0);
-        if (hint)
+        if (form == EmplaceForm::EmplaceHint)
         {
             c.emplaceHint(c.cend(), std::piecewise_construct, key, mapped);
         }
@@ -1202,13 +1212,13 @@ emplaceFragile(Cont& c, int id, bool fail, bool hint)
     }
     else
     {
-        if (hint)
+        if (form == EmplaceForm::EmplaceHint)
         {
-            c.emplaceHint(c.cend(), id, fail);
+            c.emplaceHint(c.cend(), id, construction);
         }
         else
         {
-            c.emplace(id, fail);
+            c.emplace(id, construction);
         }
     }
 }
@@ -2536,36 +2546,37 @@ TYPED_TEST(AgedAssociativeContainer, emplace_that_throws_changes_nothing)
     {
         Cont c(this->clock, Allocator(log, 1));
         ++this->clock;
-        emplaceFragile(c, 1, false, false);
+        emplaceFragile(c, 1, Construction::Succeeds, EmplaceForm::Emplace);
         ++this->clock;
-        emplaceFragile(c, 2, false, true);
+        emplaceFragile(c, 2, Construction::Succeeds, EmplaceForm::EmplaceHint);
         ASSERT_EQ(c.size(), 2u);
         auto const ages = agesOf(c);
         auto const blocks = log.live.size();
         ++this->clock;
 
-        for (bool const hint : {false, true})
+        for (auto const form : {EmplaceForm::Emplace, EmplaceForm::EmplaceHint})
         {
-            SCOPED_TRACE(hint ? "emplaceHint" : "emplace");
-            EXPECT_THROW(emplaceFragile(c, 3, true, hint), std::runtime_error);
+            SCOPED_TRACE(form == EmplaceForm::EmplaceHint ? "emplaceHint" : "emplace");
+            EXPECT_THROW(emplaceFragile(c, 3, Construction::Throws, form), std::runtime_error);
             EXPECT_EQ(log.live.size(), blocks);
             EXPECT_EQ(c.size(), 2u);
             EXPECT_EQ(agesOf(c), ages);
-            EXPECT_EQ(c.count(Fragile(1, false)), 1u);
-            EXPECT_EQ(c.count(Fragile(2, false)), 1u);
-            EXPECT_EQ(c.count(Fragile(3, false)), 0u);
+            EXPECT_EQ(c.count(Fragile(1, Construction::Succeeds)), 1u);
+            EXPECT_EQ(c.count(Fragile(2, Construction::Succeeds)), 1u);
+            EXPECT_EQ(c.count(Fragile(3, Construction::Succeeds)), 0u);
         }
 
-        emplaceFragile(c, 3, false, false);
+        emplaceFragile(c, 3, Construction::Succeeds, EmplaceForm::Emplace);
         ASSERT_EQ(c.size(), 3u);
-        EXPECT_EQ(c.count(Fragile(3, false)), 1u);
+        EXPECT_EQ(c.count(Fragile(3, Construction::Succeeds)), 1u);
         ASSERT_TRUE(c.chronological.rbegin() != c.chronological.rend());
-        EXPECT_EQ(keyOf(*c.chronological.rbegin()), Fragile(3, false));
+        EXPECT_EQ(keyOf(*c.chronological.rbegin()), Fragile(3, Construction::Succeeds));
 
         // A container with unique keys must free the element that it does not take.
-        emplaceFragile(c, 1, false, false);
-        emplaceFragile(c, 1, false, true);
-        EXPECT_EQ(c.count(Fragile(1, false)), TypeParam::IsMultiType::value ? 3u : 1u);
+        emplaceFragile(c, 1, Construction::Succeeds, EmplaceForm::Emplace);
+        emplaceFragile(c, 1, Construction::Succeeds, EmplaceForm::EmplaceHint);
+        EXPECT_EQ(
+            c.count(Fragile(1, Construction::Succeeds)), TypeParam::IsMultiType::value ? 3u : 1u);
     }
     EXPECT_TRUE(log.live.empty());
     EXPECT_EQ(log.mismatches, 0u);
