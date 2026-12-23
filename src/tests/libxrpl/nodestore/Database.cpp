@@ -6,6 +6,7 @@
 
 #include <xrpl/basics/ByteUtilities.h>
 #include <xrpl/basics/FileUtilities.h>
+#include <xrpl/basics/Mutex.hpp>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/scope.h>
 #include <xrpl/beast/utility/Journal.h>
@@ -24,10 +25,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <exception>
-#include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -208,27 +210,40 @@ TEST(NodeStoreDatabase, memory_earliest_seq)
 namespace {
 
 /**
- * Poll until the condition holds or the deadline passes. The read thread and
- * stop() both run off the test thread.
- *
- * @param condition What to wait for.
- * @param deadline The longest to wait.
- * @return Whether the condition held before the deadline.
+ * @brief A signal that one thread sets and that another thread waits for.
  */
-[[nodiscard]] bool
-waitFor(
-    std::function<bool()> const& condition,
-    std::chrono::steady_clock::duration deadline = std::chrono::seconds{5})
+class Signal
 {
-    auto const giveUp = std::chrono::steady_clock::now() + deadline;
-    while (std::chrono::steady_clock::now() < giveUp)
+public:
+    /**
+     * @brief Set the signal and wake each thread that waits for it.
+     */
+    void
+    set()
     {
-        if (condition())
-            return true;
-        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        *set_.lock() = true;
+        changed_.notify_all();
     }
-    return condition();
-}
+
+    /**
+     * @brief Wait for the signal.
+     *
+     * @return Whether the signal was set. The wait has a time limit, so that a signal that never
+     * comes fails the test and does not hang it.
+     */
+    [[nodiscard]] bool
+    wait()
+    {
+        auto lock = set_.lock<std::unique_lock>();
+        return changed_.wait_for(lock, kHangGuard, [&lock] { return *lock; });
+    }
+
+private:
+    static constexpr std::chrono::seconds kHangGuard{10};
+
+    Mutex<bool> set_;
+    std::condition_variable changed_;
+};
 
 }  // namespace
 
@@ -524,37 +539,39 @@ TEST(NodeStoreDatabase, stop_completes_every_read_once)
     Outcome queued;
     Outcome blocked;
     Outcome late;
-    std::atomic<bool> entered{false};
-    std::atomic<bool> released{false};
+    Signal entered;
+    Signal released;
+    Signal queuedDone;
 
     // ASSERT_TRUE below returns early. Release the parked callback and join the read thread
     // before the locals the callbacks capture go out of scope.
     ScopeExit const finish{[&] {
-        released = true;
+        released.set();
         db->stop();
     }};
 
     // The first read parks the read thread inside its callback until the test releases it.
     db->asyncFetch(UInt256{1}, 1, [&](std::shared_ptr<NodeObject> const& object) {
-        entered = true;
-        while (!released)
-            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        entered.set();
+        EXPECT_TRUE(released.wait());
         // The result is published before the count, so a reader that sees the count sees it.
         blocked.null = !object;
         ++blocked.calls;
     });
-    ASSERT_TRUE(waitFor([&] { return entered.load(); }));
+    ASSERT_TRUE(entered.wait());
 
     // With the thread parked, this read stays in the queue.
     db->asyncFetch(UInt256{2}, 1, [&](std::shared_ptr<NodeObject> const& object) {
         queued.null = !object;
         ++queued.calls;
+        queuedDone.set();
     });
 
     // stop() closes the queue and completes the queued read with no object, then waits for the
     // read thread, which is still parked. So it runs on its own thread.
     std::thread stopper{[&] { db->stop(); }};
-    EXPECT_TRUE(waitFor([&] { return queued.calls == 1; }));
+    EXPECT_TRUE(queuedDone.wait());
+    EXPECT_EQ(queued.calls, 1);
     EXPECT_TRUE(queued.null);
 
     // A read posted after the queue closed completes at once, on the caller's thread.
@@ -565,7 +582,7 @@ TEST(NodeStoreDatabase, stop_completes_every_read_once)
     EXPECT_EQ(late.calls, 1);
     EXPECT_TRUE(late.null);
 
-    released = true;
+    released.set();
     stopper.join();
 
     // The parked read completed on the read thread, and nothing ran twice.
