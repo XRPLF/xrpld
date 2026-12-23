@@ -1,5 +1,9 @@
 #pragma once
 
+#include <tests/libxrpl/helpers/PerfLogStub.h>
+#include <tests/libxrpl/helpers/TestNodeFamily.h>
+#include <tests/libxrpl/helpers/TestSink.h>
+
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
@@ -11,9 +15,6 @@
 #include <xrpl/server/LoadFeeTrack.h>
 
 #include <boost/asio/io_context.hpp>
-
-#include <helpers/TestSink.h>
-#include <shamap/common.h>
 
 #include <cstdint>
 #include <memory>
@@ -90,6 +91,7 @@ class TestServiceRegistry : public ServiceRegistry
         stopwatch(),
         logs_.journal("TaggedCache")};
     PendingSaves pendingSaves_;
+    PerfLogStub perfLog_;
     std::optional<UInt256> trapTxID_;
 
 public:
@@ -331,10 +333,15 @@ public:
         throw std::logic_error("TestServiceRegistry::getServerHandler() not implemented");
     }
 
+    /**
+     * Get the performance log, which ignores every call.
+     *
+     * @return The `PerfLogStub` that the registry owns.
+     */
     perf::PerfLog&
     getPerfLog() override
     {
-        throw std::logic_error("TestServiceRegistry::getPerfLog() not implemented");
+        return perfLog_;
     }
 
     // Configuration and state
