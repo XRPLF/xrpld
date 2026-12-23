@@ -107,7 +107,7 @@ initAnonymous(boost::asio::ssl::context& context)
         auto pkey = EVP_RSA_gen(kDefaultRsaKeyBits);
 
         if (pkey == nullptr)
-            logicError("EVP_RSA_gen failed");
+            logicError("EVP_RSA_gen failed");  // LCOV_EXCL_LINE
 
         return pkey;
     }();
