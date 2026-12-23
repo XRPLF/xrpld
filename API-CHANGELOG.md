@@ -33,6 +33,7 @@ This version is supported by all `xrpld` versions. For WebSocket and HTTP JSON-R
 - `get_aggregate_price`: An `oracles` entry whose `account` is an array or an object now returns an `invalidParams` error instead of an `internal` error. [#8626](https://github.com/XRPLF/xrpld/pull/8626)
 - `account_objects`: The `deletion_blockers_only` parameter includes `loan`, `loan_broker`, and `amm`. ([#8869](https://github.com/XRPLF/xrpld/pull/8869))
 - `book_changes`: The `open` and `close` rates of an order book now follow the order in which the ledger's transactions were applied, instead of transaction hash order. This affects both the `book_changes` method and the `book_changes` stream. ([#9020](https://github.com/XRPLF/xrpld/pull/9020))
+- `amm_info`: With API version 3, the `auction_slot.expiration` timestamp ends in `Z` instead of `+0000` (for example `2026-03-07T09:04:05Z`), like every other ISO 8601 timestamp in the API. API versions 1 and 2 still return `+0000`. ([#8668](https://github.com/XRPLF/xrpld/pull/8668))
 
 ## XRP Ledger server version 3.5.0
 

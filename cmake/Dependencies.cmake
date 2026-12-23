@@ -14,19 +14,8 @@ find_package(Threads REQUIRED)
 find_package(
     Boost
     REQUIRED
-    COMPONENTS
-        chrono
-        container
-        context
-        date_time
-        filesystem
-        json
-        process
-        program_options
-        regex
-        thread
+    COMPONENTS context filesystem process program_options regex thread
 )
-find_package(date REQUIRED)
 find_package(ed25519 REQUIRED)
 find_package(FastFloat REQUIRED)
 find_package(gRPC REQUIRED)
@@ -45,19 +34,13 @@ add_library(xrpl.dependencies INTERFACE)
 target_link_libraries(
     xrpl.dependencies
     INTERFACE
-        absl::random_random
         Boost::headers
-        Boost::chrono
-        Boost::container
         Boost::context
-        Boost::date_time
         Boost::filesystem
-        Boost::json
         Boost::process
         Boost::program_options
         Boost::regex
         Boost::thread
-        date::date
         ed25519::ed25519
         FastFloat::fast_float
         lz4::lz4
