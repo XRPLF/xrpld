@@ -45,11 +45,13 @@
 #include <xrpl/basics/MallocTrim.h>
 #include <xrpl/basics/ResolverAsio.h>
 #include <xrpl/basics/ToString.h>
+#include <xrpl/basics/UptimeClock.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
 #include <xrpl/basics/contract.h>
 #include <xrpl/basics/random.h>
 #include <xrpl/beast/asio/io_latency_probe.h>
+#include <xrpl/beast/clock/abstract_clock.h>
 #include <xrpl/beast/core/LexicalCast.h>
 #include <xrpl/beast/insight/Event.h>
 #include <xrpl/beast/utility/Journal.h>
@@ -360,7 +362,8 @@ public:
                   collectorManager_->group("jobq"),
                   logs_->journal("JobQueue"),
                   *logs_,
-                  *perfLog_))
+                  *perfLog_,
+                  beast::getAbstractClock<UptimeClock>()))
         , nodeStoreScheduler_(*jobQueue_)
         , shaMapStore_(makeSHAMapStore(*this, nodeStoreScheduler_, logs_->journal("SHAMapStore")))
         , tempNodeCache_(
@@ -457,7 +460,13 @@ public:
         , feeTrack_(std::make_unique<LoadFeeTrack>(logs_->journal("LoadManager")))
         , hashRouter_(std::make_unique<HashRouter>(setupHashRouter(*config_), stopwatch()))
         , validations_(ValidationParms(), stopwatch(), *this, logs_->journal("Validations"))
-        , loadManager_(makeLoadManager(*this, logs_->journal("LoadManager"), stopwatch()))
+        , loadManager_(makeLoadManager(
+              *jobQueue_,
+              *feeTrack_,
+              *networkOPs_,
+              *config_,
+              logs_->journal("LoadManager"),
+              stopwatch()))
         , txQ_(std::make_unique<TxQ>(setupTxQ(*config_), logs_->journal("TxQ")))
         , sweepTimer_(getIoContext())
         , entropyTimer_(getIoContext())

@@ -1,6 +1,5 @@
 #include <xrpld/app/main/LoadManager.h>
 
-#include <xrpld/app/main/Application.h>
 #include <xrpld/core/Config.h>
 
 #include <xrpl/basics/Log.h>
@@ -23,8 +22,19 @@
 
 namespace xrpl {
 
-LoadManager::LoadManager(Application& app, beast::Journal journal, Stopwatch const& clock)
-    : app_(app), journal_(journal), clock_(clock), armed_(false)
+LoadManager::LoadManager(
+    JobQueue& jobQueue,
+    LoadFeeTrack& feeTrack,
+    NetworkOPs& ops,
+    Config const& config,
+    beast::Journal journal,
+    Stopwatch const& clock)
+    : jobQueue_(jobQueue)
+    , feeTrack_(feeTrack)
+    , ops_(ops)
+    , config_(config)
+    , journal_(journal)
+    , clock_(clock)
 {
 }
 
@@ -46,17 +56,17 @@ LoadManager::~LoadManager()
 void
 LoadManager::activateStallDetector()
 {
-    std::scoped_lock const sl(mutex_);
-    armed_ = true;
-    lastHeartbeat_ = clock_.now();
+    auto const now = clock_.now();
+    auto state = state_.lock();
+    state->armed = true;
+    state->lastHeartbeat = now;
 }
 
 void
 LoadManager::heartbeat()
 {
     auto const heartbeat = clock_.now();
-    std::scoped_lock const sl(mutex_);
-    lastHeartbeat_ = heartbeat;
+    state_.lock()->lastHeartbeat = heartbeat;
 }
 
 //------------------------------------------------------------------------------
@@ -74,8 +84,8 @@ void
 LoadManager::stop()
 {
     {
-        std::scoped_lock const lock(mutex_);
-        stop_ = true;
+        auto state = state_.lock();
+        state->stop = true;
         // There is at most one thread waiting on this condition.
         cv_.notify_all();
     }
@@ -108,8 +118,8 @@ LoadManager::run()
             nextTick = now + kTickInterval;
 
         {
-            std::unique_lock sl(mutex_);
-            if (cv_.wait_until(sl, nextTick, [this] { return stop_; }))
+            auto state = state_.lock<std::unique_lock>();
+            if (cv_.wait_until(state, nextTick, [&state] { return state->stop; }))
                 break;
         }
 
@@ -120,19 +130,16 @@ LoadManager::run()
 void
 LoadManager::tick()
 {
-    // Copy out shared data under a lock.  Use copies outside lock.
-    std::unique_lock sl(mutex_);
-    auto const lastHeartbeat = lastHeartbeat_;
-    auto const armed = armed_;
-    sl.unlock();
+    // Copy the shared state under the lock, and use the copy outside it.
+    auto const state = *state_.lock();
 
     // Measure the amount of time we have been stalled, in seconds.
     using namespace std::chrono;
-    auto const timeSpentStalled = duration_cast<seconds>(clock_.now() - lastHeartbeat);
+    auto const timeSpentStalled = duration_cast<seconds>(clock_.now() - state.lastHeartbeat);
 
     static constexpr auto kStallLogicErrorTimeLimit = 600s;
 
-    if (armed && (timeSpentStalled >= kStallReportInterval))
+    if (state.armed && (timeSpentStalled >= kStallReportInterval))
     {
         // Report the stalled condition every kStallReportInterval.
         if ((timeSpentStalled % kStallReportInterval) == 0s)
@@ -142,16 +149,16 @@ LoadManager::tick()
                 JLOG(journal_.warn())
                     << "Server stalled for " << timeSpentStalled.count() << " seconds.";
 
-                if (app_.getJobQueue().isOverloaded())
+                if (jobQueue_.isOverloaded())
                 {
-                    JLOG(journal_.warn()) << "JobQueue: " << app_.getJobQueue().getJson(0);
+                    JLOG(journal_.warn()) << "JobQueue: " << jobQueue_.getJson(0);
                 }
             }
             else
             {
                 JLOG(journal_.fatal())
                     << "Server stalled for " << timeSpentStalled.count() << " seconds.";
-                JLOG(journal_.fatal()) << "JobQueue: " << app_.getJobQueue().getJson(0);
+                JLOG(journal_.fatal()) << "JobQueue: " << jobQueue_.getJson(0);
             }
         }
 
@@ -161,24 +168,23 @@ LoadManager::tick()
         {
             JLOG(journal_.fatal()) << "LogicError: Fatal server stall detected. Stalled time: "
                                    << timeSpentStalled.count() << "s";
-            JLOG(journal_.fatal()) << "JobQueue: " << app_.getJobQueue().getJson(0);
+            JLOG(journal_.fatal()) << "JobQueue: " << jobQueue_.getJson(0);
             logicError("Fatal server stall detected");
         }
     }
 
-    if (!app_.config().localLoadFeeUpdatesEnabled)
+    if (!config_.localLoadFeeUpdatesEnabled)
         return;
 
     bool change = false;
-    if (app_.getJobQueue().isOverloaded())
+    if (jobQueue_.isOverloaded())
     {
-        JLOG(journal_.info()) << "Raising local fee (JQ overload): "
-                              << app_.getJobQueue().getJson(0);
-        change = app_.getFeeTrack().raiseLocalFee();
+        JLOG(journal_.info()) << "Raising local fee (JQ overload): " << jobQueue_.getJson(0);
+        change = feeTrack_.raiseLocalFee();
     }
     else
     {
-        change = app_.getFeeTrack().lowerLocalFee();
+        change = feeTrack_.lowerLocalFee();
     }
 
     if (change)
@@ -189,17 +195,23 @@ LoadManager::tick()
         // Report from a job. A stall that holds the TxQ lock then cannot
         // block this thread or its stall checks. NetworkOPs outlives every
         // job. The queue refuses jobs only once it starts to stop.
-        app_.getJobQueue().addJob(
-            JtClientFeeChange, "ReportFee", [&ops = app_.getOPs()] { ops.reportFeeChange(); });
+        jobQueue_.addJob(JtClientFeeChange, "ReportFee", [&ops = ops_] { ops.reportFeeChange(); });
     }
 }
 
 //------------------------------------------------------------------------------
 
 std::unique_ptr<LoadManager>
-makeLoadManager(Application& app, beast::Journal journal, Stopwatch const& clock)
+makeLoadManager(
+    JobQueue& jobQueue,
+    LoadFeeTrack& feeTrack,
+    NetworkOPs& ops,
+    Config const& config,
+    beast::Journal journal,
+    Stopwatch const& clock)
 {
-    return std::unique_ptr<LoadManager>{new LoadManager{app, journal, clock}};
+    return std::unique_ptr<LoadManager>{
+        new LoadManager{jobQueue, feeTrack, ops, config, journal, clock}};
 }
 
 }  // namespace xrpl

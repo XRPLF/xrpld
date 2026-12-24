@@ -4,6 +4,8 @@
 #include <tests/libxrpl/helpers/TestServiceRegistry.h>
 
 #include <xrpl/basics/FileUtilities.h>
+#include <xrpl/basics/UptimeClock.h>
+#include <xrpl/beast/clock/manual_clock.h>
 #include <xrpl/beast/core/LexicalCast.h>
 #include <xrpl/beast/insight/NullCollector.h>
 #include <xrpl/beast/utility/Journal.h>
@@ -178,13 +180,16 @@ struct SociDbWal : ::testing::Test
     TempDir tempDir;
     std::filesystem::path const dbPath{tempDir.file("wal.db")};
     CaptureServiceRegistry registry;
+    // The time source of the load monitors of the queue, so that no test reads the real uptime.
+    beast::ManualClock<UptimeClock> uptime;
     // The queue has no threads, because the tests call `checkpoint()` directly.
     JobQueue jobQueue{
         0,
         beast::insight::NullCollector::make(),
         registry.getJournal("JobQueue"),
         registry.getLogs(),
-        registry.getPerfLog()};
+        registry.getPerfLog(),
+        uptime};
     std::shared_ptr<soci::session> session = std::make_shared<soci::session>();
 
     /**
