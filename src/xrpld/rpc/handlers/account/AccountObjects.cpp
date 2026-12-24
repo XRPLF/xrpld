@@ -52,9 +52,16 @@ getAccountObjects(
     std::optional<bool> const sponsoredFilter,
     json::Value& jvResult)
 {
-    // check if dirIndex is valid
-    if (!dirIndex.isZero() && !ledger.read({ltDIR_NODE, dirIndex}))
-        return false;
+    // Check that dirIndex names a directory page of this account's owner
+    // directory. Any other directory page, such as another account's owner
+    // directory, is rejected so the marker cannot return objects that do not
+    // belong to `account`.
+    if (!dirIndex.isZero())
+    {
+        auto const dir = ledger.read({ltDIR_NODE, dirIndex});
+        if (!dir || dir->getFieldH256(sfRootIndex) != keylet::ownerDir(account).key)
+            return false;
+    }
 
     auto const typeMatchesFilter = [](std::vector<LedgerEntryType> const& typeFilter,
                                       LedgerEntryType ledgerType) {
