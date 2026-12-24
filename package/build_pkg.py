@@ -20,10 +20,18 @@ from pathlib import Path
 # This script lives in the repository it packages.
 SRC_DIR = Path(__file__).resolve().parents[1]
 
-PRE_RELEASE = re.compile(r"^(b|rc)(0|[1-9][0-9]*)$")
+# A bN or rcN pre-release, with N from 1.
+PRE_RELEASE = re.compile(r"^(b|rc)[1-9][0-9]*$")
+
+# The release channels. The tag channels other than beta also exist with
+# PRIVATE_SUFFIX appended, under the same version rules.
+PUBLIC_CHANNELS = ("stable", "rc", "beta", "custom", "develop")
+PRIVATE_SUFFIX = "-private"
+PRIVATE_CHANNELS = tuple(c + PRIVATE_SUFFIX for c in ("stable", "rc", "custom"))
+CHANNELS = (*PUBLIC_CHANNELS, *PRIVATE_CHANNELS)
 
 # Channels a tag of any version is published to, rather than only bN/rcN.
-ANY_VERSION_CHANNELS = ("custom", "private")
+ANY_VERSION_CHANNELS = ("custom",)
 
 # The version of any untagged build, which is all the develop channel publishes.
 DEV_VERSION = "0.0.0-dev"
@@ -94,25 +102,38 @@ def package_version(reported: str, channel: str) -> str:
     - Release: unchanged (3.2.0 -> 3.2.0).
     - bN/rcN pre-release: '-' becomes '~', to sort before the release
       (3.2.0-b1 -> 3.2.0~b1).
-    - custom, private: any version, '-' inside the pre-release and build
-      metadata becomes '.' (3.4.0-custom-1 -> 3.4.0~custom.1).
+    - custom: any pre-release, '-' inside it becomes '.'
+      (3.4.0-custom-1 -> 3.4.0~custom.1).
     - develop, UNRELEASED: 0.0.0-dev without build metadata, so builds sort by
       package release, not commit hash (0.0.0-dev+abc1234 -> 0.0.0~dev).
       develop accepts nothing else.
+
+    Any other version with build metadata fails, as packages sort 3.2.0+abc
+    above 3.2.0.
+
+    A channel with PRIVATE_SUFFIX follows the rules of the channel it extends.
+
+    @param reported The version the binary reports, without sanitizer metadata.
+    @param channel The release channel the package is built for.
+    @return The version to write into the package.
     """
+    channel = channel.removesuffix(PRIVATE_SUFFIX)
     # Metadata first, as it may contain '-' too.
-    release, plus, metadata = reported.partition("+")
+    release, plus, _ = reported.partition("+")
     if release == DEV_VERSION and channel in DEV_VERSION_CHANNELS:
         return DEV_VERSION.replace("-", "~")
     assert channel != "develop", (
         f"unsupported version {reported!r}: "
         f"the develop channel only accepts {DEV_VERSION}."
     )
+    assert not plus, (
+        f"unsupported version {reported!r}: build metadata is not supported. "
+        "Use '-' instead of '+', as in 3.2.0-custom-1."
+    )
     base, _, pre_release = release.partition("-")
     if channel in ANY_VERSION_CHANNELS:
         pre_release = pre_release.replace("-", ".")
-        metadata = metadata.replace("-", ".")
-    version = (f"{base}~{pre_release}" if pre_release else base) + plus + metadata
+    version = f"{base}~{pre_release}" if pre_release else base
 
     # BuildInfo already SemVer-validates the version. Packaging adds one narrower
     # constraint: after normalisation the version must not contain '-', because
@@ -123,10 +144,6 @@ def package_version(reported: str, channel: str) -> str:
     )
     if channel in ANY_VERSION_CHANNELS:
         return version
-    assert pre_release or not plus, (
-        f"unsupported version {reported!r}: "
-        "build metadata is only supported on bN/rcN pre-releases."
-    )
     assert not pre_release or PRE_RELEASE.match(pre_release), (
         f"unsupported pre-release {pre_release!r}: use bN or rcN, "
         "e.g. 3.2.0-b1 or 3.2.0-rc2."
@@ -169,7 +186,7 @@ def strip_sanitizers(reported: str, variant: str) -> str:
 
     A sanitizer build appends the names of its sanitizers to the build metadata
     of its version, last, so the trailing names are the binary's sanitizers.
-    The metadata of a tag stays.
+    Any other metadata, such as the commit hash of an untagged build, stays.
 
     @param reported The version that the binary reports.
     @param variant The variant that the package is built as.
@@ -366,7 +383,7 @@ def main() -> None:
     parser.add_argument(
         "--channel",
         required=True,
-        choices=("stable", "rc", "beta", "custom", "develop", "private", "UNRELEASED"),
+        choices=(*CHANNELS, "UNRELEASED"),
         help="release channel, written to debian/changelog",
     )
     args = parser.parse_args()

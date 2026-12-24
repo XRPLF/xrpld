@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 Tests for build_pkg.py: the version a sanitizer package gets, the sanitizer
-names it removes against those that cmake/Settings.cmake defines, and
-the check that a variant names the sanitizer of the binary.
+names it removes against those that cmake/Settings.cmake defines, the check
+that a variant names the sanitizer of the binary, the rejection of build
+metadata on a tag, and the version rules of the suffixed channels.
 
 Run directly (no test framework needed):
     ./package/test_build_pkg.py
@@ -35,22 +36,62 @@ def test_sanitizer_names_are_those_the_build_defines() -> None:
 def test_sanitizer_package_has_the_version_of_the_plain_package() -> None:
     # A Release build with a sanitizer reports its tag with the name of the
     # sanitizer appended to the build metadata.
-    commit = "0123456789abcdef0123456789abcdef01234567"
     for reported, variant, channel, expected in (
         ("3.5.0+ASAN", "clang-release-asan", "stable", "3.5.0"),
         ("3.5.0-b1+UBSAN", "gcc-release-ubsan", "beta", "3.5.0~b1"),
-        ("3.5.0-b1+hotfix1.TSAN", "clang-release-tsan", "beta", "3.5.0~b1+hotfix1"),
-        (f"3.5.0-b1+{commit}.ASAN", "gcc-release-asan", "beta", f"3.5.0~b1+{commit}"),
-        (
-            "3.4.0-custom-1+fix-2.UBSAN",
-            "clang-release-ubsan",
-            "custom",
-            "3.4.0~custom.1+fix.2",
-        ),
+        ("3.5.0-rc2+TSAN", "clang-release-tsan", "rc", "3.5.0~rc2"),
+        ("3.4.0-custom-1+UBSAN", "clang-release-ubsan", "custom", "3.4.0~custom.1"),
         (f"{b.DEV_VERSION}+0123456.TSAN", "gcc-release-tsan", "develop", "0.0.0~dev"),
     ):
         version = b.strip_sanitizers(reported, variant)
         assert b.package_version(version, channel) == expected, (reported, variant)
+
+
+def test_only_an_untagged_build_has_build_metadata() -> None:
+    def version(reported: str, channel: str) -> str | None:
+        try:
+            return b.package_version(reported, channel)
+        except AssertionError:
+            return None
+
+    for channel in (*b.CHANNELS, "UNRELEASED"):
+        for reported in ("3.5.0+abc", "3.5.0-rc1+abc", "3.4.0-custom-1+fix-2"):
+            assert version(reported, channel) is None, (reported, channel)
+    # The commit hash of an untagged build is not part of the package version.
+    for channel in ("develop", "UNRELEASED"):
+        assert version(f"{b.DEV_VERSION}+0123456", channel) == "0.0.0~dev", channel
+
+
+def test_suffixed_channel_has_the_version_rules_of_its_channel() -> None:
+    def version(reported: str, channel: str) -> str | None:
+        try:
+            return b.package_version(reported, channel)
+        except AssertionError:
+            return None
+
+    assert set(b.CHANNELS) == {
+        *b.PUBLIC_CHANNELS,
+        "stable-private",
+        "rc-private",
+        "custom-private",
+    }, b.CHANNELS
+    for reported in (
+        "3.5.0",
+        "3.5.0-rc1",
+        "3.5.0-b1",
+        "3.4.0-custom-1",
+        f"{b.DEV_VERSION}+0123456",
+    ):
+        for private in b.PRIVATE_CHANNELS:
+            channel = private.removesuffix("-private")
+            expected = version(reported, channel)
+            actual = version(reported, private)
+            assert actual == expected, (reported, channel, actual, expected)
+    # The cases above must include versions that a channel accepts and rejects.
+    assert version("3.4.0-custom-1", "custom-private") == "3.4.0~custom.1"
+    assert version("3.4.0-custom-1", "stable-private") is None
+    assert version("3.5.0-rc1", "rc-private") == "3.5.0~rc1"
+    assert version("3.5.0-rc0", "rc-private") is None
 
 
 def test_variant_names_the_sanitizer_of_the_binary() -> None:
@@ -61,7 +102,7 @@ def test_variant_names_the_sanitizer_of_the_binary() -> None:
             return False
         return True
 
-    for tag in ("3.5.0", "3.5.0-b1+hotfix1", f"{b.DEV_VERSION}+0123456"):
+    for tag in ("3.5.0", "3.5.0-b1", f"{b.DEV_VERSION}+0123456"):
         for variant in ("", "assert"):
             assert b.strip_sanitizers(tag, variant) == tag, (tag, variant)
         for variant in b.SANITIZER_VARIANTS:
