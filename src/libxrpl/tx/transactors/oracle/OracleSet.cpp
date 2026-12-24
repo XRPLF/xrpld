@@ -183,7 +183,10 @@ OracleSet::preclaim(PreclaimContext const& ctx)
     auto const reserve = sleSetter.reserve({.ownerCountDelta = adjustReserve});
     auto const& balance = sleSetter->getFieldAmount(sfBalance);
 
-    if (balance < reserve)
+    // adjustReserve is positive on create and on an update that takes the
+    // number of pairs above the threshold, and the reserve is required then.
+    // An update that doesn't add to the owner count doesn't need the reserve.
+    if ((adjustReserve > 0 || !ctx.view.rules().enabled(fixCleanup3_6_0)) && balance < reserve)
         return tecINSUFFICIENT_RESERVE;
 
     return tesSUCCESS;
