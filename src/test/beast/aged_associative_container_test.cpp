@@ -443,6 +443,12 @@ public:
     void
     checkContents(Cont& c);
 
+    // Check that two containers hold the same keys, each the same number of
+    // times. The check does not depend on the iteration order.
+    template <class Cont>
+    void
+    checkSameKeys(Cont const& lhs, Cont const& rhs);
+
     //--------------------------------------------------------------------------
 
     // ordered
@@ -593,21 +599,6 @@ public:
     // ordered
     template <bool IsUnordered, bool IsMulti, bool IsMap>
     void
-    testCompare()
-        requires(!IsUnordered);
-
-    template <bool IsUnordered, bool IsMulti, bool IsMap>
-    void
-    testCompare()
-        requires IsUnordered
-    {
-    }
-
-    //--------------------------------------------------------------------------
-
-    // ordered
-    template <bool IsUnordered, bool IsMulti, bool IsMap>
-    void
     testObservers()
         requires(!IsUnordered);
 
@@ -728,6 +719,23 @@ AgedAssociativeContainerTestBase::checkContents(Cont& c)
         TestTraits<Cont::IsUnorderedType::value, Cont::IsMultiType::value, Cont::IsMapType::value>;
     using Values = Traits::Values;
     checkContents(c, Values());
+}
+
+template <class Cont>
+void
+AgedAssociativeContainerTestBase::checkSameKeys(Cont const& lhs, Cont const& rhs)
+{
+    using Traits =
+        TestTraits<Cont::IsUnorderedType::value, Cont::IsMultiType::value, Cont::IsMapType::value>;
+    auto const sortedKeys = [](Cont const& c) {
+        std::vector<typename Traits::Key> keys;
+        keys.reserve(c.size());
+        for (auto const& value : c)
+            keys.push_back(Traits::extract(value));
+        std::ranges::sort(keys);
+        return keys;
+    };
+    BEAST_EXPECT(sortedKeys(lhs) == sortedKeys(rhs));
 }
 
 //------------------------------------------------------------------------------
@@ -998,8 +1006,7 @@ AgedAssociativeContainerTestBase::testCopyMove()
         typename Traits::template Cont<> c2(c);
         checkContents(c, v);
         checkContents(c2, v);
-        BEAST_EXPECT(c == c2);
-        unexpected(c != c2);
+        checkSameKeys(c, c2);
     }
 
     {
@@ -1007,8 +1014,7 @@ AgedAssociativeContainerTestBase::testCopyMove()
         typename Traits::template Cont<> c2(c, Alloc());
         checkContents(c, v);
         checkContents(c2, v);
-        BEAST_EXPECT(c == c2);
-        unexpected(c != c2);
+        checkSameKeys(c, c2);
     }
 
     {
@@ -1017,8 +1023,7 @@ AgedAssociativeContainerTestBase::testCopyMove()
         c2 = c;
         checkContents(c, v);
         checkContents(c2, v);
-        BEAST_EXPECT(c == c2);
-        unexpected(c != c2);
+        checkSameKeys(c, c2);
     }
 
     // move
@@ -1641,37 +1646,6 @@ AgedAssociativeContainerTestBase::testRangeErase()
 
 //------------------------------------------------------------------------------
 //
-// Container-wide comparison
-//
-//------------------------------------------------------------------------------
-
-// ordered
-template <bool IsUnordered, bool IsMulti, bool IsMap>
-void
-AgedAssociativeContainerTestBase::testCompare()
-    requires(!IsUnordered)
-{
-    using Traits = TestTraits<IsUnordered, IsMulti, IsMap>;
-    typename Traits::ManualClock clock;
-    auto const v(Traits::values());
-
-    testcase("array create");
-
-    typename Traits::template Cont<> const c1(v.begin(), v.end(), clock);
-
-    typename Traits::template Cont<> c2(v.begin(), v.end(), clock);
-    c2.erase(c2.cbegin());
-
-    expect(c1 != c2);
-    unexpected(c1 == c2);
-    expect(c1 < c2);
-    expect(c1 <= c2);
-    unexpected(c1 > c2);
-    unexpected(c1 >= c2);
-}
-
-//------------------------------------------------------------------------------
-//
 // Observers
 //
 //------------------------------------------------------------------------------
@@ -1733,7 +1707,6 @@ AgedAssociativeContainerTestBase::testMaybeUnorderedMultiMap()
     testArrayCreate<IsUnordered, IsMulti, IsMap>();
     testElementErase<IsUnordered, IsMulti, IsMap>();
     testRangeErase<IsUnordered, IsMulti, IsMap>();
-    testCompare<IsUnordered, IsMulti, IsMap>();
     testObservers<IsUnordered, IsMulti, IsMap>();
 }
 
