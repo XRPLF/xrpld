@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <iostream>
@@ -364,7 +365,7 @@ Config::setupControl(bool bQuiet, bool bSilent, bool bStandalone)
     XRPL_ASSERT(nodeSize <= 4, "xrpl::Config::setupControl : node size is set");
 }
 
-void
+std::expected<void, std::vector<std::filesystem::path>>
 Config::setup(std::string const& strConf, bool bQuiet, bool bSilent, bool bStandalone)
 {
     setupControl(bQuiet, bSilent, bStandalone);
@@ -376,11 +377,19 @@ Config::setup(std::string const& strConf, bool bQuiet, bool bSilent, bool bStand
     // directory.
     std::filesystem::path dataDir;
 
+    // The config file to read. It stays unset when the search for one finds
+    // nothing.
+    std::optional<std::filesystem::path> configFile;
+
+    // The directories that the search tried, in search order. Set only when the
+    // search finds nothing.
+    std::vector<std::filesystem::path> searched;
+
     if (!strConf.empty())
     {
         // --conf=<path> : everything is relative that file.
-        configFile_ = strConf;
-        configDir = std::filesystem::absolute(configFile_);
+        configFile = strConf;
+        configDir = std::filesystem::absolute(*configFile);
         configDir.remove_filename();
         dataDir = configDir / kDatabaseDirName;
     }
@@ -389,32 +398,40 @@ Config::setup(std::string const& strConf, bool bQuiet, bool bSilent, bool bStand
         auto const candidates = configCandidates();
 
         // Take the first candidate holding a config file under either name.
-        // When none does, the last candidate's values stand.
+        // When none does, configFile stays unset.
         for (auto const& candidate : candidates)
         {
             configDir = candidate.configDir;
             dataDir = candidate.dataDir;
 
-            bool found = false;
             for (std::string_view const fileName : {kConfigFileName, kConfigLegacyName})
             {
-                configFile_ = configDir / fileName;
-                if (std::filesystem::exists(configFile_))
+                auto candidateFile = configDir / fileName;
+                if (std::filesystem::exists(candidateFile))
                 {
-                    found = true;
+                    configFile = std::move(candidateFile);
                     break;
                 }
             }
 
-            if (found)
+            if (configFile)
                 break;
         }
+
+        if (!configFile)
+            std::ranges::transform(candidates, std::back_inserter(searched), &Candidate::configDir);
     }
 
-    // Update default values
-    load();
+    // A file that is there but cannot be read throws, so getting past the load
+    // means the file was read. The rest of this function still runs when the
+    // search found none, so that the command line RPC client gets the defaults
+    // and the SSL context. The caller decides whether that is fatal.
+    if (configFile)
     {
-        // load() may have set a new value for the dataDir
+        // Read the config file, which updates the default values.
+        load(*configFile);
+
+        // Only a config file that was read can name a data directory.
         std::string const dbPath(legacy(Sections::kDatabasePath));
         if (!dbPath.empty())
         {
@@ -424,17 +441,20 @@ Config::setup(std::string const& strConf, bool bQuiet, bool bSilent, bool bStand
         {
             dataDir.clear();
         }
-    }
 
-    if (!dataDir.empty())
-    {
-        std::error_code ec;
-        std::filesystem::create_directories(dataDir, ec);
+        if (!dataDir.empty())
+        {
+            std::error_code ec;
+            std::filesystem::create_directories(dataDir, ec);
 
-        if (ec)
-            Throw<std::runtime_error>(std::format("Can not create {}", dataDir.string()));
+            if (ec)
+            {
+                Throw<std::runtime_error>(
+                    std::format("Can not create {}: {}", dataDir.string(), ec.message()));
+            }
 
-        legacy(Sections::kDatabasePath, std::filesystem::absolute(dataDir).string());
+            legacy(Sections::kDatabasePath, std::filesystem::absolute(dataDir).string());
+        }
     }
 
     HTTPClient::initializeSSLContext(this->sslVerifyDir, this->sslVerifyFile, this->sslVerify, j_);
@@ -447,6 +467,11 @@ Config::setup(std::string const& strConf, bool bQuiet, bool bSilent, bool bStand
 
     Section const& nodeDbSection{section(Sections::kNodeDatabase)};
     getIfExists(nodeDbSection, Keys::kFastLoad, fastLoad);
+
+    if (!configFile)
+        return std::unexpected(std::move(searched));
+
+    return {};
 }
 
 // 0 ports are allowed for unit tests, but still not allowed to be present in
@@ -478,22 +503,23 @@ checkZeroPorts(Config const& config)
 }
 
 void
-Config::load()
+Config::load(std::filesystem::path const& configFile)
 {
-    // NOTE: this writes to cerr because we want cout to be reserved
-    // for the writing of the json response (so that stdout can be part of a
-    // pipeline, for instance)
+    // A std::filesystem::path has no std::formatter, and streaming one adds
+    // quotes of its own.
+    auto const fileName = configFile.string();
+
+    // This writes to cerr, because cout is reserved for the JSON response.
     if (!quiet_)
-        std::cerr << "Loading: " << configFile_ << "\n";
+        std::cerr << std::format("Loading: '{}'\n", fileName);
 
     std::error_code ec;
-    auto const fileContents = getFileContents(ec, configFile_);
+    auto const fileContents = getFileContents(ec, configFile);
 
     if (ec)
     {
-        std::cerr << "Failed to read '" << configFile_ << "'." << ec.value() << ": " << ec.message()
-                  << std::endl;
-        return;
+        Throw<std::runtime_error>(
+            std::format("Failed to read '{}': {} (error {})", fileName, ec.message(), ec.value()));
     }
 
     loadFromString(fileContents);
