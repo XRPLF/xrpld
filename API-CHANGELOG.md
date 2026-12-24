@@ -1,3 +1,5 @@
+<!-- cspell:words getobject -->
+
 # API Changelog
 
 This changelog is intended to list all updates to the [public API methods](https://xrpl.org/public-api-methods.html).
@@ -34,6 +36,7 @@ This version is supported by all `xrpld` versions. For WebSocket and HTTP JSON-R
 - `account_objects`: The `deletion_blockers_only` parameter includes `loan`, `loan_broker`, and `amm`. ([#8869](https://github.com/XRPLF/xrpld/pull/8869))
 - `amm_info`: With API version 3, the `auction_slot.expiration` timestamp ends in `Z` instead of `+0000` (for example `2026-03-07T09:04:05Z`), like every other ISO 8601 timestamp in the API. API versions 1 and 2 still return `+0000`. ([#8668](https://github.com/XRPLF/xrpld/pull/8668))
 - `tx`: For a request with a `ctid` and a ledger range, `searched_all` now reflects whether the ledger that the CTID names is in the database; it was computed from an unrelated range before. The `ctid` field is no longer omitted for a transaction on network 65535, or for one in the highest ledger sequence that a CTID can hold. ([#8918](https://github.com/XRPLF/xrpld/pull/8918))
+- `print`: The `category` for `GetFetchPack` in the aggregate `peers.traffic` section now reads `getobject_Fetch_Pack_get` instead of `getobject_Fetch Pack_get`, matching the paired `getobject_Fetch_Pack_share`. [#8720](https://github.com/XRPLF/rippled/pull/8720)
 
 ## XRP Ledger server version 3.5.0
 
