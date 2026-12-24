@@ -1,4 +1,5 @@
 #include <test/app/AcquireTestHelpers.h>
+#include <test/app/ThrowingNodeStore.h>
 #include <test/jtx/Env.h>
 
 #include <xrpld/app/ledger/InboundLedger.h>
@@ -7,6 +8,7 @@
 
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
+#include <xrpl/basics/scope.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/ledger/Ledger.h>
@@ -23,6 +25,8 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -670,6 +674,116 @@ struct InboundLedger_test : public beast::unit_test::Suite
     }
 
     void
+    testThrowingReadIsNotKept()
+    {
+        testcase("An acquire whose local read throws can be repeated");
+
+        // Declared before the Env, which reads through it until the Env is gone.
+        ThrowingNodeStore store;
+        jtx::Env env{*this, store.makeConfig()};
+
+        auto const chain = DeepChain::toLeaf(2, nextSeed());
+        auto const header = makeHeader(chain);
+        auto& inboundLedgers = env.app().getInboundLedgers();
+
+        // Nothing is stored yet, so the read misses the node database cache and reaches the
+        // backend, which throws.
+        store.arm(ThrowingNodeStore::Failure::StdException);
+        try
+        {
+            inboundLedgers.acquire(header.hash, header.seq, InboundLedger::Reason::GENERIC);
+            fail("The acquire must pass the read error on");
+        }
+        catch (std::runtime_error const&)
+        {
+            pass();
+        }
+        store.arm(ThrowingNodeStore::Failure::None);
+        BEAST_EXPECT(store.throwCount() == 1);
+
+        // The read error says nothing about the ledger, so the hash is neither tracked nor
+        // remembered as a failure.
+        BEAST_EXPECT(inboundLedgers.find(header.hash) == nullptr);
+
+        // A failure is recorded by a job, so the list is read after every queued job has run.
+        env.app().getJobQueue().rendezvous();
+        BEAST_EXPECT(!inboundLedgers.isFailure(header.hash));
+
+        // The whole ledger is in the store, so an acquire that can read it finishes on the spot.
+        storeHeader(env, header);
+        storeStateNodes(env, header, chain, chain.deepestDepth);
+        auto const acquired =
+            inboundLedgers.acquire(header.hash, header.seq, InboundLedger::Reason::GENERIC);
+        if (!BEAST_EXPECT(acquired != nullptr))
+            return;
+        BEAST_EXPECT(acquired->header().hash == header.hash);
+    }
+
+    void
+    testThrowingReadKeepsReplacement()
+    {
+        testcase("An acquire whose local read throws keeps a replacement");
+
+        // Declared before the Env, which reads through both until the Env is gone.
+        ThrowingNodeStore store;
+        ThrowingNodeStore::Gate gate;
+        jtx::Env env{*this, store.makeConfig()};
+
+        auto const chain = DeepChain::toLeaf(2, nextSeed());
+        auto const header = makeHeader(chain);
+        auto& inboundLedgers = env.app().getInboundLedgers();
+
+        // The whole ledger is in the store, so the replacement below completes on the spot and
+        // leaves no timer. The node database cached what was stored. Emptied, so that the first
+        // read reaches the backend.
+        storeHeader(env, header);
+        storeStateNodes(env, header, chain, chain.deepestDepth);
+        env.app().getNodeStore().sweep();
+
+        store.holdNextReadThenThrow(gate);
+        bool threw = false;
+        std::shared_ptr<InboundLedger> replacement;
+        {
+            std::thread original{[&] {
+                try
+                {
+                    inboundLedgers.acquire(header.hash, header.seq, InboundLedger::Reason::GENERIC);
+                }
+                catch (std::runtime_error const&)
+                {
+                    threw = true;
+                }
+            }};
+            // Runs on every way out of this block, so the read always goes on and the thread
+            // always ends.
+            ScopeExit const finish{[&] {
+                gate.release();
+                original.join();
+            }};
+
+            // The original acquisition is tracked, and its read waits at the gate.
+            if (!BEAST_EXPECT(gate.waitForRead()))
+                return;
+            auto const tracked = inboundLedgers.find(header.hash);
+            BEAST_EXPECT(tracked != nullptr);
+
+            // The collection forgets the original, so the next acquire makes a replacement.
+            inboundLedgers.clearFailures();
+            BEAST_EXPECT(
+                inboundLedgers.acquire(header.hash, header.seq, InboundLedger::Reason::GENERIC) !=
+                nullptr);
+            replacement = inboundLedgers.find(header.hash);
+            BEAST_EXPECT(replacement != nullptr);
+            BEAST_EXPECT(replacement != tracked);
+        }
+
+        // The read of the original threw, and that acquisition did not remove the replacement.
+        BEAST_EXPECT(threw);
+        BEAST_EXPECT(store.throwCount() == 1);
+        BEAST_EXPECT(inboundLedgers.find(header.hash) == replacement);
+    }
+
+    void
     run() override
     {
         // One Env for the suite, since building one costs far more than any case here. Safe
@@ -685,6 +799,10 @@ struct InboundLedger_test : public beast::unit_test::Suite
 
         // Last: the only case that waits out a whole timeout chain.
         testTimerRetriesThenGivesUp(env);
+
+        // Has an Env of its own, because the node store of that Env must be able to throw.
+        testThrowingReadIsNotKept();
+        testThrowingReadKeepsReplacement();
     }
 
 private:
