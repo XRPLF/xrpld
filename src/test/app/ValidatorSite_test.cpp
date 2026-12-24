@@ -1,8 +1,9 @@
 #include <test/jtx/Env.h>
 #include <test/jtx/TrustedPublisherServer.h>
 #include <test/jtx/envconfig.h>
-#include <test/unit_test/FileDirGuard.h>
 #include <test/unit_test/SuiteJournal.h>
+#include <tests/libxrpl/helpers/DirGuard.h>
+#include <tests/libxrpl/helpers/FileDirGuard.h>
 
 #include <xrpld/app/misc/ValidatorSite.h>
 
@@ -144,7 +145,7 @@ private:
      */
     void
     testFetchList(
-        detail::DirGuard const& good,
+        DirGuard const& good,
         std::vector<FetchListConfig> const& paths,
         std::chrono::seconds requestTimeout = std::chrono::seconds{12})
     {
@@ -360,7 +361,7 @@ private:
     void
     testFileURLs()
     {
-        auto const fullPath = [](detail::FileDirGuard const& guard) {
+        auto const fullPath = [](FileDirGuard const& guard) {
             auto absPath = absolute(guard.file()).string();
             if (absPath.front() != '/')
                 absPath.insert(absPath.begin(), '/');
@@ -368,13 +369,12 @@ private:
         };
         {
             // Create a file with a real validator list
-            detail::FileDirGuard const good(
-                *this, "test_val", "vl.txt", detail::realValidatorContents());
+            FileDirGuard const good("test_val", "vl.txt", detail::realValidatorContents());
             // Create a file with arbitrary content
-            detail::FileDirGuard const hello(*this, "test_val", "helloworld.txt", "Hello, world!");
+            FileDirGuard const hello("test_val", "helloworld.txt", "Hello, world!");
             // Create a file with malformed Json
-            detail::FileDirGuard const json(
-                *this, "test_val", "json.txt", R"json({ "version": 2, "extra" : "value" })json");
+            FileDirGuard const json(
+                "test_val", "json.txt", R"json({ "version": 2, "extra" : "value" })json");
             auto const goodPath = fullPath(good);
             auto const helloPath = fullPath(hello);
             auto const jsonPath = fullPath(json);
@@ -394,7 +394,7 @@ public:
     {
         testConfigLoad();
 
-        detail::DirGuard const good(*this, "test_fetch");
+        DirGuard const good("test_fetch");
         for (auto const ssl : {true, false})
         {
             // fetch single site
