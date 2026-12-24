@@ -117,6 +117,7 @@ words:
   - daria
   - dbgsym
   - dcmake
+  - DEADLYSIGNAL
   - debbuild
   - debhelper
   - decryptor
@@ -191,6 +192,7 @@ words:
   - jemalloc
   - jeprof
   - jlog
+  - journalctl
   - jtnofill
   - keylet
   - keylets
@@ -375,6 +377,7 @@ words:
   - scons
   - Schnorr
   - sdkroot
+  - seccomp
   - secp
   - sendq
   - seqit
