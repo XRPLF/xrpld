@@ -92,16 +92,14 @@ INSTANTIATE_TEST_SUITE_P(
 namespace {
 
 /**
- * The first line of the report, built from the file names that the search
- * uses.
+ * The first line of the report, built from the file name that the search uses.
  *
- * @return The line that names the config files, with its newline.
+ * @return The line that names the config file, with its newline.
  */
 std::string
 searchReportHeader()
 {
-    return std::format(
-        "No {} or {} found. Searched:\n", Config::kConfigFileName, Config::kConfigLegacyName);
+    return std::format("No {} found. Searched:\n", Config::kConfigFileName);
 }
 
 }  // namespace

@@ -46,8 +46,7 @@ missingConfigIsFatal(ConfigRead configRead, RpcClientMode rpcClientMode)
 [[nodiscard]] inline std::string
 configSearchReport(std::vector<std::filesystem::path> const& searched)
 {
-    auto report = std::format(
-        "No {} or {} found. Searched:\n", Config::kConfigFileName, Config::kConfigLegacyName);
+    auto report = std::format("No {} found. Searched:\n", Config::kConfigFileName);
     for (auto const& directory : searched)
         report += std::format("  {}\n", directory.string());
     return report;
