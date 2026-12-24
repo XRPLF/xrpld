@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# cspell:words xclang
 """Pre-commit hook that runs clang-tidy on staged files using run-clang-tidy.
 
 The script determines the staged files itself (see `pass_filenames: false` in
@@ -9,11 +10,13 @@ invocations that race when fixes edit a shared header.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # Extensions run-clang-tidy can analyse: `.cpp` translation units and, thanks to
@@ -48,6 +51,33 @@ def find_build_dir(repo_root: Path) -> Path | None:
         if (candidate / "compile_commands.json").exists():
             return candidate
     return None
+
+
+def without_pch(arguments: list[str]) -> list[str]:
+    """Drop the PCH from a compile command, as with `-Dpch=OFF`.
+
+    A clang-tidy of another version can't read it,
+    and it may not be built yet.
+    """
+    result: list[str] = []
+    for arg in arguments:
+        if "cmake_pch" in arg:
+            # Also drop its -include or -include-pch, and their -Xclang;
+            # MSVC's /Yu, /Fp and /FI carry the path in the same argument.
+            while result and result[-1] in ("-Xclang", "-include", "-include-pch"):
+                result.pop()
+        else:
+            result.append(arg)
+    return result
+
+
+def write_compile_commands_without_pch(build_dir: Path, out_dir: Path) -> None:
+    entries = json.loads((build_dir / "compile_commands.json").read_text())
+    for entry in entries:
+        # Split without unescaping, so Windows paths keep their backslashes.
+        arguments = re.findall(r'(?:"[^"]*"|\S)+', entry["command"])
+        entry["command"] = " ".join(without_pch(arguments))
+    (out_dir / "compile_commands.json").write_text(json.dumps(entries))
 
 
 def staged_files(repo_root: Path) -> list[Path]:
@@ -100,19 +130,21 @@ def main() -> int:
         )
         return 1
 
-    result = subprocess.run(
-        [
-            run_clang_tidy,
-            "-quiet",
-            "-p",
-            str(build_dir),
-            "-fix",
-            "-format",
-            "-allow-no-checks",
-        ]
-        + [str(f) for f in files],
-        check=False,
-    )
+    with tempfile.TemporaryDirectory() as tmp:
+        write_compile_commands_without_pch(build_dir, Path(tmp))
+        result = subprocess.run(
+            [
+                run_clang_tidy,
+                "-quiet",
+                "-p",
+                tmp,
+                "-fix",
+                "-format",
+                "-allow-no-checks",
+            ]
+            + [str(f) for f in files],
+            check=False,
+        )
     return result.returncode
 
 
