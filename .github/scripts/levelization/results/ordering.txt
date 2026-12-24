@@ -137,6 +137,7 @@ test.nodestore > xrpld.core
 test.nodestore > xrpl.nodestore
 test.nodestore > xrpl.rdb
 test.overlay > test.jtx
+test.overlay > tests.libxrpl
 test.overlay > test.unit_test
 test.overlay > xrpl.basics
 test.overlay > xrpl.config
@@ -202,6 +203,7 @@ tests.xrpld > xrpld.overlay
 tests.xrpld > xrpld.rpc
 tests.xrpld > xrpl.json
 tests.xrpld > xrpl.protocol
+tests.xrpld > xrpl.shamap
 xrpl.conditions > xrpl.basics
 xrpl.conditions > xrpl.protocol
 xrpl.config > xrpl.basics
