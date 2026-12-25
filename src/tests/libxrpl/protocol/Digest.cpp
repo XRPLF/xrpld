@@ -264,8 +264,6 @@ struct HasherInfo<Ripemd160Hasher>
     static constexpr char const* kName = "RIPEMD160";
 };
 
-}  // namespace
-
 struct DigestVectorTest : ::testing::TestWithParam<DigestVector>
 {
 };
@@ -500,3 +498,5 @@ TEST(DigestComposedTest, secure_sha512_half_matches_sha512_half)
         static_cast<Sha512HalfHasher::ResultType>(h));
     EXPECT_EQ(sha512HalfS(m), sha512Half(m));
 }
+
+}  // namespace
