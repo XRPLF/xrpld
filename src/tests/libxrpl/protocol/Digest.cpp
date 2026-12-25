@@ -266,8 +266,6 @@ struct HasherInfo<Ripemd160Hasher>
     static constexpr char const* kName = "RIPEMD160";
 };
 
-}  // namespace
-
 struct DigestVectorTest : ::testing::TestWithParam<DigestVector>
 {
 };
@@ -662,8 +660,6 @@ TYPED_TEST(DigestCacheTest, moved_hashers_give_back_one_context)
     }
 }
 
-namespace {
-
 /**
  * @brief A thread-local object that hashes when the thread ends.
  */
@@ -682,8 +678,6 @@ struct HashAtThreadExit
             ++*failures;
     }
 };
-
-}  // namespace
 
 // A hasher that ends after the cache of its thread closed frees its context.
 TEST(DigestCacheTest, hashing_while_the_thread_exits)
@@ -731,3 +725,5 @@ TEST(DigestCacheTest, secure_hasher_after_plain_hasher)
         EXPECT_EQ(hashWhole<Sha512Hasher>(m), referenceDigest(HasherInfo<Sha512Hasher>::kName, m));
     }
 }
+
+}  // namespace
