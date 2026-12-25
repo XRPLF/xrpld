@@ -11,6 +11,7 @@ namespace test {
 
 namespace {
 
+std::atomic<std::uint64_t> gAllocations{0};
 std::atomic<std::uint64_t> gSkip{0};
 std::atomic<std::uint64_t> gFail{0};
 
@@ -50,6 +51,7 @@ countingMalloc(std::size_t size, char const*, int)
 {
     if (size == 0)
         return nullptr;
+    ++gAllocations;
     if (shouldFail())
         return nullptr;
     // NOLINTNEXTLINE(cppcoreguidelines-no-malloc): OpenSSL needs malloc-compatible memory.
@@ -75,6 +77,7 @@ countingRealloc(void* ptr, std::size_t size, char const*, int)
         std::free(ptr);
         return nullptr;
     }
+    ++gAllocations;
     if (shouldFail())
         return nullptr;
     // NOLINTNEXTLINE(cppcoreguidelines-no-malloc): OpenSSL needs malloc-compatible memory.
@@ -119,6 +122,12 @@ allocCounterInstalled()
 #else
     return false;
 #endif
+}
+
+std::uint64_t
+allocCount()
+{
+    return gAllocations.load();
 }
 
 ScopedAllocFailure::ScopedAllocFailure(std::uint64_t skip, std::uint64_t count)
