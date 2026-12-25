@@ -1,4 +1,4 @@
-# cspell:words bigobj Bstatic dndebug errorreport fprofile fstack latomic nologo nominmax rdynamic relro subobject wsuggest
+# cspell:words bigobj Bstatic dndebug errorreport fprofile fstack latomic nologo nominmax rdynamic relro subobject wsuggest xclang
 #[===================================================================[
    Compiler settings.
 
@@ -18,17 +18,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Nothing imports C++ modules, so don't scan the sources for them.
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_COMPILE_WARNING_AS_ERROR ${werr})
 # The Conan toolchain sets it from the fPIC option.
 if(NOT DEFINED CMAKE_POSITION_INDEPENDENT_CODE)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
-add_compile_definitions(
-    $<$<CONFIG:Debug>:DEBUG>
-    $<$<CONFIG:Debug>:_DEBUG>
-    # TODO: Remove once we have migrated functions from OpenSSL 1.x to 3.x.
-    OPENSSL_SUPPRESS_DEPRECATED
-)
+add_compile_definitions($<$<CONFIG:Debug>:DEBUG> $<$<CONFIG:Debug>:_DEBUG>)
 
 if(assert)
     foreach(var CMAKE_C_FLAGS_RELEASE CMAKE_CXX_FLAGS_RELEASE)
@@ -72,7 +68,6 @@ if(is_msvc)
         $<$<CONFIG:Release>:-Ox>
         $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Debug>>:-GS>
         $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Debug>>:-Zc:forScope>
-        $<$<BOOL:${werr}>:-WX>
     )
     add_compile_definitions(
         _WIN32_WINNT=0x6000
@@ -99,8 +94,6 @@ else()
         # so GCC takes their anonymous namespaces for those of a header.
         $<$<BOOL:${is_gcc}>:-Wno-subobject-linkage>
         $<$<BOOL:${is_any_clang}>:-Wno-unknown-warning-option>
-        $<$<BOOL:${is_any_clang}>:-Wno-deprecated-declarations>
-        $<$<BOOL:${werr}>:-Werror>
         -fstack-protector
         $<$<NOT:$<CONFIG:Debug>>:-fno-strict-aliasing>
         $<$<AND:$<BOOL:${is_gcc}>,$<CONFIG:Debug>>:-O0>
@@ -116,7 +109,7 @@ else()
 
     add_link_options(-rdynamic)
     if(is_linux)
-        add_link_options(-Wl,-z,relro,-z,now,--build-id)
+        add_link_options(LINKER:-z,relro,-z,now,--build-id)
         # libgcc stays dynamic:
         # with -static-libgcc, an exception thrown from a std::call_once callable
         # hangs or crashes, depending on glibc.
@@ -124,12 +117,14 @@ else()
             add_link_options(-static-libstdc++)
         endif()
         # libatomic is required for atomic operations on aarch64.
+        # It must precede the libraries on the link line:
+        # protobuf links the shared libatomic,
+        # and mold and lld take each symbol from the first library that defines it.
         if(is_arm64)
             add_link_options(
-                -Wl,--push-state
-                -Wl,-Bstatic
+                LINKER:--push-state,-Bstatic
                 -latomic
-                -Wl,--pop-state
+                LINKER:--pop-state
             )
         endif()
     endif()
@@ -185,6 +180,33 @@ if(is_gcc)
 endif()
 
 target_enable_coverage(xrpl.options INTERFACE)
+
+if(pch)
+    target_precompile_headers(
+        xrpl.options
+        INTERFACE
+            <algorithm>
+            <chrono>
+            <cmath>
+            <format>
+            <functional>
+            <memory>
+            <ostream>
+            <random>
+            <sstream>
+            <string>
+            <thread>
+            <unordered_map>
+            <vector>
+    )
+    # ccache cannot cache the compiles that use a PCH with a timestamp.
+    if(is_any_clang)
+        target_compile_options(
+            xrpl.options
+            INTERFACE "SHELL:-Xclang -fno-pch-timestamp"
+        )
+    endif()
+endif()
 
 # Define the SANITIZERS macro for BuildInfo.cpp,
 # plus one of XRPL_ASAN, XRPL_TSAN and XRPL_UBSAN per active sanitizer,
