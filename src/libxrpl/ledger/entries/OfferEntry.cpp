@@ -10,6 +10,7 @@
 #include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STArray.h>  // IWYU pragma: keep
+#include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/TER.h>
 
 namespace xrpl {
@@ -86,6 +87,58 @@ OfferEntry<ViewT>::removeFromLedger(EraseMode eraseMode)
     this->eraseFromView(eraseMode);
 
     return tesSUCCESS;
+}
+
+template <typename ViewT>
+TER
+OfferEntry<ViewT>::removeFromDomainBook()
+    requires Base::kIsWritable
+{
+    XRPL_ASSERT(this->exists(), "xrpl::OfferEntry::removeFromDomainBook : valid offer");
+    if (!this->exists())
+        return tefINTERNAL;  // LCOV_EXCL_LINE
+
+    auto& sle = this->sleRef();
+
+    // A malformed hybrid offer can reach here from a domain book walk.
+    if (!sle.isFlag(lsfHybrid) || !sle.isFieldPresent(sfDomainID) ||
+        !sle.isFieldPresent(sfAdditionalBooks) || sle.getFieldArray(sfAdditionalBooks).size() != 1)
+    {
+        return tefINTERNAL;
+    }
+
+    if (!this->applyView().dirRemove(
+            keylet::page(sle.getFieldH256(sfBookDirectory)),
+            sle.getFieldU64(sfBookNode),
+            this->key(),
+            false))
+    {
+        return tefBAD_LEDGER;  // LCOV_EXCL_LINE
+    }
+
+    STObject const openBook = sle.getFieldArray(sfAdditionalBooks)[0];
+    sle.setFieldH256(sfBookDirectory, openBook.getFieldH256(sfBookDirectory));
+    sle.setFieldU64(sfBookNode, openBook.getFieldU64(sfBookNode));
+    sle.makeFieldAbsent(sfAdditionalBooks);
+    sle.makeFieldAbsent(sfDomainID);
+    sle.clearFlag(lsfHybrid);
+    this->updateInView();
+
+    return tesSUCCESS;
+}
+
+template <typename ViewT>
+TER
+OfferEntry<ViewT>::moveToOpenBook()
+    requires Base::kIsWritable
+{
+    if (!this->exists() || !this->sleRef().isFlag(lsfHybrid) ||
+        !this->sleRef().isFieldPresent(sfDomainID))
+    {
+        return tesSUCCESS;
+    }
+
+    return removeFromDomainBook();
 }
 
 template class OfferEntry<ReadView>;

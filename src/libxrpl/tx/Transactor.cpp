@@ -1588,6 +1588,7 @@ Transactor::replayPersistentDeletes(TER result, XRPAmount fee)
 
     // Copy the keys, because reset() replaces the view that holds them.
     auto const keys = ctx_.persistentKeys();
+    auto const moves = ctx_.persistentMoves();
 
     std::tie(result, fee) = resetKeepResult(result, fee);
     // A failed reset replaces the result with a non-tec error.
@@ -1646,6 +1647,30 @@ Transactor::replayPersistentDeletes(TER result, XRPAmount fee)
                     "type");
                 return {tefINTERNAL, fee, false};
                 // LCOV_EXCL_STOP
+        }
+    }
+
+    // Hybrid offers that a domain book walk took out of the domain book
+    // because their owner left the domain. They count toward the same limit.
+    for (auto const& key : moves)
+    {
+        if (erased == kMaxPersistentDeletes)
+            break;
+
+        // A deleted offer is not moved.
+        if (keys.contains(key))
+            continue;
+
+        OfferEntryW offer(key, view(), viewJ);
+        if (!offer || !offer->isFlag(lsfHybrid))
+            continue;
+        ++erased;
+
+        if (auto const ter = offer.removeFromDomainBook(); !isTesSuccess(ter))
+        {
+            JLOG(viewJ.error()) << "replayPersistentDeletes: failed to move offer "
+                                   "to the open book. Err: "
+                                << transToken(ter);
         }
     }
 

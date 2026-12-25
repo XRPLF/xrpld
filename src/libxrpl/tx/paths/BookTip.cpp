@@ -7,6 +7,7 @@
 #include <xrpl/protocol/Book.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/STLedgerEntry.h>
+#include <xrpl/protocol/TER.h>
 
 #include <tuple>
 
@@ -65,6 +66,15 @@ BookTip::step(beast::Journal j)
     }
 
     return true;
+}
+
+TER
+BookTip::removeFromDomainBook()
+{
+    auto const ter = OfferEntryW(index_, view_).removeFromDomainBook();
+    if (isTesSuccess(ter))
+        entry_ = nullptr;
+    return ter;
 }
 
 }  // namespace xrpl
