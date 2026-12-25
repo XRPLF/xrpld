@@ -15,6 +15,7 @@
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/Rate.h>
+#include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
@@ -114,10 +115,20 @@ TEST(AccountRootEntryTests, missing_entry)
     AccountRootEntryR const r(nobody.id(), e.read());
     ASSERT_FALSE(r.exists());
 
-    // Members that read the SLE assert and then throw when there is no entry.
+    // Members that read the SLE assert that the entry exists and then throw
+    // when there is no entry. The assert aborts a Debug build, so only a
+    // build where XRPL_ASSERT is compiled out or routed to Antithesis's
+    // non-fatal handler reaches the throw.
+#if defined(NDEBUG) || defined(ENABLE_VOIDSTAR)
     EXPECT_THROW(std::ignore = r.reserve(), std::logic_error);
     EXPECT_THROW(std::ignore = r.ownerCount(), std::logic_error);
     EXPECT_THROW(std::ignore = r.ownerCount(3), std::logic_error);
+#else
+    EXPECT_DEATH(std::ignore = r.reserve(), "xrpl::AccountRootEntry::reserve : entry exists");
+    EXPECT_DEATH(std::ignore = r.ownerCount(), "xrpl::AccountRootEntry::ownerCount : entry exists");
+    EXPECT_DEATH(
+        std::ignore = r.ownerCount(3), "xrpl::AccountRootEntry::ownerCount : entry exists");
+#endif
 
     // Members with a documented default for a missing entry.
     EXPECT_FALSE(r.isPseudoAccount());
@@ -131,19 +142,38 @@ TEST(AccountRootEntryTests, missing_entry)
     ApplyViewContext const ctx{.view = e.apply(), .tx = tx};
     EXPECT_EQ(r.checkReserve(ctx, XRP(10'000), nullptr, ReserveAdjustment{}), tefINTERNAL);
     // The derived-sponsor overload resolves the sponsor through the entry
-    // before it checks existence, so a missing entry throws.
+    // before it checks existence, so a missing entry asserts and then
+    // throws.
+#if defined(NDEBUG) || defined(ENABLE_VOIDSTAR)
     EXPECT_THROW(
         std::ignore = r.checkReserve(ctx, XRP(10'000), ReserveAdjustment{}), std::logic_error);
+#else
+    EXPECT_DEATH(
+        std::ignore = r.checkReserve(ctx, XRP(10'000), ReserveAdjustment{}),
+        "xrpl::getEffectiveTxReserveSponsor : accountSle exists and is account type");
+#endif
 
     // The owner-count mutators assert and then do nothing.
     AccountRootEntryW missing(nobody.id(), e.apply());
     ASSERT_FALSE(missing.exists());
+#if defined(NDEBUG) || defined(ENABLE_VOIDSTAR)
     missing.increaseOwnerCount(1);
     EXPECT_FALSE(missing.exists());
     missing.decreaseOwnerCount(1);
     EXPECT_FALSE(missing.exists());
     missing.increaseOwnerCount(ctx, 1);
     EXPECT_FALSE(missing.exists());
+#else
+    EXPECT_DEATH(
+        missing.increaseOwnerCount(1),
+        "xrpl::AccountRootEntry::adjustOwnerCountSigned : valid account sle");
+    EXPECT_DEATH(
+        missing.decreaseOwnerCount(1),
+        "xrpl::AccountRootEntry::adjustOwnerCountSigned : valid account sle");
+    EXPECT_DEATH(
+        missing.increaseOwnerCount(ctx, 1),
+        "xrpl::AccountRootEntry::increaseOwnerCount : entry exists");
+#endif
     EXPECT_EQ(e.apply().read(keylet::account(nobody.id())), nullptr);
 }
 
@@ -294,6 +324,10 @@ TEST(AccountRootEntryTests, check_reserve_with_sponsor)
 {
     EntryTestEnv e;
     auto& av = e.apply();
+    // getTxReserveSponsorID() asserts through getCurrentTransactionRules(),
+    // which is only set while a transaction is being applied. Set it the way
+    // the transactor does, so the derived-sponsor calls below see the rules.
+    CurrentTransactionRulesGuard const rulesGuard(av.rules());
     auto const& fees = av.fees();
 
     // bob sponsors; give him 3 owned objects and a balance below alice's.
@@ -383,6 +417,10 @@ TEST(AccountRootEntryTests, check_reserve_with_prefunded_sponsorship)
     ASSERT_TRUE(env.getClosedLedger().read(keylet::sponsorship(bob.id(), alice.id())));
 
     ApplyViewImpl av(&env.getClosedLedger(), TapNone);
+    // getTxReserveSponsorID() asserts through getCurrentTransactionRules(),
+    // which is only set while a transaction is being applied. Set it the way
+    // the transactor does, so the derived-sponsor calls below see the rules.
+    CurrentTransactionRulesGuard const rulesGuard(av.rules());
     AccountRootEntryW bobEntry(bob.id(), av);
     AccountRootEntryR const aliceEntry(alice.id(), av);
 
@@ -434,14 +472,33 @@ TEST(AccountRootEntryTests, owner_count_changes_without_sponsor_feature)
     EXPECT_EQ(ownerCountOf(av, alice.id()), 5u);
     a.decreaseOwnerCount(4);
     EXPECT_EQ(ownerCountOf(av, alice.id()), 1u);
-    // Underflow is clamped to zero.
+    // Underflow is clamped to zero, but only after confineOwnerCount()
+    // asserts that no account ID was given, which aborts a Debug build.
+#if defined(NDEBUG) || defined(ENABLE_VOIDSTAR)
     a.decreaseOwnerCount(2);
     EXPECT_EQ(ownerCountOf(av, alice.id()), 0u);
 
     // A zero count asserts and changes nothing.
     a.increaseOwnerCount(4);
+#else
+    EXPECT_DEATH(a.decreaseOwnerCount(2), "xrpl::confineOwnerCount : id is not set");
+    // The aborted call ran in a child process, so the count is still 1.
+    EXPECT_EQ(ownerCountOf(av, alice.id()), 1u);
+
+    // A zero count asserts and changes nothing.
+    a.increaseOwnerCount(3);
+#endif
+#if defined(NDEBUG) || defined(ENABLE_VOIDSTAR)
     a.increaseOwnerCount(0);
     a.decreaseOwnerCount(0);
+#else
+    EXPECT_DEATH(
+        a.increaseOwnerCount(0),
+        "xrpl::AccountRootEntry::increaseOwnerCount : count in signed delta range");
+    EXPECT_DEATH(
+        a.decreaseOwnerCount(0),
+        "xrpl::AccountRootEntry::decreaseOwnerCount : count in signed delta range");
+#endif
     EXPECT_EQ(ownerCountOf(av, alice.id()), 4u);
 }
 
@@ -525,6 +582,10 @@ TEST(AccountRootEntryTests, owner_count_changes_with_derived_sponsor)
     env.createAccount(alice, XRP(10'000));
     env.createAccount(bob, XRP(10'000));
     ApplyViewImpl av(&env.getClosedLedger(), TapNone);
+    // getTxReserveSponsorID() asserts through getCurrentTransactionRules(),
+    // which is only set while a transaction is being applied. Set it the way
+    // the transactor does, so the derived-sponsor calls below see the rules.
+    CurrentTransactionRulesGuard const rulesGuard(av.rules());
 
     AccountRootEntryW a(alice.id(), av);
 

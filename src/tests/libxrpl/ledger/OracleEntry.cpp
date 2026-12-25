@@ -154,9 +154,17 @@ TEST(OracleEntryTests, missing_entry_throws)
 
     OracleEntryW w(e.alice.id(), 1, e.apply());
     ASSERT_FALSE(w.exists());
-    // removeFromLedger checks exists() itself and reports tecINTERNAL.
+    // removeFromLedger checks exists() itself, marks the path UNREACHABLE
+    // and reports tecINTERNAL. UNREACHABLE aborts a Debug build, so the
+    // returned code is only checked where it is compiled out or routed to
+    // Antithesis's non-fatal handler.
+#if defined(NDEBUG) || defined(ENABLE_VOIDSTAR)
     EXPECT_EQ(w.removeFromLedger(), tecINTERNAL);
     EXPECT_FALSE(w.exists());
+#else
+    EXPECT_DEATH(
+        (void)w.removeFromLedger(), "xrpl::OracleEntry::removeFromLedger : entry does not exist");
+#endif
 }
 
 TEST(OracleEntryTests, remove_from_ledger)

@@ -185,8 +185,17 @@ TEST(SponsorshipEntryTests, decrement_prefunded_reserve_count)
     EXPECT_EQ(sp->at(sfRemainingOwnerCount), 1u);
     EXPECT_EQ(av.read(s.entry())->at(sfRemainingOwnerCount), 1u);
 
-    // More than remains: internal error, count unchanged.
+    // More than remains: internal error, count unchanged. The path is
+    // marked UNREACHABLE, which aborts a Debug build, so the returned code
+    // is only checked where it is compiled out or routed to Antithesis's
+    // non-fatal handler.
+#if defined(NDEBUG) || defined(ENABLE_VOIDSTAR)
     EXPECT_EQ(sp.decrementPrefundedReserveCount(2), tefINTERNAL);
+#else
+    EXPECT_DEATH(
+        (void)sp.decrementPrefundedReserveCount(2),
+        "xrpl::SponsorshipEntry::decrementPrefundedReserveCount : invalid reserve count");
+#endif
     EXPECT_EQ(sp->at(sfRemainingOwnerCount), 1u);
 
     EXPECT_EQ(sp.decrementPrefundedReserveCount(1), tesSUCCESS);

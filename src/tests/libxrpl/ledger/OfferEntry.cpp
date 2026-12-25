@@ -135,9 +135,21 @@ TEST(OfferEntryTests, missing_entry)
     EntryTestEnv e;
     OfferEntryW offer(keylet::offer(e.alice.id(), SeqProxy::rawSequence(1)), e.apply());
     ASSERT_FALSE(offer.exists());
-    // removeFromLedger checks exists() itself and reports tecINTERNAL.
+    // removeFromLedger checks exists() itself, marks the path UNREACHABLE
+    // and reports tecINTERNAL. UNREACHABLE aborts a Debug build, so the
+    // returned code is only checked where it is compiled out or routed to
+    // Antithesis's non-fatal handler.
+#if defined(NDEBUG) || defined(ENABLE_VOIDSTAR)
     EXPECT_EQ(offer.removeFromLedger(), tecINTERNAL);
     EXPECT_EQ(offer.removeFromLedger(EraseMode::Persistent), tecINTERNAL);
+#else
+    EXPECT_DEATH(
+        (void)offer.removeFromLedger(),
+        "xrpl::OfferEntry::removeFromLedger : entry does not exist");
+    EXPECT_DEATH(
+        (void)offer.removeFromLedger(EraseMode::Persistent),
+        "xrpl::OfferEntry::removeFromLedger : entry does not exist");
+#endif
 }
 
 TEST(OfferEntryTests, remove_from_ledger)
@@ -168,6 +180,9 @@ TEST(OfferEntryTests, remove_from_ledger)
         EXPECT_TRUE(dirIsEmpty(av, book));
         EXPECT_FALSE(dirIsEmpty(av, keylet::ownerDir(o.alice.id())));
         EXPECT_TRUE(ledger.exists(key));
+        // Only a persistent erase records the offer key as a persistent
+        // delete.
+        EXPECT_EQ(av.persistentKeys().contains(key.key), mode == EraseMode::Persistent);
     }
 }
 
@@ -184,10 +199,18 @@ TEST(OfferEntryTests, remove_from_ledger_bad_directory)
         av.update(sle);
 
         OfferEntryW offer(key, av);
+        // A failed directory removal is marked UNREACHABLE, which aborts a
+        // Debug build, and returns tefBAD_LEDGER otherwise.
+#if defined(NDEBUG) || defined(ENABLE_VOIDSTAR)
         EXPECT_EQ(offer.removeFromLedger(), tefBAD_LEDGER);
         EXPECT_TRUE(offer.exists());
         EXPECT_TRUE(av.exists(key));
         EXPECT_EQ(ownerCountOf(av, o.alice.id()), 2u);
+#else
+        EXPECT_DEATH(
+            (void)offer.removeFromLedger(),
+            "xrpl::OfferEntry::removeFromLedger : owner directory removal failed");
+#endif
     }
     {
         // Owner directory removal succeeds, then the book directory removal
@@ -198,10 +221,16 @@ TEST(OfferEntryTests, remove_from_ledger_bad_directory)
         av.update(sle);
 
         OfferEntryW offer(key, av);
+#if defined(NDEBUG) || defined(ENABLE_VOIDSTAR)
         EXPECT_EQ(offer.removeFromLedger(), tefBAD_LEDGER);
         EXPECT_TRUE(offer.exists());
         EXPECT_TRUE(av.exists(key));
         EXPECT_EQ(ownerCountOf(av, o.alice.id()), 2u);
+#else
+        EXPECT_DEATH(
+            (void)offer.removeFromLedger(),
+            "xrpl::OfferEntry::removeFromLedger : book directory removal failed");
+#endif
     }
 }
 

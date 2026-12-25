@@ -224,18 +224,35 @@ TEST(AMMEntryTests, holds)
         EXPECT_EQ(amt1, a.usd.amount(10'000));
         EXPECT_EQ(amt2, XRP(10'000));
     }
-    // Assets that are not this AMM's pair.
+    // Assets that are not this AMM's pair. holds() marks both paths
+    // UNREACHABLE, which aborts a Debug build, and returns
+    // tecAMM_INVALID_TOKENS where UNREACHABLE is compiled out or routed to
+    // Antithesis's non-fatal handler.
     {
         Asset const eur{IOU("EUR", a.gw).issue()};
-        auto const res = amm.holds(
-            Asset{xrpIssue()}, eur, FreezeHandling::ZeroIfFrozen, AuthHandling::ZeroIfUnauthorized);
+        auto const invalidPair = [&] {
+            return amm.holds(
+                Asset{xrpIssue()},
+                eur,
+                FreezeHandling::ZeroIfFrozen,
+                AuthHandling::ZeroIfUnauthorized);
+        };
+        auto const invalidSingle = [&] {
+            return amm.holds(
+                eur, std::nullopt, FreezeHandling::ZeroIfFrozen, AuthHandling::ZeroIfUnauthorized);
+        };
+#if defined(NDEBUG) || defined(ENABLE_VOIDSTAR)
+        auto const res = invalidPair();
         ASSERT_FALSE(res.has_value());
         EXPECT_EQ(res.error(), tecAMM_INVALID_TOKENS);
 
-        auto const single = amm.holds(
-            eur, std::nullopt, FreezeHandling::ZeroIfFrozen, AuthHandling::ZeroIfUnauthorized);
+        auto const single = invalidSingle();
         ASSERT_FALSE(single.has_value());
         EXPECT_EQ(single.error(), tecAMM_INVALID_TOKENS);
+#else
+        EXPECT_DEATH((void)invalidPair(), "xrpl::AMMEntry::holds : invalid optAsset1 or optAsset2");
+        EXPECT_DEATH((void)invalidSingle(), "xrpl::AMMEntry::holds : invalid asset");
+#endif
     }
 }
 
