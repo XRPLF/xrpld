@@ -274,8 +274,8 @@ enum TECcodes : TERUnderlyingType {
     // - Applied
     // - Forwarded
     //
-    // Only allowed as a return code of appliedTransaction when !tapRETRY.
-    // Otherwise, treated as terRETRY.
+    // Only allowed as a return code of appliedTransaction when
+    // ApplyFlags::Retry is not set. Otherwise, treated as terRETRY.
     //
     // DO NOT CHANGE THESE NUMBERS: They appear in ledger meta data.
     //
