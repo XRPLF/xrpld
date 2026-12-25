@@ -19,14 +19,6 @@ bool
 allocCounterInstalled();
 
 /**
- * @brief Return the number of allocations that OpenSSL made since the counter was installed.
- *
- * @return The count, or 0 if the counter is not installed.
- */
-std::uint64_t
-allocCount();
-
-/**
  * @brief Make OpenSSL allocations fail while the object lives.
  *
  * The first `skip` allocations succeed, the next `count` allocations fail, and later allocations
