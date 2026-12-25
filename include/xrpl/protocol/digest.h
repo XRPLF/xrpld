@@ -5,13 +5,34 @@
 
 #include <boost/endian/conversion.hpp>
 
+#include <openssl/types.h>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <new>
-#include <type_traits>
+#include <memory>
 
 namespace xrpl {
+
+namespace detail {
+
+/**
+ * @brief Frees an OpenSSL digest context.
+ */
+struct EvpMdCtxDeleter
+{
+    /**
+     * @brief Free a context. OpenSSL clears the hash state before it releases the memory.
+     *
+     * @param ctx The context. May be null.
+     */
+    void
+    operator()(EVP_MD_CTX* ctx) const noexcept;
+};
+
+using EvpMdCtxPtr = std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter>;
+
+}  // namespace detail
 
 /**
  * Message digest functions used in the codebase
@@ -25,121 +46,143 @@ namespace xrpl {
 
 //------------------------------------------------------------------------------
 
-namespace detail {
-
 /**
- * Uninitialized storage for an object whose type is not visible here.
+ * @brief SHA-512 digest.
  *
- * This lets a class hold, by value, an object of a type that is only
- * defined in the implementation file (e.g. an OpenSSL context) without
- * exposing the header that defines it. The size and alignment are
- * supplied by the user, and are checked against the real type wherever
- * the storage is accessed through `as`.
+ * The hasher owns an OpenSSL digest context on the heap, which holds the state. The hasher can be
+ * moved but not copied. A moved-from hasher can only be destroyed or assigned to. OpenSSL clears
+ * the state when the hasher is destroyed.
  *
- * The storage is deliberately left uninitialized: whoever first calls
- * `as` is responsible for initializing the object.
- *
- * @tparam Size  The size of the stored object, in bytes.
- * @tparam Align The alignment of the storage.
+ * @note If memory runs out while the hasher starts, the constructor throws std::bad_alloc. Any
+ *       other OpenSSL failure stops the process with logicError, with the OpenSSL error text in
+ *       the message. The hasher never returns a wrong digest.
  */
-template <std::size_t Size, std::size_t Align = alignof(std::max_align_t)>
-class OpaqueStorage
+class Sha512Hasher
 {
-    alignas(Align) std::byte storage_[Size];
-
-public:
-    /**
-     * Default constructor.
-     *
-     * @note This deliberately leaves the storage uninitialized. All
-     *       users of this class need to call special initialization
-     *       functions, so we avoid the dead store.
-     */
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init, modernize-use-equals-default)
-    OpaqueStorage() noexcept
-    {
-    }
-
-    /**
-     * Returns a pointer to the stored object.
-     *
-     * @tparam T The type of the stored object. It must be trivially
-     *           copyable, be exactly `Size` bytes, and require an
-     *           alignment no stricter than `Align`.
-     * @return A pointer to the object stored in this storage.
-     */
-    template <class T>
-    [[nodiscard]] T*
-    as() noexcept
-    {
-        static_assert(
-            std::is_trivially_copyable_v<T>, "the stored type must be trivially copyable");
-        static_assert(sizeof(T) == Size, "the storage size does not match the stored type");
-        static_assert(
-            alignof(T) <= Align, "the storage is not sufficiently aligned for the stored type");
-
-        // An object of type T begins its lifetime together with the array
-        // (T is an implicit-lifetime type), but it has no value until it is
-        // initialized through the returned pointer. std::launder is needed
-        // to get a pointer to that object from a pointer to the storage.
-        return std::launder(reinterpret_cast<T*>(storage_));
-    }
-};
-
-}  // namespace detail
-
-//------------------------------------------------------------------------------
-
-/**
- * SHA-512 digest
- *
- * @note This uses the OpenSSL implementation
- */
-class OpensslSha512Hasher
-{
-    detail::OpaqueStorage<216> ctx_;
+    detail::EvpMdCtxPtr ctx_;
 
 public:
     static constexpr auto kEndian = boost::endian::order::native;
 
     using ResultType = std::array<std::uint8_t, 64>;
 
-    OpensslSha512Hasher() noexcept;
+    /**
+     * @brief Start a new message.
+     *
+     * @throws std::bad_alloc If memory runs out.
+     */
+    Sha512Hasher();
 
+    /**
+     * @brief Append bytes to the message.
+     *
+     * @param data The bytes to append. May be null if size is zero.
+     * @param size The number of bytes to append.
+     */
     void
     operator()(void const* data, std::size_t size) noexcept;
 
+    /**
+     * @brief Finish the message and return its digest.
+     *
+     * @return The SHA-512 digest of all bytes appended so far.
+     * @note The hasher is finished afterwards. Do not append to it or convert it again.
+     */
     explicit
     operator ResultType() noexcept;
 };
 
 /**
- * SHA-256 digest
+ * @brief SHA-256 digest.
  *
- * @note This uses the OpenSSL implementation
+ * The hasher owns an OpenSSL digest context on the heap, which holds the state. The hasher can be
+ * moved but not copied. A moved-from hasher can only be destroyed or assigned to. OpenSSL clears
+ * the state when the hasher is destroyed.
+ *
+ * @note If memory runs out while the hasher starts, the constructor throws std::bad_alloc. Any
+ *       other OpenSSL failure stops the process with logicError, with the OpenSSL error text in
+ *       the message. The hasher never returns a wrong digest.
  */
-class OpensslSha256Hasher
+class Sha256Hasher
 {
-    detail::OpaqueStorage<112> ctx_;
+    detail::EvpMdCtxPtr ctx_;
 
 public:
     static constexpr auto kEndian = boost::endian::order::native;
 
     using ResultType = std::array<std::uint8_t, 32>;
 
-    OpensslSha256Hasher() noexcept;
+    /**
+     * @brief Start a new message.
+     *
+     * @throws std::bad_alloc If memory runs out.
+     */
+    Sha256Hasher();
 
+    /**
+     * @brief Append bytes to the message.
+     *
+     * @param data The bytes to append. May be null if size is zero.
+     * @param size The number of bytes to append.
+     */
     void
     operator()(void const* data, std::size_t size) noexcept;
 
+    /**
+     * @brief Finish the message and return its digest.
+     *
+     * @return The SHA-256 digest of all bytes appended so far.
+     * @note The hasher is finished afterwards. Do not append to it or convert it again.
+     */
     explicit
     operator ResultType() noexcept;
 };
 
-//------------------------------------------------------------------------------
+/**
+ * @brief RIPEMD-160 digest.
+ *
+ * The hasher owns an OpenSSL digest context on the heap, which holds the state. The hasher can be
+ * moved but not copied. A moved-from hasher can only be destroyed or assigned to. OpenSSL clears
+ * the state when the hasher is destroyed.
+ *
+ * @note If memory runs out while the hasher starts, the constructor throws std::bad_alloc. Any
+ *       other OpenSSL failure stops the process with logicError, with the OpenSSL error text in
+ *       the message. The hasher never returns a wrong digest.
+ */
+class Ripemd160Hasher
+{
+    detail::EvpMdCtxPtr ctx_;
 
-using Sha256Hasher = OpensslSha256Hasher;
-using Sha512Hasher = OpensslSha512Hasher;
+public:
+    static constexpr auto kEndian = boost::endian::order::native;
+
+    using ResultType = std::array<std::uint8_t, 20>;
+
+    /**
+     * @brief Start a new message.
+     *
+     * @throws std::bad_alloc If memory runs out.
+     */
+    Ripemd160Hasher();
+
+    /**
+     * @brief Append bytes to the message.
+     *
+     * @param data The bytes to append. May be null if size is zero.
+     * @param size The number of bytes to append.
+     */
+    void
+    operator()(void const* data, std::size_t size) noexcept;
+
+    /**
+     * @brief Finish the message and return its digest.
+     *
+     * @return The RIPEMD-160 digest of all bytes appended so far.
+     * @note The hasher is finished afterwards. Do not append to it or convert it again.
+     */
+    explicit
+    operator ResultType() noexcept;
+};
 
 //------------------------------------------------------------------------------
 
@@ -163,17 +206,32 @@ class RipeshaHasher
 {
     Sha256Hasher h_;
 
+    // The hasher for the second step. It is a member so that the conversion allocates nothing.
+    Ripemd160Hasher ripemd_;
+
 public:
     static constexpr auto kEndian = boost::endian::order::native;
 
     using ResultType = std::array<std::uint8_t, 20>;
 
+    /**
+     * @brief Append bytes to the message.
+     *
+     * @param data The bytes to append. May be null if size is zero.
+     * @param size The number of bytes to append.
+     */
     void
     operator()(void const* data, std::size_t size) noexcept
     {
         h_(data, size);
     }
 
+    /**
+     * @brief Finish the message and return its digest.
+     *
+     * @return The RIPEMD-160 digest of the SHA-256 digest of all bytes appended so far.
+     * @note The hasher is finished afterwards. Do not append to it or convert it again.
+     */
     explicit
     operator ResultType() noexcept;
 };
@@ -187,6 +245,10 @@ namespace detail {
  *
  * The SHA512-Half is the first 256 bits of the
  * SHA-512 digest of the message.
+ *
+ * The SHA-512 hasher clears its state when it is destroyed, for both values of Secure.
+ *
+ * @tparam Secure If true, the hasher also clears its temporary copy of the full SHA-512 digest.
  */
 template <bool Secure>
 class BasicSha512HalfHasher
@@ -198,23 +260,31 @@ public:
 
     using ResultType = UInt256;
 
-    ~BasicSha512HalfHasher()
-    {
-        if constexpr (Secure)
-            secureErase(&h_, sizeof(h_));
-    }
-
+    /**
+     * @brief Append bytes to the message.
+     *
+     * @param data The bytes to append. May be null if size is zero.
+     * @param size The number of bytes to append.
+     */
     void
     operator()(void const* data, std::size_t size) noexcept
     {
         h_(data, size);
     }
 
+    /**
+     * @brief Finish the message and return its digest.
+     *
+     * @return The first 256 bits of the SHA-512 digest of all bytes appended so far.
+     */
     explicit
     operator ResultType() noexcept
     {
-        auto const digest = Sha512Hasher::ResultType(h_);
-        return ResultType::fromVoid(digest.data());
+        auto digest = Sha512Hasher::ResultType(h_);
+        auto const half = ResultType::fromVoid(digest.data());
+        if constexpr (Secure)
+            secureErase(digest.data(), digest.size());
+        return half;
     }
 };
 
@@ -229,6 +299,10 @@ using Sha512HalfHasherS = detail::BasicSha512HalfHasher<true>;
 
 /**
  * Returns the SHA512-Half of a series of objects.
+ *
+ * @tparam Args The types of the objects, each with a hash_append overload.
+ * @param args The objects to hash, in order.
+ * @return The first 256 bits of the SHA-512 digest of the objects.
  */
 template <class... Args>
 Sha512HalfHasher::ResultType
@@ -246,6 +320,10 @@ sha512Half(Args const&... args)
  * Postconditions:
  *     Temporary memory storing copies of
  *     input messages will be cleared.
+ *
+ * @tparam Args The types of the objects, each with a hash_append overload.
+ * @param args The objects to hash, in order.
+ * @return The first 256 bits of the SHA-512 digest of the objects.
  */
 template <class... Args>
 Sha512HalfHasherS::ResultType
