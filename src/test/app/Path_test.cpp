@@ -1960,9 +1960,9 @@ public:
         auto const createPathElements = [](auto const& account1, auto const& account2) {
             auto base = STPath{};
             base.pushBack(
-                STPathElement{STPathElement::TypeAccount, account1, xrpCurrency(), account1});
+                STPathElement{STPathElementType::Account, account1, xrpCurrency(), account1});
             auto const tail =
-                STPathElement{STPathElement::TypeAccount, account2, xrpCurrency(), account2};
+                STPathElement{STPathElementType::Account, account2, xrpCurrency(), account2};
             return std::make_pair(base, tail);
         };
 
@@ -2046,7 +2046,7 @@ public:
 
         auto const makePath = [](AccountID const& account) {
             auto p = STPath{};
-            p.pushBack(STPathElement{STPathElement::TypeAccount, account, xrpCurrency(), account});
+            p.pushBack(STPathElement{STPathElementType::Account, account, xrpCurrency(), account});
             return p;
         };
 
@@ -2155,7 +2155,7 @@ public:
         BEAST_EXPECT(seen.size() == 2);
 
         // The other half of the invariant: equal elements must hash equally.
-        // STPathElement::operator== masks type_ down to the TypeAccount bit, so
+        // STPathElement::operator== masks type_ down to the Account bit, so
         // elements whose remaining type bits differ still compare equal --
         // hashing the full type_ would give them distinct hashes and silently
         // defeat deduplication.
@@ -2163,14 +2163,14 @@ public:
         static constexpr AccountID kIssuer{"1D7E4B90C2A6F3851E0B9D47A2C5F8136E0A4B7D"};
 
         auto const equivalent = std::vector<std::pair<STPathElement, STPathElement>>{
-            // forceAsset toggles TypeCurrency on an XRP asset.
+            // forceAsset toggles the Currency bit on an XRP asset.
             {
                 STPathElement{kAccount, PathAsset{xrpCurrency()}, kIssuer, true},
                 STPathElement{kAccount, PathAsset{xrpCurrency()}, kIssuer, false},
             },
             // An explicit type mask vs. one derived from the populated fields.
             {
-                STPathElement{STPathElement::TypeAccount, kAccount, xrpCurrency(), kIssuer},
+                STPathElement{STPathElementType::Account, kAccount, xrpCurrency(), kIssuer},
                 STPathElement{kAccount, PathAsset{xrpCurrency()}, kIssuer, false},
             },
         };
@@ -2188,6 +2188,33 @@ public:
             equal.emplace(lhsPath);
             equal.emplace(rhsPath);
             BEAST_EXPECT(equal.size() == 1);
+        }
+
+        // The converse: the Account bit is the one type bit that does take
+        // part in equality. Elements whose fields are identical and which
+        // differ only in that bit are distinct, and must not be deduplicated.
+        {
+            auto const withAccount =
+                STPathElement{STPathElementType::Account, kAccount, xrpCurrency(), kIssuer};
+            auto const withoutAccount =
+                STPathElement{STPathElementType::None, kAccount, xrpCurrency(), kIssuer};
+
+            BEAST_EXPECT(withAccount.getAccountID() == withoutAccount.getAccountID());
+            BEAST_EXPECT(withAccount.getPathAsset() == withoutAccount.getPathAsset());
+            BEAST_EXPECT(withAccount.getIssuerID() == withoutAccount.getIssuerID());
+            BEAST_EXPECT(withAccount.isType(STPathElementType::Account));
+            BEAST_EXPECT(!withoutAccount.isType(STPathElementType::Account));
+
+            BEAST_EXPECT(!(withAccount == withoutAccount));
+
+            auto const withPath = path({withAccount});
+            auto const withoutPath = path({withoutAccount});
+            BEAST_EXPECT(!(withPath == withoutPath));
+
+            auto distinct = HardenedHashSet<STPath>{};
+            distinct.emplace(withPath);
+            distinct.emplace(withoutPath);
+            BEAST_EXPECT(distinct.size() == 2);
         }
     }
 
