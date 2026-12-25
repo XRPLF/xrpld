@@ -185,7 +185,7 @@ namespace detail {
  * a virtual base, and casts that drop cv-qualifiers.
  */
 template <class Derived, class Base>
-concept StaticDowncastable = std::is_polymorphic_v<Base> && std::derived_from<Derived, Base> &&
+concept ValidDowncast = std::is_polymorphic_v<Base> && std::derived_from<Derived, Base> &&
     requires(Base* p) { static_cast<Derived*>(p); };
 
 }  // namespace detail
@@ -212,8 +212,8 @@ concept StaticDowncastable = std::is_polymorphic_v<Base> && std::derived_from<De
 /** @{ */
 template <class Dest, class Src>
     requires(
-        std::is_pointer_v<Dest> && detail::StaticDowncastable<std::remove_pointer_t<Dest>, Src>)
-inline Dest
+        std::is_pointer_v<Dest> && detail::ValidDowncast<std::remove_pointer_t<Dest>, Src>)
+Dest
 safeDowncast(Src* s) noexcept
 {
     XRPL_ASSERT(dynamic_cast<Dest>(s) == s, "xrpl::safeDowncast : valid downcast");
@@ -223,8 +223,8 @@ safeDowncast(Src* s) noexcept
 template <class Dest, class Src>
     requires(
         std::is_lvalue_reference_v<Dest> &&
-        detail::StaticDowncastable<std::remove_reference_t<Dest>, Src>)
-inline Dest
+        detail::ValidDowncast<std::remove_reference_t<Dest>, Src>)
+Dest
 safeDowncast(Src& s) noexcept
 {
     return *safeDowncast<std::add_pointer_t<std::remove_reference_t<Dest>>>(std::addressof(s));
