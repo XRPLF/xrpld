@@ -49,7 +49,7 @@ struct IntegerWrapper
 struct BoolSignum
 {
     [[nodiscard]] bool
-    signum() const
+    signum() const  // NOLINT(readability-convert-member-functions-to-static)
     {
         return false;
     }
@@ -58,7 +58,7 @@ struct BoolSignum
 struct UnsignedSignum
 {
     [[nodiscard]] unsigned int
-    signum() const
+    signum() const  // NOLINT(readability-convert-member-functions-to-static)
     {
         return 0;
     }
