@@ -443,11 +443,11 @@ TEST(DigestKnownAnswerTest, ripemd160_at_the_block_boundaries)
 // public key.
 TEST(DigestKnownAnswerTest, ripesha_gives_the_master_account_id)
 {
-    std::array<std::uint8_t, 33> const publicKey = {
+    auto const publicKey = std::to_array<std::uint8_t>({
         0x03, 0x30, 0xe7, 0xfc, 0x9d, 0x56, 0xbb, 0x25, 0xd6, 0x89, 0x3b,
         0xa3, 0xf3, 0x17, 0xae, 0x5b, 0xcf, 0x33, 0xb3, 0x29, 0x1b, 0xd6,
         0x3d, 0xb3, 0x26, 0x54, 0xa3, 0x13, 0x22, 0x2f, 0x7f, 0xd0, 0x20,
-    };
+    });
     RipeshaHasher h;
     h(publicKey.data(), publicKey.size());
     EXPECT_EQ(hexDigest(h), "b5f762798a53d543a014caf8b297cff8f2f937e8");
