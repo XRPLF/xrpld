@@ -336,7 +336,8 @@ public:
                 }) != cfg.end())
         {
             throw std::runtime_error(
-                "SlabAllocatorSet<" + boost::core::type_name<Type>() + ">: duplicate slab size");
+                std::format(
+                    "SlabAllocatorSet<{}>: duplicate slab size", boost::core::type_name<Type>()));
         }
 
         for (auto const& c : cfg)
