@@ -577,6 +577,64 @@ class ServerStatus_test : public beast::unit_test::Suite, public beast::test::En
         doHTTPRequest(env, yield, secure, resp, ec, to_string(jr), auth);
         BEAST_EXPECT(resp.result() == boost::beast::http::status::ok);
         BEAST_EXPECT(!resp.body().empty());
+
+        // The requests below are assembled here, header by header, so that a
+        // header can be sent more than once and its name spelled in any case.
+        // NOLINTBEGIN(bugprone-unchecked-optional-access)
+        auto const ip = section.get<std::string>(Keys::kIp).value();
+        auto const port = section.get<std::uint16_t>(Keys::kPort).value();
+        // NOLINTEND(bugprone-unchecked-optional-access)
+
+        using Headers = std::vector<std::pair<std::string, std::string>>;
+        using boost::beast::http::status;
+
+        // Sends the request with the given headers, in the order given, and
+        // returns the status of the response. Every call uses a response of
+        // its own, so that a request which fails cannot report the status of
+        // an earlier one.
+        auto const send = [&](Headers const& headers) {
+            auto req = makeHTTPRequest(ip, port, to_string(jr), {});
+            for (auto const& [name, value] : headers)
+                req.insert(name, value);
+
+            boost::beast::http::response<boost::beast::http::string_body> reply;
+            boost::system::error_code error;
+            doRequest(yield, req, ip, port, secure, reply, error);
+
+            if (!BEAST_EXPECTS(!error, error.message()))
+                return status::unknown;
+
+            return reply.result();
+        };
+
+        auto const token = base64Encode(user + ":" + pass);
+        auto const good = "Basic " + token;
+        auto const bad = "Basic " + base64Encode(user + ":badpass");
+
+        // The name of the header is not case sensitive.
+        BEAST_EXPECT(send({{"authorization", good}}) == status::ok);
+        BEAST_EXPECT(send({{"AUTHORIZATION", good}}) == status::ok);
+        BEAST_EXPECT(send({{"authorization", bad}}) == status::forbidden);
+        BEAST_EXPECT(send({{"AUTHORIZATION", bad}}) == status::forbidden);
+
+        // When the header is sent more than once, the first one decides and
+        // the others are not looked at.
+        BEAST_EXPECT(send({{"Authorization", good}, {"Authorization", bad}}) == status::ok);
+        BEAST_EXPECT(send({{"Authorization", bad}, {"Authorization", good}}) == status::forbidden);
+
+        // That holds when the names differ in case as well: they name the
+        // same header.
+        BEAST_EXPECT(send({{"AUTHORIZATION", good}, {"authorization", bad}}) == status::ok);
+        BEAST_EXPECT(send({{"authorization", bad}, {"AUTHORIZATION", good}}) == status::forbidden);
+
+        // Spaces and tabs between the scheme and the credentials are ignored.
+        BEAST_EXPECT(send({{"Authorization", "Basic   " + token}}) == status::ok);
+        BEAST_EXPECT(send({{"Authorization", "Basic \t" + token}}) == status::ok);
+        BEAST_EXPECT(send({{"Authorization", "Basic \t \t" + token}}) == status::ok);
+        BEAST_EXPECT(send({{"Authorization", "Basic \t " + bad.substr(6)}}) == status::forbidden);
+
+        // The scheme has to be followed by a space. A tab does not do.
+        BEAST_EXPECT(send({{"Authorization", "Basic\t" + token}}) == status::forbidden);
     }
 
     void
