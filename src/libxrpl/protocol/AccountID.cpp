@@ -103,8 +103,13 @@ static_assert(sizeof(CachedAccountID) == 64 && alignof(CachedAccountID) == 64);
  * distributed, and a collision carries no additional cost.
  *
  * The size is a power of 2 so that the index calculation is cheap.
+ *
+ * Any references to this variable are compiled out when the cache
+ * is disabled (i.e. kCacheAccountIDs == false) and the table will
+ * not even be emitted. Some compilers will warn that the variable
+ * is unused, hence the `[[maybe_unused]]` tag.
  */
-constinit std::array<CachedAccountID, 65536> gAccountIdCache{};
+[[maybe_unused]] constinit std::array<CachedAccountID, 65536> gAccountIdCache{};
 
 }  // namespace
 
