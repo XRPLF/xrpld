@@ -211,8 +211,7 @@ concept ValidDowncast = std::is_polymorphic_v<Base> && std::derived_from<Derived
  */
 /** @{ */
 template <class Dest, class Src>
-    requires(
-        std::is_pointer_v<Dest> && detail::ValidDowncast<std::remove_pointer_t<Dest>, Src>)
+    requires(std::is_pointer_v<Dest> && detail::ValidDowncast<std::remove_pointer_t<Dest>, Src>)
 Dest
 safeDowncast(Src* s) noexcept
 {
