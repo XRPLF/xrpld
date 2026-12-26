@@ -11,6 +11,21 @@
 
 namespace xrpl {
 
+namespace detail {
+
+/**
+ * An integer type that the cast helpers accept.
+ *
+ * Any integral type that is no wider than @c std::intmax_t. A wider type
+ * cannot have its bounds widened to a standard integer type, which is how
+ * @ref SafeToCast compares ranges, so none of the helpers accept one. Use
+ * a plain static_cast for those.
+ */
+template <typename T>
+concept SupportedIntegral = std::is_integral_v<T> && sizeof(T) <= sizeof(std::intmax_t);
+
+}  // namespace detail
+
 /**
  * Every value of @p Src can be represented by @p Dest.
  *
@@ -27,33 +42,29 @@ namespace xrpl {
  * all type bounds to the maximum-width integer type while preserving
  * signedness.
  *
- * @note Extended integer types, like __int128 on gcc, cannot be safely
- *       widened to a standard integer type, so the concept will reject
- *       them.
+ * @note The bounds are only compared for types that are no wider than
+ *       @c std::intmax_t. The conjunction stops at the first operand
+ *       that is not satisfied, so the comparison is never evaluated
+ *       for a wider type.
  */
 template <typename Src, typename Dest>
-concept SafeToCast = std::is_integral_v<Src> && std::is_integral_v<Dest> && [] consteval {
-    using WideSrc = std::conditional_t<std::is_signed_v<Src>, std::intmax_t, std::uintmax_t>;
-    using WideDest = std::conditional_t<std::is_signed_v<Dest>, std::intmax_t, std::uintmax_t>;
+concept SafeToCast =
+    detail::SupportedIntegral<Src> && detail::SupportedIntegral<Dest> && [] consteval {
+        using WideSrc = std::conditional_t<std::is_signed_v<Src>, std::intmax_t, std::uintmax_t>;
+        using WideDest = std::conditional_t<std::is_signed_v<Dest>, std::intmax_t, std::uintmax_t>;
 
-    // Note: this guard must be an evaluated branch, and not a
-    // static_assert. The lambda body is outside the immediate
-    // context, so a substitution-time failure here would be a
-    // hard error rather than leaving the concept unsatisfied.
-    if constexpr (sizeof(Src) > sizeof(WideSrc) || sizeof(Dest) > sizeof(WideDest))
-    {
-        return false;
-    }
-    else
-    {
+        // SupportedIntegral guarantees this before the lambda is evaluated.
+        // Widening a larger type would wrap its bounds and give the wrong
+        // answer, so fail loudly if that guarantee is ever removed.
+        static_assert(sizeof(Src) <= sizeof(WideSrc) && sizeof(Dest) <= sizeof(WideDest));
+
         return std::cmp_less_equal(
                    static_cast<WideDest>(std::numeric_limits<Dest>::min()),
                    static_cast<WideSrc>(std::numeric_limits<Src>::min())) &&
             std::cmp_greater_equal(
                    static_cast<WideDest>(std::numeric_limits<Dest>::max()),
                    static_cast<WideSrc>(std::numeric_limits<Src>::max()));
-    }
-}();
+    }();
 
 /**
  * Compile-time-checked static_cast that rejects non-value preserving casts.
@@ -64,7 +75,7 @@ concept SafeToCast = std::is_integral_v<Src> && std::is_integral_v<Dest> && [] c
  */
 /** @{ */
 template <typename Dest, typename Src>
-    requires(std::is_integral_v<Dest> && std::is_integral_v<Src>)
+    requires(detail::SupportedIntegral<Dest> && detail::SupportedIntegral<Src>)
 constexpr Dest
 safeCast(Src s) noexcept
 {
@@ -74,7 +85,7 @@ safeCast(Src s) noexcept
 }
 
 template <typename Dest, typename Src>
-    requires(std::is_enum_v<Dest> && std::is_integral_v<Src>)
+    requires(std::is_enum_v<Dest> && detail::SupportedIntegral<Src>)
 constexpr Dest
 safeCast(Src s) noexcept
 {
@@ -82,7 +93,7 @@ safeCast(Src s) noexcept
 }
 
 template <typename Dest, typename Src>
-    requires(std::is_integral_v<Dest> && std::is_enum_v<Src>)
+    requires(detail::SupportedIntegral<Dest> && std::is_enum_v<Src>)
 constexpr Dest
 safeCast(Src s) noexcept
 {
@@ -108,7 +119,7 @@ safeCast(Src s) noexcept
  */
 /** @{ */
 template <typename Dest, typename Src>
-    requires(std::is_integral_v<Dest> && std::is_integral_v<Src>)
+    requires(detail::SupportedIntegral<Dest> && detail::SupportedIntegral<Src>)
 constexpr Dest
 unsafeCast(Src s) noexcept
 {
@@ -118,7 +129,7 @@ unsafeCast(Src s) noexcept
 }
 
 template <typename Dest, typename Src>
-    requires(std::is_enum_v<Dest> && std::is_integral_v<Src>)
+    requires(std::is_enum_v<Dest> && detail::SupportedIntegral<Src>)
 constexpr Dest
 unsafeCast(Src s) noexcept
 {
@@ -126,7 +137,7 @@ unsafeCast(Src s) noexcept
 }
 
 template <typename Dest, typename Src>
-    requires(std::is_integral_v<Dest> && std::is_enum_v<Src>)
+    requires(detail::SupportedIntegral<Dest> && std::is_enum_v<Src>)
 constexpr Dest
 unsafeCast(Src s) noexcept
 {
@@ -151,7 +162,7 @@ unsafeCast(Src s) noexcept
  */
 /** @{ */
 template <typename Dest, typename Src>
-    requires(std::is_integral_v<Dest> && std::is_integral_v<Src>)
+    requires(detail::SupportedIntegral<Dest> && detail::SupportedIntegral<Src>)
 constexpr Dest
 checkedCast(Src s) noexcept
 {
@@ -159,7 +170,7 @@ checkedCast(Src s) noexcept
 }
 
 template <typename Dest, typename Src>
-    requires(std::is_enum_v<Dest> && std::is_integral_v<Src>)
+    requires(std::is_enum_v<Dest> && detail::SupportedIntegral<Src>)
 constexpr Dest
 checkedCast(Src s) noexcept
 {
@@ -167,7 +178,7 @@ checkedCast(Src s) noexcept
 }
 
 template <typename Dest, typename Src>
-    requires(std::is_integral_v<Dest> && std::is_enum_v<Src>)
+    requires(detail::SupportedIntegral<Dest> && std::is_enum_v<Src>)
 constexpr Dest
 checkedCast(Src s) noexcept
 {
