@@ -4,17 +4,18 @@
 #pragma once
 
 #include <xrpl/basics/ByteUtilities.h>
-#include <xrpl/beast/type_name.h>
 #include <xrpl/beast/utility/instrumentation.h>
 
 #include <boost/align.hpp>
 #include <boost/container/static_vector.hpp>
+#include <boost/core/type_name.hpp>
 #include <boost/predef.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
@@ -336,7 +337,8 @@ public:
                 }) != cfg.end())
         {
             throw std::runtime_error(
-                "SlabAllocatorSet<" + beast::typeName<Type>() + ">: duplicate slab size");
+                std::format(
+                    "SlabAllocatorSet<{}>: duplicate slab size", boost::core::type_name<Type>()));
         }
 
         for (auto const& c : cfg)
