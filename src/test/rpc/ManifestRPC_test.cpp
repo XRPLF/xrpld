@@ -32,6 +32,18 @@ public:
             BEAST_EXPECT(info[jss::result][jss::error_code] == RpcInvalidParams);
             BEAST_EXPECT(info[jss::result][jss::error_message] == "Missing field 'public_key'.");
         }
+        for (auto const* request :
+             {R"({"public_key":null})",
+              R"({"public_key":12345})",
+              R"({"public_key":true})",
+              R"({"public_key":[]})",
+              R"({"public_key":{}})"})
+        {
+            auto const result = env.rpc("json", "manifest", request)[jss::result];
+            BEAST_EXPECT(result[jss::error] == "invalidParams");
+            BEAST_EXPECT(result[jss::error_code] == RpcInvalidParams);
+            BEAST_EXPECT(result[jss::error_message] == "Invalid field 'public_key', not a string.");
+        }
         {
             // manifest with malformed public key
             auto const info = env.rpc(
