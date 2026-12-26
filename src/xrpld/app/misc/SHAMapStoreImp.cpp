@@ -881,7 +881,7 @@ SHAMapStoreImp::stop()
 std::optional<LedgerIndex>
 SHAMapStoreImp::minimumOnline() const
 {
-    if (deleteInterval_)
+    if (deleteInterval_ != 0u)
     {
         // Rotation bounds what is kept online. minimumOnline_ is one past the
         // last ledger deleted; 0 means no rotation has run yet, and then the
