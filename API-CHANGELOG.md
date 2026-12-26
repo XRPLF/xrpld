@@ -24,6 +24,10 @@ This version is supported by all `xrpld` versions. For WebSocket and HTTP JSON-R
 
 ## Unreleased
 
+### Behavior changes
+
+- HTTP Basic authentication, on a port configured with a `user` and a `password`: A request that carries more than one `Authorization` header is now judged by the first of them; it used to be judged by the last. Such a request can therefore get a different answer (HTTP 200 or 403) than before. A request with a single `Authorization` header is handled as before. ([#9060](https://github.com/XRPLF/xrpld/pull/9060))
+
 ### Bugfixes
 
 - `log_level`: The `severity` and `partition` parameters now return `invalidParams` when supplied with non-string values, instead of causing an internal error. ([#7595](https://github.com/XRPLF/xrpld/pull/7595))
