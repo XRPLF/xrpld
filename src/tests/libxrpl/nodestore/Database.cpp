@@ -18,8 +18,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -297,6 +299,174 @@ TEST(NodeStoreDatabase, stop_completes_every_read_once)
     EXPECT_TRUE(blocked.null);
     EXPECT_EQ(queued.calls, 1);
     EXPECT_EQ(late.calls, 1);
+}
+
+namespace {
+
+// What became of one read: how often its callback ran, and with what.
+struct ReadOutcome
+{
+    std::atomic<int> calls{0};
+    std::atomic<bool> null{false};
+    std::atomic<bool> matched{false};
+};
+
+// The number of reads that the tests below post for one hash. The first one
+// links a new entry into the queue; every other one finds the hash queued
+// already and has to join that entry.
+constexpr std::size_t kReadsOfOneHash = 3;
+
+// Stores one object in the database and returns it.
+[[nodiscard]] std::shared_ptr<NodeObject>
+storeOneObject(Database& db)
+{
+    auto const batch = createPredictableBatch(1, kSeedValue);
+    storeBatch(db, batch);
+    return batch.front();
+}
+
+}  // namespace
+
+// Reads for a hash that is already queued join the entry of that hash. When
+// the read thread gets to it, each of them completes once, with the object.
+TEST(NodeStoreDatabase, reads_of_a_queued_hash_complete_once_with_the_object)
+{
+    DummyScheduler scheduler;
+    TempDir const nodeDb;
+    Section nodeParams;
+    nodeParams.set("type", "memory");
+    nodeParams.set("path", nodeDb.path());
+    beast::Journal const journal(TestSink::instance());
+
+    // One read thread, so a callback that blocks parks the whole queue.
+    auto db = Manager::instance().makeDatabase(megabytes(4), scheduler, 1, nodeParams, journal);
+
+    auto const expected = storeOneObject(*db);
+
+    std::array<ReadOutcome, kReadsOfOneHash> reads;
+    std::atomic<bool> entered{false};
+    std::atomic<bool> released{false};
+
+    // ASSERT_TRUE below returns early. Release the parked callback and join the read thread
+    // before the locals the callbacks capture go out of scope.
+    ScopeExit const finish{[&] {
+        released = true;
+        db->stop();
+    }};
+
+    // This read parks the read thread inside its callback until the test releases it.
+    db->asyncFetch(UInt256{1}, 1, [&](std::shared_ptr<NodeObject> const&) {
+        entered = true;
+        while (!released)
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    });
+    ASSERT_TRUE(waitFor([&] { return entered.load(); }));
+
+    // With the thread parked, all of these stay in the queue, under one hash.
+    for (auto& read : reads)
+    {
+        db->asyncFetch(
+            expected->getHash(),
+            1,
+            [outcome = &read, &expected](std::shared_ptr<NodeObject> const& object) {
+                // The result is published before the count, so a reader that sees the count
+                // sees it.
+                outcome->null = object == nullptr;
+                outcome->matched = object != nullptr && isSame(object, expected);
+                ++outcome->calls;
+            });
+    }
+
+    for (auto const& read : reads)
+        EXPECT_EQ(read.calls.load(), 0);
+
+    released = true;
+    EXPECT_TRUE(waitFor([&] {
+        return std::ranges::all_of(reads, [](ReadOutcome const& read) { return read.calls == 1; });
+    }));
+
+    // stop() waits for the read thread, so nothing can run after it returns.
+    db->stop();
+
+    for (auto const& read : reads)
+    {
+        EXPECT_EQ(read.calls.load(), 1);
+        EXPECT_FALSE(read.null.load());
+        EXPECT_TRUE(read.matched.load());
+    }
+}
+
+// Reads for a hash that is already queued join the entry of that hash. When
+// stop() drains the queue, each of them completes once, with no object.
+TEST(NodeStoreDatabase, reads_of_a_queued_hash_complete_once_when_stopped)
+{
+    DummyScheduler scheduler;
+    TempDir const nodeDb;
+    Section nodeParams;
+    nodeParams.set("type", "memory");
+    nodeParams.set("path", nodeDb.path());
+    beast::Journal const journal(TestSink::instance());
+
+    // One read thread, so a callback that blocks parks the whole queue.
+    auto db = Manager::instance().makeDatabase(megabytes(4), scheduler, 1, nodeParams, journal);
+
+    // The object is in the database, so a read that did reach it would find it. A read which
+    // completes with no object can only have been completed by stop().
+    auto const expected = storeOneObject(*db);
+
+    std::array<ReadOutcome, kReadsOfOneHash> reads;
+    std::atomic<bool> entered{false};
+    std::atomic<bool> released{false};
+
+    // ASSERT_TRUE below returns early. Release the parked callback and join the read thread
+    // before the locals the callbacks capture go out of scope.
+    ScopeExit const finish{[&] {
+        released = true;
+        db->stop();
+    }};
+
+    // This read parks the read thread inside its callback until the test releases it.
+    db->asyncFetch(UInt256{1}, 1, [&](std::shared_ptr<NodeObject> const&) {
+        entered = true;
+        while (!released)
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    });
+    ASSERT_TRUE(waitFor([&] { return entered.load(); }));
+
+    // With the thread parked, all of these stay in the queue, under one hash.
+    for (auto& read : reads)
+    {
+        db->asyncFetch(
+            expected->getHash(),
+            1,
+            [outcome = &read, &expected](std::shared_ptr<NodeObject> const& object) {
+                // The result is published before the count, so a reader that sees the count
+                // sees it.
+                outcome->null = object == nullptr;
+                outcome->matched = object != nullptr && isSame(object, expected);
+                ++outcome->calls;
+            });
+    }
+
+    for (auto const& read : reads)
+        EXPECT_EQ(read.calls.load(), 0);
+
+    // stop() closes the queue and completes the queued reads with no object, then waits for the
+    // read thread, which is still parked. So it runs on its own thread.
+    std::thread stopper{[&] { db->stop(); }};
+    EXPECT_TRUE(waitFor([&] {
+        return std::ranges::all_of(reads, [](ReadOutcome const& read) { return read.calls == 1; });
+    }));
+
+    released = true;
+    stopper.join();
+
+    for (auto const& read : reads)
+    {
+        EXPECT_EQ(read.calls.load(), 1);
+        EXPECT_TRUE(read.null.load());
+        EXPECT_FALSE(read.matched.load());
+    }
 }
 
 struct DatabaseImportTest : public ::testing::TestWithParam<std::string>
