@@ -4,15 +4,21 @@
 
 #include <xrpl/basics/ByteUtilities.h>
 #include <xrpl/basics/FileUtilities.h>
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/BasicConfig.h>
 #include <xrpl/nodestore/DummyScheduler.h>
 #include <xrpl/nodestore/Manager.h>
+#include <xrpl/nodestore/NodeObject.h>
+#include <xrpl/nodestore/Types.h>
 
 #include <gtest/gtest.h>
+#include <nudb/error.hpp>
+#include <nudb/store.hpp>
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <string>
@@ -53,6 +59,20 @@ runRoundTrip(Section const& params, std::size_t expectedBlocksize)
 
     backend->close();
     EXPECT_EQ(batch, copy);
+}
+
+// Store `value` as it is, without the encoding that the backend applies.
+void
+insertRaw(std::string const& path, UInt256 const& key, std::vector<std::uint8_t> const& value)
+{
+    nudb::store db;
+    nudb::error_code ec;
+    db.open(path + "/nudb.dat", path + "/nudb.key", path + "/nudb.log", ec);
+    ASSERT_FALSE(ec) << ec.message();
+    db.insert(key.data(), value.data(), value.size(), ec);
+    ASSERT_FALSE(ec) << ec.message();
+    db.close(ec);
+    ASSERT_FALSE(ec) << ec.message();
 }
 
 }  // namespace
@@ -259,6 +279,51 @@ TEST(NuDBFactory, configuration_parsing)
         beast::Journal const journal(sink);
         DummyScheduler scheduler;
         EXPECT_ANY_THROW(Manager::instance().makeBackend(params, megabytes(4), scheduler, journal));
+    }
+}
+
+TEST(NuDBFactory, undecodable_record_is_corrupt)
+{
+    // The first byte is the type of the encoding.
+    std::vector<std::pair<std::string, std::vector<std::uint8_t>>> const kRecords = {
+        {"lz4 payload", {1, 100, 0xff, 0xff, 0xff, 0xff}},
+        {"lz4 without payload", {1, 100}},
+        {"short compressed inner node", {2, 0x80, 0x00, 1, 2, 3}},
+        {"short full inner node", {3, 1, 2, 3}},
+        {"unknown type", {9, 1, 2, 3}},
+        {"incomplete type", {0x80}},
+    };
+
+    for (auto const& [name, record] : kRecords)
+    {
+        SCOPED_TRACE(name);
+        TempDir const tempDir;
+        auto const params = makeSection(tempDir.path());
+        DummyScheduler scheduler;
+        beast::Journal const journal(TestSink::instance());
+        auto const batch = createPredictableBatch(2, 12345);
+        auto const& good = batch[0];
+        auto const& corrupt = batch[1];
+
+        auto backend = Manager::instance().makeBackend(params, megabytes(4), scheduler, journal);
+        backend->open();
+        backend->store(good);
+        backend->close();
+
+        ASSERT_NO_FATAL_FAILURE(insertRaw(tempDir.path(), corrupt->getHash(), record));
+
+        backend->open();
+        std::shared_ptr<NodeObject> object;
+        Status status = Status::Ok;
+        EXPECT_NO_THROW(status = backend->fetch(corrupt->getHash(), &object));
+        EXPECT_EQ(status, Status::DataCorrupt);
+        EXPECT_EQ(object, nullptr);
+
+        // Other records stay readable.
+        EXPECT_EQ(backend->fetch(good->getHash(), &object), Status::Ok);
+        ASSERT_NE(object, nullptr);
+        EXPECT_TRUE(isSame(object, good));
+        backend->close();
     }
 }
 

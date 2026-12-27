@@ -31,6 +31,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -215,7 +216,17 @@ public:
             hash.data(),
             [&hash, pno, &status](void const* data, std::size_t size) {
                 nudb::detail::buffer bf;
-                auto const result = nodeobjectDecompress(data, size, bf);
+                std::pair<void const*, std::size_t> result;
+                try
+                {
+                    result = nodeobjectDecompress(data, size, bf);
+                }
+                catch (std::runtime_error const&)
+                {
+                    // Only the record is bad, so report it like any other corrupt record.
+                    status = Status::DataCorrupt;
+                    return;
+                }
                 DecodedBlob decoded(hash.data(), result.first, result.second);
                 if (!decoded.wasOk())
                 {
