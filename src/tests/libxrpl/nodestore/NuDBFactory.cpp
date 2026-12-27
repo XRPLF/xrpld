@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <utility>
@@ -63,11 +64,18 @@ runRoundTrip(Section const& params, std::size_t expectedBlocksize)
 
 // Store `value` as it is, without the encoding that the backend applies.
 void
-insertRaw(std::string const& path, UInt256 const& key, std::vector<std::uint8_t> const& value)
+insertRaw(
+    std::filesystem::path const& folder,
+    UInt256 const& key,
+    std::vector<std::uint8_t> const& value)
 {
     nudb::store db;
     nudb::error_code ec;
-    db.open(path + "/nudb.dat", path + "/nudb.key", path + "/nudb.log", ec);
+    db.open(
+        (folder / "nudb.dat").string(),
+        (folder / "nudb.key").string(),
+        (folder / "nudb.log").string(),
+        ec);
     ASSERT_FALSE(ec) << ec.message();
     db.insert(key.data(), value.data(), value.size(), ec);
     ASSERT_FALSE(ec) << ec.message();
@@ -282,50 +290,59 @@ TEST(NuDBFactory, configuration_parsing)
     }
 }
 
-TEST(NuDBFactory, undecodable_record_is_corrupt)
+struct UndecodableRecord
 {
+    std::string name;
     // The first byte is the type of the encoding.
-    std::vector<std::pair<std::string, std::vector<std::uint8_t>>> const kRecords = {
-        {"lz4 payload", {1, 100, 0xff, 0xff, 0xff, 0xff}},
-        {"lz4 without payload", {1, 100}},
-        {"short compressed inner node", {2, 0x80, 0x00, 1, 2, 3}},
-        {"short full inner node", {3, 1, 2, 3}},
-        {"unknown type", {9, 1, 2, 3}},
-        {"incomplete type", {0x80}},
-    };
+    std::vector<std::uint8_t> value;
+};
 
-    for (auto const& [name, record] : kRecords)
-    {
-        SCOPED_TRACE(name);
-        TempDir const tempDir;
-        auto const params = makeSection(tempDir.path());
-        DummyScheduler scheduler;
-        beast::Journal const journal(TestSink::instance());
-        auto const batch = createPredictableBatch(2, 12345);
-        auto const& good = batch[0];
-        auto const& corrupt = batch[1];
+class NuDBUndecodableRecord : public testing::TestWithParam<UndecodableRecord>
+{
+};
 
-        auto backend = Manager::instance().makeBackend(params, megabytes(4), scheduler, journal);
-        backend->open();
-        backend->store(good);
-        backend->close();
+TEST_P(NuDBUndecodableRecord, is_reported_as_corrupt)
+{
+    TempDir const tempDir;
+    auto const params = makeSection(tempDir.path());
+    DummyScheduler scheduler;
+    beast::Journal const journal(TestSink::instance());
+    auto const batch = createPredictableBatch(2, 12345);
+    auto const& good = batch[0];
+    auto const& corrupt = batch[1];
 
-        ASSERT_NO_FATAL_FAILURE(insertRaw(tempDir.path(), corrupt->getHash(), record));
+    auto backend = Manager::instance().makeBackend(params, megabytes(4), scheduler, journal);
+    backend->open();
+    backend->store(good);
+    backend->close();
 
-        backend->open();
-        std::shared_ptr<NodeObject> object;
-        Status status = Status::Ok;
-        EXPECT_NO_THROW(status = backend->fetch(corrupt->getHash(), &object));
-        EXPECT_EQ(status, Status::DataCorrupt);
-        EXPECT_EQ(object, nullptr);
+    ASSERT_NO_FATAL_FAILURE(insertRaw(tempDir.path(), corrupt->getHash(), GetParam().value));
 
-        // Other records stay readable.
-        EXPECT_EQ(backend->fetch(good->getHash(), &object), Status::Ok);
-        ASSERT_NE(object, nullptr);
-        EXPECT_TRUE(isSame(object, good));
-        backend->close();
-    }
+    backend->open();
+    std::shared_ptr<NodeObject> object;
+    Status status = Status::Ok;
+    EXPECT_NO_THROW(status = backend->fetch(corrupt->getHash(), &object));
+    EXPECT_EQ(status, Status::DataCorrupt);
+    EXPECT_EQ(object, nullptr);
+
+    // Other records stay readable.
+    EXPECT_EQ(backend->fetch(good->getHash(), &object), Status::Ok);
+    ASSERT_NE(object, nullptr);
+    EXPECT_TRUE(isSame(object, good));
+    backend->close();
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    NuDBFactory,
+    NuDBUndecodableRecord,
+    testing::Values(
+        UndecodableRecord{.name = "lz4_payload", .value = {1, 100, 0xff, 0xff, 0xff, 0xff}},
+        UndecodableRecord{.name = "lz4_without_payload", .value = {1, 100}},
+        UndecodableRecord{.name = "short_compressed_inner_node", .value = {2, 0x80, 0x00, 1, 2, 3}},
+        UndecodableRecord{.name = "short_full_inner_node", .value = {3, 1, 2, 3}},
+        UndecodableRecord{.name = "unknown_type", .value = {9, 1, 2, 3}},
+        UndecodableRecord{.name = "incomplete_type", .value = {0x80}}),
+    [](auto const& info) { return info.param.name; });
 
 TEST(NuDBFactory, data_persistence)
 {
