@@ -4,16 +4,23 @@
 
 #include <xrpl/basics/ByteUtilities.h>
 #include <xrpl/basics/FileUtilities.h>
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/BasicConfig.h>
 #include <xrpl/nodestore/DummyScheduler.h>
 #include <xrpl/nodestore/Manager.h>
+#include <xrpl/nodestore/NodeObject.h>
+#include <xrpl/nodestore/Types.h>
 
 #include <gtest/gtest.h>
+#include <nudb/error.hpp>
+#include <nudb/store.hpp>
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <utility>
@@ -53,6 +60,27 @@ runRoundTrip(Section const& params, std::size_t expectedBlocksize)
 
     backend->close();
     EXPECT_EQ(batch, copy);
+}
+
+// Store `value` as it is, without the encoding that the backend applies.
+void
+insertRaw(
+    std::filesystem::path const& folder,
+    UInt256 const& key,
+    std::vector<std::uint8_t> const& value)
+{
+    nudb::store db;
+    nudb::error_code ec;
+    db.open(
+        (folder / "nudb.dat").string(),
+        (folder / "nudb.key").string(),
+        (folder / "nudb.log").string(),
+        ec);
+    ASSERT_FALSE(ec) << ec.message();
+    db.insert(key.data(), value.data(), value.size(), ec);
+    ASSERT_FALSE(ec) << ec.message();
+    db.close(ec);
+    ASSERT_FALSE(ec) << ec.message();
 }
 
 }  // namespace
@@ -261,6 +289,60 @@ TEST(NuDBFactory, configuration_parsing)
         EXPECT_ANY_THROW(Manager::instance().makeBackend(params, megabytes(4), scheduler, journal));
     }
 }
+
+struct UndecodableRecord
+{
+    std::string name;
+    // The first byte is the type of the encoding.
+    std::vector<std::uint8_t> value;
+};
+
+class NuDBUndecodableRecord : public testing::TestWithParam<UndecodableRecord>
+{
+};
+
+TEST_P(NuDBUndecodableRecord, is_reported_as_corrupt)
+{
+    TempDir const tempDir;
+    auto const params = makeSection(tempDir.path());
+    DummyScheduler scheduler;
+    beast::Journal const journal(TestSink::instance());
+    auto const batch = createPredictableBatch(2, 12345);
+    auto const& good = batch[0];
+    auto const& corrupt = batch[1];
+
+    auto backend = Manager::instance().makeBackend(params, megabytes(4), scheduler, journal);
+    backend->open();
+    backend->store(good);
+    backend->close();
+
+    ASSERT_NO_FATAL_FAILURE(insertRaw(tempDir.path(), corrupt->getHash(), GetParam().value));
+
+    backend->open();
+    std::shared_ptr<NodeObject> object;
+    Status status = Status::Ok;
+    EXPECT_NO_THROW(status = backend->fetch(corrupt->getHash(), &object));
+    EXPECT_EQ(status, Status::DataCorrupt);
+    EXPECT_EQ(object, nullptr);
+
+    // Other records stay readable.
+    EXPECT_EQ(backend->fetch(good->getHash(), &object), Status::Ok);
+    ASSERT_NE(object, nullptr);
+    EXPECT_TRUE(isSame(object, good));
+    backend->close();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    NuDBFactory,
+    NuDBUndecodableRecord,
+    testing::Values(
+        UndecodableRecord{.name = "lz4_payload", .value = {1, 100, 0xff, 0xff, 0xff, 0xff}},
+        UndecodableRecord{.name = "lz4_without_payload", .value = {1, 100}},
+        UndecodableRecord{.name = "short_compressed_inner_node", .value = {2, 0x80, 0x00, 1, 2, 3}},
+        UndecodableRecord{.name = "short_full_inner_node", .value = {3, 1, 2, 3}},
+        UndecodableRecord{.name = "unknown_type", .value = {9, 1, 2, 3}},
+        UndecodableRecord{.name = "incomplete_type", .value = {0x80}}),
+    [](auto const& info) { return info.param.name; });
 
 TEST(NuDBFactory, data_persistence)
 {
