@@ -52,6 +52,7 @@
 #include <boost/beast/core/buffers_prefix.hpp>
 #include <boost/beast/core/buffers_to_string.hpp>
 #include <boost/beast/core/multi_buffer.hpp>
+#include <boost/beast/core/string.hpp>
 #include <boost/beast/http/fields.hpp>
 #include <boost/beast/http/status.hpp>
 #include <boost/beast/http/string_body.hpp>
@@ -62,11 +63,9 @@
 #include <boost/system/detail/error_code.hpp>
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <exception>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <ostream>
@@ -107,25 +106,44 @@ statusRequestResponse(HttpRequestType const& request, boost::beast::http::status
     return handoff;
 }
 
-// VFALCO TODO Rewrite to use boost::beast::http::fields
 static bool
-authorized(Port const& port, std::map<std::string, std::string> const& h)
+authorized(Port const& port, boost::beast::http::fields const& headers)
 {
+    auto const isAuthorized = [&port](std::string_view token) {
+        auto const colon = token.find(':');
+
+        if (colon == std::string_view::npos)
+            return false;
+
+        return token.substr(0, colon) == port.user && token.substr(colon + 1) == port.password;
+    };
+
     if (port.user.empty() || port.password.empty())
         return true;
 
-    auto const it = h.find("authorization");
-    if ((it == h.end()) || (!it->second.starts_with("Basic ")))
+    auto const it = headers.find("authorization");
+
+    if (it == headers.end())
         return false;
-    std::string strUserPass64 = it->second.substr(6);
-    strUserPass64 = trimWhitespace(strUserPass64);
-    std::string const strUserPass = base64Decode(strUserPass64);
-    std::string::size_type const nColon = strUserPass.find(':');
-    if (nColon == std::string::npos)
+
+    std::string_view value = it->value();
+
+    // The name of the scheme is not case sensitive (RFC 7235, section 2.1). A
+    // single space separates it from the credentials.
+    constexpr std::string_view scheme = "Basic ";
+
+    if (!boost::beast::iequals(value.substr(0, scheme.size()), scheme))
         return false;
-    std::string const strUser = strUserPass.substr(0, nColon);
-    std::string const strPassword = strUserPass.substr(nColon + 1);
-    return strUser == port.user && strPassword == port.password;
+
+    value.remove_prefix(scheme.size());
+
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+        value.remove_prefix(1);
+
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+        value.remove_suffix(1);
+
+    return isAuthorized(base64Decode(value));
 }
 
 ServerHandler::ServerHandler(
@@ -279,22 +297,6 @@ makeOutput(Session& session)
     return [&](std::string_view b) { session.write(b.data(), b.size()); };
 }
 
-static std::map<std::string, std::string>
-buildMap(boost::beast::http::fields const& h)
-{
-    std::map<std::string, std::string> c;
-    for (auto const& e : h)
-    {
-        // key cannot be a std::string_view because it needs to be used in
-        // map and along with iterators
-        std::string key(e.name_string());
-        std::ranges::transform(
-            key, key.begin(), [](auto kc) { return std::tolower(static_cast<unsigned char>(kc)); });
-        c[key] = e.value();
-    }
-    return c;
-}
-
 /**
  * Returns the leading bytes of a buffer sequence, cut on a character boundary.
  *
@@ -337,7 +339,7 @@ ServerHandler::onRequest(Session& session)
     }
 
     // Check user/password authorization
-    if (!authorized(session.port(), buildMap(session.request())))
+    if (!authorized(session.port(), session.request()))
     {
         httpReply(403, "Forbidden", makeOutput(session), app_.getJournal("RPC"));
         session.close(true);

@@ -38,10 +38,12 @@
 
 #include <array>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <random>
 #include <regex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -564,19 +566,95 @@ class ServerStatus_test : public beast::unit_test::Suite, public beast::test::En
         auto const section = env.app().config().section(Sections::kPortRpc);
         // NOLINTBEGIN(bugprone-unchecked-optional-access)
         auto const user = section.get<std::string>(Keys::kUser).value();
-        auto const pass = section.get<std::string>(Keys::kPassword).value();
+        auto const password = section.get<std::string>(Keys::kPassword).value();
         // NOLINTEND(bugprone-unchecked-optional-access)
 
         // try with the correct user/pass, but not encoded
-        auth.set("Authorization", "Basic " + user + ":" + pass);
+        auth.set("Authorization", "Basic " + user + ":" + password);
         doHTTPRequest(env, yield, secure, resp, ec, to_string(jr), auth);
         BEAST_EXPECT(resp.result() == boost::beast::http::status::forbidden);
 
         // finally if we use the correct user/pass encoded, we should get a 200
-        auth.set("Authorization", "Basic " + base64Encode(user + ":" + pass));
+        auth.set("Authorization", "Basic " + base64Encode(user + ":" + password));
         doHTTPRequest(env, yield, secure, resp, ec, to_string(jr), auth);
         BEAST_EXPECT(resp.result() == boost::beast::http::status::ok);
         BEAST_EXPECT(!resp.body().empty());
+
+        // The requests below are assembled here, so that a header can be sent
+        // more than once and its name written in any case.
+        // NOLINTBEGIN(bugprone-unchecked-optional-access)
+        auto const ip = section.get<std::string>(Keys::kIp).value();
+        auto const port = section.get<std::uint16_t>(Keys::kPort).value();
+        // NOLINTEND(bugprone-unchecked-optional-access)
+
+        using boost::beast::http::status;
+
+        // Sends a request with one header of the given name for each of the
+        // values, in the order given, and returns the status of the response.
+        // Every call uses a response of its own, so that a request which fails
+        // cannot report the status of an earlier one.
+        auto const send = [&](std::string const& name, auto const&... values) {
+            auto req = makeHTTPRequest(ip, port, to_string(jr), {});
+            (req.insert(name, values), ...);
+
+            boost::beast::http::response<boost::beast::http::string_body> reply;
+            boost::system::error_code error;
+            doRequest(yield, req, ip, port, secure, reply, error);
+
+            if (!BEAST_EXPECTS(!error, error.message()))
+                return status::unknown;
+
+            return reply.result();
+        };
+
+        // Sends `value` as the Authorization header and expects the given
+        // status. The name of the header is not case sensitive, so the request
+        // is made with the name written in three ways.
+        auto const check = [&](std::string const& value, status expected) {
+            for (auto const* name : {"Authorization", "authorization", "AUTHORIZATION"})
+            {
+                BEAST_EXPECTS(send(name, value) == expected, std::string{name} + ": " + value);
+            }
+        };
+
+        // Returns the value of an Authorization header: the name of the method,
+        // then the user name and the password, joined by a colon and encoded.
+        auto const createToken = [](std::string_view method,
+                                    std::string_view username,
+                                    std::string_view secret) -> std::string {
+            return std::format(
+                "{} {}", method, base64Encode(std::format("{}:{}", username, secret)));
+        };
+
+        // The right credentials. The name of the method is not case sensitive.
+        check(createToken("Basic", user, password), status::ok);
+        check(createToken("basic", user, password), status::ok);
+
+        // A wrong password, and a wrong user name.
+        check(createToken("Basic", user, "badpass"), status::forbidden);
+        check(createToken("Basic", "you", password), status::forbidden);
+
+        // An empty user name, an empty password, and both. None of these is
+        // malformed: either part may be empty. They are just not right.
+        check(createToken("Basic", "", password), status::forbidden);
+        check(createToken("Basic", user, ""), status::forbidden);
+        check(createToken("Basic", "", ""), status::forbidden);
+
+        // Credentials with no colon in them, and credentials that go on after
+        // the password.
+        check(std::format("Basic {}", base64Encode("x")), status::forbidden);
+        check(createToken("Basic", user, password + std::string(256, 'x')), status::forbidden);
+
+        // No other method is supported, even with credentials that are right.
+        check(createToken("Bearer", user, password), status::forbidden);
+
+        // When the header is sent more than once, the first one decides and
+        // the others are not looked at.
+        auto const good = createToken("Basic", user, password);
+        auto const bad = createToken("Basic", user, "badpass");
+
+        BEAST_EXPECT(send("Authorization", good, bad) == status::ok);
+        BEAST_EXPECT(send("Authorization", bad, good) == status::forbidden);
     }
 
     void
