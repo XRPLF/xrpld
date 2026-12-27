@@ -217,10 +217,18 @@ Database::asyncFetch(
             return one.extract(one.begin());
         }();
 
-        bool queued = false;
+        // Link the node into the queue. Returns false if the queue has closed.
+        bool const queued = [&] {
+            std::scoped_lock const lock(readLock_);
 
-        if (std::scoped_lock const lock(readLock_); !isStopping())
-        {
+            if (isStopping())
+            {
+                // The queue closed while the node was being built: take the
+                // callback back, so that it can be completed below.
+                cb = std::move(node.mapped().front().second);
+                return false;
+            }
+
             if (auto result = read_.insert(std::move(node)); !result.inserted)
             {
                 // The hash is already queued: add this request to its entry.
@@ -230,17 +238,14 @@ Database::asyncFetch(
                 node = std::move(result.node);
             }
 
-            queued = true;
-        }
+            return true;
+        }();
 
         if (queued)
         {
             readCondVar_.notify_one();
             return;
         }
-
-        // The queue closed while the node was being built.
-        cb = std::move(node.mapped().front().second);
     }
 
     // The queue is closed. Complete the read here, with the lock released.
