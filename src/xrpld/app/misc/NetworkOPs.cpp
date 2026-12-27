@@ -1887,12 +1887,6 @@ NetworkOPsImp::postProcess(
 
     txStatus.transaction->setResult(txStatus.result);
 
-    if (isTemMalformed(txStatus.result))
-    {
-        registry_.get().getHashRouter().setFlags(
-            txStatus.transaction->getID(), HashRouterFlags::BAD);
-    }
-
     bool const addLocal = txStatus.local;
 
     if (isTesSuccess(txStatus.result))
