@@ -71,8 +71,6 @@ public:
         auto const submit = [](Env& env, JTx const& jt) {
             json::Value params{json::ValueType::Object};
             params[jss::tx_blob] = strHex(jt.stx->getSerializer().slice());
-            // Without this, the transaction could be applied from LocalTxs.
-            params[jss::fail_hard] = true;
             auto const result = env.rpc("json", "submit", params.toStyledString());
             return result[jss::result][jss::engine_result].asString();
         };
