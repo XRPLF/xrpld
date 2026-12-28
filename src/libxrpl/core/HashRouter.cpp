@@ -42,17 +42,17 @@ HashRouter::addSuppression(UInt256 const& key)
 bool
 HashRouter::addSuppressionPeer(UInt256 const& key, PeerShortID peer)
 {
-    return addSuppressionPeerWithStatus(key, peer).first;
+    return addSuppressionPeerWithStatus(key, peer).added;
 }
 
-std::pair<bool, std::optional<Stopwatch::TimePoint>>
+HashRouter::SuppressionStatus
 HashRouter::addSuppressionPeerWithStatus(UInt256 const& key, PeerShortID peer)
 {
     std::scoped_lock const lock(mutex_);
 
-    auto result = emplace(key);
-    result.first.addPeer(peer);
-    return {result.second, result.first.relayed()};
+    auto [entry, created] = emplace(key);
+    entry.addPeer(peer);
+    return {.added = created, .relayed = entry.relayed(), .flags = entry.getFlags()};
 }
 
 bool

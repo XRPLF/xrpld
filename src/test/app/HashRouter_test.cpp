@@ -183,6 +183,32 @@ class HashRouter_test : public beast::unit_test::Suite
     }
 
     void
+    testSuppressionStatus()
+    {
+        testcase("Suppression status");
+        using namespace std::chrono_literals;
+        TestStopwatch stopwatch;
+        HashRouter router(getSetup(5s, 1s), stopwatch);
+
+        UInt256 const key(1);
+
+        auto const first = router.addSuppressionPeerWithStatus(key, 1);
+        BEAST_EXPECT(first.added);
+        BEAST_EXPECT(!first.relayed);
+        BEAST_EXPECT(first.flags == HashRouterFlags::UNDEFINED);
+
+        BEAST_EXPECT(router.setFlags(key, HashRouterFlags::BAD));
+        BEAST_EXPECT(router.shouldRelay(key));
+        auto const relayTime = stopwatch.now();
+        ++stopwatch;
+
+        auto const second = router.addSuppressionPeerWithStatus(key, 2);
+        BEAST_EXPECT(!second.added);
+        BEAST_EXPECT(second.relayed == relayTime);
+        BEAST_EXPECT(second.flags == HashRouterFlags::BAD);
+    }
+
+    void
     testSetFlags()
     {
         testcase("Set Flags");
@@ -401,6 +427,7 @@ public:
         testNonExpiration();
         testExpiration();
         testSuppression();
+        testSuppressionStatus();
         testSetFlags();
         testRelay();
         testProcess();

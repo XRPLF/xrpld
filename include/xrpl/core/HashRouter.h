@@ -237,13 +237,33 @@ public:
     addSuppressionPeer(UInt256 const& key, PeerShortID peer);
 
     /**
-     * Add a suppression peer and get message's relay status.
-     * Return pair:
-     * element 1: true if the peer is added.
-     * element 2: optional is seated to the relay time point or
-     * is unseated if has not relayed yet.
+     * The state of an entry, as read by @ref addSuppressionPeerWithStatus.
      */
-    std::pair<bool, std::optional<Stopwatch::TimePoint>>
+    struct SuppressionStatus
+    {
+        /**
+         * True if the key was not in the table before
+         */
+        bool added;
+
+        /**
+         * When the item was last relayed, unseated if it has not been
+         */
+        std::optional<Stopwatch::TimePoint> relayed;
+
+        /**
+         * Flags set on the item
+         */
+        HashRouterFlags flags;
+    };
+
+    /**
+     * Add a suppression peer and get the status of the item.
+     *
+     * Everything is read under one lock, so a caller needs no separate
+     * call to @ref getFlags.
+     */
+    SuppressionStatus
     addSuppressionPeerWithStatus(UInt256 const& key, PeerShortID peer);
 
     bool

@@ -1089,12 +1089,14 @@ private:
      * @param packet The copy received
      * @param key Key of the copy's bytes, from validationUniqueId
      * @param relayed When this node relayed the validation, if it has
+     * @param flags The HashRouter flags of the key
      */
     void
     onDuplicateValidation(
         protocol::TMValidation const& packet,
         UInt256 const& key,
-        std::optional<Stopwatch::TimePoint> const& relayed);
+        std::optional<Stopwatch::TimePoint> const& relayed,
+        HashRouterFlags flags);
 
     /**
      * A validation deserialized from a peer, with its signer's trust status.
