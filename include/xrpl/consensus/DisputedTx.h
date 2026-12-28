@@ -28,14 +28,14 @@ namespace xrpl {
  * Refer to @ref Consensus for details on the template type requirements.
  *
  * @tparam Tx The type for a transaction
- * @tparam NodeId The type for a node identifier
+ * @tparam ParticipantID The type for a node identifier
  */
 
-template <class Tx, class NodeId>
+template <class Tx, class ParticipantID>
 class DisputedTx
 {
     using TxIDT = Tx::ID;
-    using MapT = boost::container::flat_map<NodeId, bool>;
+    using MapT = boost::container::flat_map<ParticipantID, bool>;
 
 public:
     /**
@@ -166,7 +166,7 @@ public:
      * change.)
      */
     [[nodiscard]] bool
-    setVote(NodeId const& peer, bool votesYes);
+    setVote(ParticipantID const& peer, bool votesYes);
 
     /**
      * Remove a peer's vote
@@ -174,7 +174,7 @@ public:
      * @param peer Identifier of peer.
      */
     void
-    unVote(NodeId const& peer);
+    unVote(ParticipantID const& peer);
 
     /**
      * Update our vote given progression of consensus.
@@ -202,7 +202,7 @@ private:
     int nays_{0};   //< Number of no votes
     bool ourVote_;  //< Our vote (true is yes)
     Tx tx_;         //< Transaction under dispute
-    MapT votes_;    //< Map from NodeID to vote
+    MapT votes_;    //< Map from ParticipantID to vote
     /**
      * The number of rounds we've gone without changing our vote
      */
@@ -219,9 +219,9 @@ private:
 };
 
 // Track a peer's yes/no vote on a particular disputed tx_
-template <class Tx, class NodeId>
+template <class Tx, class ParticipantID>
 bool
-DisputedTx<Tx, NodeId>::setVote(NodeId const& peer, bool votesYes)
+DisputedTx<Tx, ParticipantID>::setVote(ParticipantID const& peer, bool votesYes)
 {
     auto const [it, inserted] = votes_.insert(std::make_pair(peer, votesYes));
 
@@ -262,9 +262,9 @@ DisputedTx<Tx, NodeId>::setVote(NodeId const& peer, bool votesYes)
 }
 
 // Remove a peer's vote on this disputed transaction
-template <class Tx, class NodeId>
+template <class Tx, class ParticipantID>
 void
-DisputedTx<Tx, NodeId>::unVote(NodeId const& peer)
+DisputedTx<Tx, ParticipantID>::unVote(ParticipantID const& peer)
 {
     auto const it = votes_.find(peer);
 
@@ -283,9 +283,9 @@ DisputedTx<Tx, NodeId>::unVote(NodeId const& peer)
     }
 }
 
-template <class Tx, class NodeId>
+template <class Tx, class ParticipantID>
 bool
-DisputedTx<Tx, NodeId>::updateVote(int percentTime, bool proposing, ConsensusParms const& p)
+DisputedTx<Tx, ParticipantID>::updateVote(int percentTime, bool proposing, ConsensusParms const& p)
 {
     if (ourVote_ && (nays_ == 0))
         return false;
@@ -341,9 +341,9 @@ DisputedTx<Tx, NodeId>::updateVote(int percentTime, bool proposing, ConsensusPar
     return true;
 }
 
-template <class Tx, class NodeId>
+template <class Tx, class ParticipantID>
 json::Value
-DisputedTx<Tx, NodeId>::getJson() const
+DisputedTx<Tx, ParticipantID>::getJson() const
 {
     using std::to_string;
 
@@ -356,8 +356,8 @@ DisputedTx<Tx, NodeId>::getJson() const
     if (!votes_.empty())
     {
         json::Value votes(json::ValueType::Object);
-        for (auto const& [nodeId, vote] : votes_)
-            votes[to_string(nodeId)] = vote;
+        for (auto const& [participantID, vote] : votes_)
+            votes[to_string(participantID)] = vote;
         ret["votes"] = std::move(votes);
     }
 

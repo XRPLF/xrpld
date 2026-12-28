@@ -254,7 +254,7 @@ to_string(ValStatus m)
  *
  * struct Validation
  * {
- *     using NodeID = ...;
+ *     using ParticipantID = ...;
  *
  *     // Ledger ID associated with this validation
  *     Ledger::ID ledgerID() const;
@@ -283,7 +283,7 @@ to_string(ValStatus m)
  *
  *     // Identifier for this node that remains fixed even when rotating
  *     // signing keys
- *     NodeID nodeID()  const;
+ *     ParticipantID participantID()  const;
  *
  *     implementation_specific_t
  *     unwrap() -> return the implementation-specific type being wrapped
@@ -317,7 +317,7 @@ class Validations
     using Ledger = Adaptor::Ledger;
     using ID = Ledger::ID;
     using Seq = Ledger::Seq;
-    using NodeID = Validation::NodeID;
+    using ParticipantID = Validation::ParticipantID;
 
     using WrappedValidationType =
         std::decay_t<std::invoke_result_t<decltype(&Validation::unwrap), Validation>>;
@@ -330,7 +330,7 @@ class Validations
     /**
      * Validations from currently listed and trusted nodes (partial and full)
      */
-    HashMap<NodeID, Validation> current_;
+    HashMap<ParticipantID, Validation> current_;
 
     /**
      * Used to enforce the largest validation invariant for the local node
@@ -341,21 +341,24 @@ class Validations
      * Sequence of the largest validation received from each node. add()
      * advances an entry; expire() erases it once it has expired.
      */
-    HashMap<NodeID, SeqEnforcer<Seq>> seqEnforcers_;
+    HashMap<ParticipantID, SeqEnforcer<Seq>> seqEnforcers_;
 
     /**
      * Validations from listed nodes, indexed by ledger id (partial and full)
      */
-    beast::
-        AgedUnorderedMap<ID, HashMap<NodeID, Validation>, std::chrono::steady_clock, beast::Uhash<>>
-            byLedger_;
+    beast::AgedUnorderedMap<
+        ID,
+        HashMap<ParticipantID, Validation>,
+        std::chrono::steady_clock,
+        beast::Uhash<>>
+        byLedger_;
 
     /**
      * Partial and full validations indexed by sequence
      */
     beast::AgedUnorderedMap<
         Seq,
-        HashMap<NodeID, Validation>,
+        HashMap<ParticipantID, Validation>,
         std::chrono::steady_clock,
         beast::Uhash<>>
         bySequence_;
@@ -379,12 +382,12 @@ class Validations
      * Last (validated) ledger successfully acquired. If in this map, it is
      * accounted for in the trie.
      */
-    HashMap<NodeID, Ledger> lastLedger_;
+    HashMap<ParticipantID, Ledger> lastLedger_;
 
     /**
      * Set of ledgers being acquired from the network
      */
-    HashMap<std::pair<Seq, ID>, HashSet<NodeID>> acquiring_;
+    HashMap<std::pair<Seq, ID>, HashSet<ParticipantID>> acquiring_;
 
     /**
      * Parameters to determine validation staleness
@@ -399,23 +402,26 @@ class Validations
 private:
     // Remove support of a validated ledger
     void
-    removeTrie(std::scoped_lock<Mutex> const&, NodeID const& nodeID, Validation const& val)
+    removeTrie(
+        std::scoped_lock<Mutex> const&,
+        ParticipantID const& participantID,
+        Validation const& val)
     {
         {
             auto const it = acquiring_.find(std::make_pair(val.seq(), val.ledgerID()));
             if (it != acquiring_.end())
             {
-                it->second.erase(nodeID);
+                it->second.erase(participantID);
                 if (it->second.empty())
                     acquiring_.erase(it);
             }
         }
         {
-            auto const it = lastLedger_.find(nodeID);
+            auto const it = lastLedger_.find(participantID);
             if (it != lastLedger_.end() && it->second.id() == val.ledgerID())
             {
                 trie_.remove(it->second);
-                lastLedger_.erase(nodeID);
+                lastLedger_.erase(participantID);
             }
         }
     }
@@ -428,8 +434,8 @@ private:
         {
             if (std::optional<Ledger> ledger = adaptor_.acquire(it->first.second))
             {
-                for (NodeID const& nodeID : it->second)
-                    updateTrie(lock, nodeID, *ledger);
+                for (ParticipantID const& participantID : it->second)
+                    updateTrie(lock, participantID, *ledger);
 
                 it = acquiring_.erase(it);
             }
@@ -442,9 +448,9 @@ private:
 
     // Update the trie to reflect a new validated ledger
     void
-    updateTrie(std::scoped_lock<Mutex> const&, NodeID const& nodeID, Ledger ledger)
+    updateTrie(std::scoped_lock<Mutex> const&, ParticipantID const& participantID, Ledger ledger)
     {
-        auto const [it, inserted] = lastLedger_.emplace(nodeID, ledger);
+        auto const [it, inserted] = lastLedger_.emplace(participantID, ledger);
         if (!inserted)
         {
             trie_.remove(it->second);
@@ -462,7 +468,7 @@ private:
      * node remains.
      *
      * @param lock Existing lock of mutex_
-     * @param nodeID The node identifier of the validating node
+     * @param participantID The node identifier of the validating node
      * @param val The trusted validation issued by the node
      * @param prior If not none, the last current validated ledger Seq,ID of
      *              key
@@ -470,7 +476,7 @@ private:
     void
     updateTrie(
         std::scoped_lock<Mutex> const& lock,
-        NodeID const& nodeID,
+        ParticipantID const& participantID,
         Validation const& val,
         std::optional<std::pair<Seq, ID>> prior)
     {
@@ -482,7 +488,7 @@ private:
             auto const it = acquiring_.find(*prior);
             if (it != acquiring_.end())
             {
-                it->second.erase(nodeID);
+                it->second.erase(participantID);
                 if (it->second.empty())
                     acquiring_.erase(it);
             }
@@ -494,17 +500,17 @@ private:
         auto const it = acquiring_.find(valPair);
         if (it != acquiring_.end())
         {
-            it->second.insert(nodeID);
+            it->second.insert(participantID);
         }
         else
         {
             if (std::optional<Ledger> ledger = adaptor_.acquire(val.ledgerID()))
             {
-                updateTrie(lock, nodeID, *ledger);
+                updateTrie(lock, participantID, *ledger);
             }
             else
             {
-                acquiring_[valPair].insert(nodeID);
+                acquiring_[valPair].insert(participantID);
             }
         }
     }
@@ -539,7 +545,7 @@ private:
      * @param lock Existing lock of mutex_
      * @param pre Invocable with signature (std::size_t) called prior to
      *            looping.
-     * @param f Invocable with signature (NodeID const &, Validations const &)
+     * @param f Invocable with signature (ParticipantID const &, Validations const &)
      *          for each current validation.
      *
      * @note The invocable `pre` is called _prior_ to checking for staleness
@@ -579,7 +585,7 @@ private:
      * @param lock Existing lock on mutex_
      * @param ledgerID The identifier of the ledger
      * @param pre Invocable with signature(std::size_t)
-     * @param f Invocable with signature (NodeID const &, Validation const &)
+     * @param f Invocable with signature (ParticipantID const &, Validation const &)
      *
      * @note The invocable `pre` is called prior to iterating validations. The
      *       argument is the number of times `f` will be called.
@@ -656,12 +662,12 @@ public:
      *
      * Attempt to add a new validation.
      *
-     * @param nodeID The identity of the node issuing this validation
+     * @param participantID The identity of the node issuing this validation
      * @param val The validation to store
      * @return The outcome
      */
     ValStatus
-    add(NodeID const& nodeID, Validation const& val)
+    add(ParticipantID const& participantID, Validation const& val)
     {
         if (!isCurrent(parms_, adaptor_.now(), val.signTime(), val.seenTime()))
             return ValStatus::Stale;
@@ -674,7 +680,7 @@ public:
             // additional work to detect Byzantine validations
             auto const now = byLedger_.clock().now();
 
-            auto const [seqit, seqinserted] = bySequence_[val.seq()].emplace(nodeID, val);
+            auto const [seqit, seqinserted] = bySequence_[val.seq()].emplace(participantID, val);
 
             if (!seqinserted)
             {
@@ -690,7 +696,7 @@ public:
 
             // Enforce monotonically increasing sequences for validations
             // by a given node, and run the active Byzantine detector:
-            if (auto& enf = seqEnforcers_[nodeID]; !enf(now, val.seq(), parms_))
+            if (auto& enf = seqEnforcers_[participantID]; !enf(now, val.seq(), parms_))
             {
                 // If the validation is for the same sequence as one we are
                 // tracking, check it closely:
@@ -718,9 +724,9 @@ public:
                 return ValStatus::BadSeq;
             }
 
-            byLedger_[val.ledgerID()].insert_or_assign(nodeID, val);
+            byLedger_[val.ledgerID()].insert_or_assign(participantID, val);
 
-            auto const [it, inserted] = current_.emplace(nodeID, val);
+            auto const [it, inserted] = current_.emplace(participantID, val);
             if (!inserted)
             {
                 // Replace existing only if this one is newer
@@ -730,7 +736,7 @@ public:
                     std::pair<Seq, ID> old(oldVal.seq(), oldVal.ledgerID());
                     it->second = val;
                     if (val.trusted())
-                        updateTrie(lock, nodeID, val, old);
+                        updateTrie(lock, participantID, val, old);
                 }
                 else
                 {
@@ -739,7 +745,7 @@ public:
             }
             else if (val.trusted())
             {
-                updateTrie(lock, nodeID, val, std::nullopt);
+                updateTrie(lock, participantID, val, std::nullopt);
             }
         }
 
@@ -836,34 +842,34 @@ public:
      * @param removed Identifiers of nodes that are no longer trusted
      */
     void
-    trustChanged(HashSet<NodeID> const& added, HashSet<NodeID> const& removed)
+    trustChanged(HashSet<ParticipantID> const& added, HashSet<ParticipantID> const& removed)
     {
         std::scoped_lock const lock{mutex_};
 
-        for (auto& [nodeId, validation] : current_)
+        for (auto& [participantID, validation] : current_)
         {
-            if (added.find(nodeId) != added.end())
+            if (added.find(participantID) != added.end())
             {
                 validation.setTrusted();
-                updateTrie(lock, nodeId, validation, std::nullopt);
+                updateTrie(lock, participantID, validation, std::nullopt);
             }
-            else if (removed.find(nodeId) != removed.end())
+            else if (removed.find(participantID) != removed.end())
             {
                 validation.setUntrusted();
-                removeTrie(lock, nodeId, validation);
+                removeTrie(lock, participantID, validation);
             }
         }
 
         for (auto& [_, validationMap] : byLedger_)
         {
             (void)_;
-            for (auto& [nodeId, validation] : validationMap)
+            for (auto& [participantID, validation] : validationMap)
             {
-                if (added.find(nodeId) != added.end())
+                if (added.find(participantID) != added.end())
                 {
                     validation.setTrusted();
                 }
-                else if (removed.find(nodeId) != removed.end())
+                else if (removed.find(participantID) != removed.end())
                 {
                     validation.setUntrusted();
                 }
@@ -904,9 +910,9 @@ public:
             // fall back to majority over acquiring ledgers
             auto const it = std::ranges::max_element(acquiring_, [](auto const& a, auto const& b) {
                 std::pair<Seq, ID> const& aKey = a.first;
-                typename HashSet<NodeID>::size_type const& aSize = a.second.size();
+                typename HashSet<ParticipantID>::size_type const& aSize = a.second.size();
                 std::pair<Seq, ID> const& bKey = b.first;
-                typename HashSet<NodeID>::size_type const& bSize = b.second.size();
+                typename HashSet<ParticipantID>::size_type const& bSize = b.second.size();
                 // order by number of trusted peers validating that ledger
                 // break ties with ledger ID
                 return std::tie(aSize, aKey.second) < std::tie(bSize, bKey.second);
@@ -1038,7 +1044,7 @@ public:
         current(
             lock,
             [&](std::size_t numValidations) { ret.reserve(numValidations); },
-            [&](NodeID const&, Validation const& v) {
+            [&](ParticipantID const&, Validation const& v) {
                 if (v.trusted() && v.full())
                     ret.push_back(v.unwrap());
             });
@@ -1051,14 +1057,14 @@ public:
      * @return The set of node ids for active, listed validators
      */
     auto
-    getCurrentNodeIDs() -> HashSet<NodeID>
+    getCurrentParticipantIDs() -> HashSet<ParticipantID>
     {
-        HashSet<NodeID> ret;
+        HashSet<ParticipantID> ret;
         std::scoped_lock const lock{mutex_};
         current(
             lock,
             [&](std::size_t numValidations) { ret.reserve(numValidations); },
-            [&](NodeID const& nid, Validation const&) { ret.insert(nid); });
+            [&](ParticipantID const& nid, Validation const&) { ret.insert(nid); });
 
         return ret;
     }
@@ -1078,7 +1084,7 @@ public:
             lock,
             ledgerID,
             [&](std::size_t) {},  // nothing to reserve
-            [&](NodeID const&, Validation const& v) {
+            [&](ParticipantID const&, Validation const& v) {
                 if (v.trusted() && v.full())
                     ++count;
             });
@@ -1101,7 +1107,7 @@ public:
             lock,
             ledgerID,
             [&](std::size_t numValidations) { res.reserve(numValidations); },
-            [&](NodeID const&, Validation const& v) {
+            [&](ParticipantID const&, Validation const& v) {
                 if (v.trusted() && v.full() && v.seq() == seq)
                     res.emplace_back(v.unwrap());
             });
@@ -1125,7 +1131,7 @@ public:
             lock,
             ledgerID,
             [&](std::size_t numValidations) { res.reserve(numValidations); },
-            [&](NodeID const&, Validation const& v) {
+            [&](ParticipantID const&, Validation const& v) {
                 if (v.trusted() && v.full())
                 {
                     std::optional<std::uint32_t> loadFee = v.loadFee();
@@ -1169,14 +1175,14 @@ public:
      * @return Quantity of laggards.
      */
     std::size_t
-    laggards(Seq const seq, HashSet<NodeID>& trustedNodes)
+    laggards(Seq const seq, HashSet<ParticipantID>& trustedNodes)
     {
         std::size_t laggards = 0;
 
         current(
             std::scoped_lock{mutex_},
             [](std::size_t) {},
-            [&](NodeID const& node, Validation const& v) {
+            [&](ParticipantID const& node, Validation const& v) {
                 if (adaptor_.now() < v.seenTime() + parms_.validationFRESHNESS &&
                     trustedNodes.contains(node))
                 {

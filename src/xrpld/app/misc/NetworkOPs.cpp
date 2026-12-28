@@ -2449,7 +2449,7 @@ NetworkOPsImp::beginConsensus(
 
     registry_.get().getValidators().setNegativeUNL(prevLedger->negativeUNL());
     TrustChanges const changes = registry_.get().getValidators().updateTrusted(
-        registry_.get().getValidations().getCurrentNodeIDs(),
+        registry_.get().getValidations().getCurrentParticipantIDs(),
         closingInfo.parentCloseTime,
         *this,
         registry_.get().getOverlay(),

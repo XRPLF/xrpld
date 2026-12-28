@@ -176,7 +176,7 @@ struct Peer
      * Type definitions for generic consensus
      */
     using LedgerT = Ledger;
-    using NodeIDT = PeerID;
+    using ParticipantIDT = PeerID;
     using NodeKeyT = PeerKey;
     using TxSetT = TxSet;
     using PeerPositionT = Position;
@@ -705,7 +705,7 @@ struct Peer
     {
         v.setTrusted();
         v.setSeen(now());
-        ValStatus const res = validations.add(v.nodeID(), v);
+        ValStatus const res = validations.add(v.participantID(), v);
 
         if (res == ValStatus::Stale)
             return false;
@@ -814,7 +814,7 @@ struct Peer
     handle(Proposal const& p)
     {
         // Only relay untrusted proposals on the same ledger
-        if (!trusts(p.nodeID()))
+        if (!trusts(p.participantID()))
             return p.prevLedger() == lastClosedLedger.id();
 
         // TODO: This always suppresses relay of peer positions already seen
@@ -855,7 +855,7 @@ struct Peer
     handle(Validation const& v)
     {
         // TODO: This is not relaying untrusted validations
-        if (!trusts(v.nodeID()))
+        if (!trusts(v.participantID()))
             return false;
 
         // Will only relay if current
@@ -874,17 +874,17 @@ struct Peer
         return earliestAllowedSeq();
     }
 
-    std::pair<std::size_t, HashSet<NodeIDT>>
+    std::pair<std::size_t, HashSet<ParticipantIDT>>
     getQuorumKeys()
     {
-        HashSet<NodeIDT> nodes;
+        HashSet<ParticipantIDT> nodes;
         for (auto const p : trustGraph.trustedPeers(this))
             nodes.insert(p->id);
         return {quorum, nodes};
     }
 
     std::size_t
-    getLaggards(Ledger::Seq const seq, HashSet<NodeIDT>& trusted)
+    getLaggards(Ledger::Seq const seq, HashSet<ParticipantIDT>& trusted)
     {
         return validations.laggards(seq, trusted);
     }

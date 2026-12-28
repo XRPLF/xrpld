@@ -200,7 +200,7 @@ checkConsensus(
  * struct PeerPosition
  * {
  *   ConsensusProposal<
- *       std::uint32_t, //NodeID,
+ *       std::uint32_t, //ParticipantID,
  *       typename Ledger::ID,
  *       typename TxSet::ID> const &
  *   proposal() const;
@@ -214,7 +214,7 @@ checkConsensus(
  *     //-----------------------------------------------------------------------
  *     // Define consensus types
  *     using Ledger_t = Ledger;
- *     using NodeID_t = std::uint32_t;
+ *     using ParticipantIDT = std::uint32_t;
  *     using TxSet_t = TxSet;
  *     using PeerPosition_t = PeerPosition;
  *
@@ -291,10 +291,10 @@ class Consensus
 {
     using LedgerT = Adaptor::LedgerT;
     using TxSetT = Adaptor::TxSetT;
-    using NodeIDT = Adaptor::NodeIDT;
+    using ParticipantIDT = Adaptor::ParticipantIDT;
     using TxT = TxSetT::Tx;
     using PeerPositionT = Adaptor::PeerPositionT;
-    using ProposalT = ConsensusProposal<NodeIDT, typename LedgerT::ID, typename TxSetT::ID>;
+    using ProposalT = ConsensusProposal<ParticipantIDT, typename LedgerT::ID, typename TxSetT::ID>;
 
     using Result = ConsensusResult<Adaptor>;
 
@@ -360,7 +360,7 @@ public:
         NetClock::TimePoint const& now,
         LedgerT::ID const& prevLedgerID,
         LedgerT prevLedger,
-        HashSet<NodeIDT> const& nowUntrusted,
+        HashSet<ParticipantIDT> const& nowUntrusted,
         bool proposing,
         std::unique_ptr<std::stringstream> const& clog = {});
 
@@ -562,7 +562,7 @@ private:
     // Update our disputes given that this node has adopted a new position.
     // Will call createDisputes as needed.
     void
-    updateDisputes(NodeIDT const& node, TxSetT const& other);
+    updateDisputes(ParticipantIDT const& node, TxSetT const& other);
 
     // Revoke our outstanding proposal, if any, and cease proposing
     // until this round ends.
@@ -631,17 +631,17 @@ private:
     // Peer related consensus data
 
     // Peer proposed positions for the current round
-    HashMap<NodeIDT, PeerPositionT> currPeerPositions_;
+    HashMap<ParticipantIDT, PeerPositionT> currPeerPositions_;
 
     // Recently received peer positions, available when transitioning between
     // ledgers or rounds
-    HashMap<NodeIDT, std::deque<PeerPositionT>> recentPeerPositions_;
+    HashMap<ParticipantIDT, std::deque<PeerPositionT>> recentPeerPositions_;
 
     // The number of proposers who participated in the last consensus round
     std::size_t prevProposers_ = 0;
 
     // nodes that have bowed out of this consensus process
-    HashSet<NodeIDT> deadNodes_;
+    HashSet<ParticipantIDT> deadNodes_;
 
     // Journal for debugging
     beast::Journal const j_;
@@ -660,7 +660,7 @@ Consensus<Adaptor>::startRound(
     NetClock::TimePoint const& now,
     LedgerT::ID const& prevLedgerID,
     LedgerT prevLedger,
-    HashSet<NodeIDT> const& nowUntrusted,
+    HashSet<ParticipantIDT> const& nowUntrusted,
     bool proposing,
     std::unique_ptr<std::stringstream> const& clog)
 {
@@ -676,7 +676,7 @@ Consensus<Adaptor>::startRound(
         prevCloseTime_ = rawCloseTimes_.self;
     }
 
-    for (NodeIDT const& n : nowUntrusted)
+    for (ParticipantIDT const& n : nowUntrusted)
         recentPeerPositions_.erase(n);
 
     ConsensusMode startMode = proposing ? ConsensusMode::Proposing : ConsensusMode::Observing;
@@ -751,7 +751,7 @@ bool
 Consensus<Adaptor>::peerProposal(NetClock::TimePoint const& now, PeerPositionT const& newPeerPos)
 {
     JLOG(j_.debug()) << "PROPOSAL " << newPeerPos.render();
-    auto const& peerID = newPeerPos.proposal().nodeID();
+    auto const& peerID = newPeerPos.proposal().participantID();
 
     // Always need to store recent positions
     {
@@ -786,7 +786,7 @@ Consensus<Adaptor>::peerProposalInternal(
         return false;
     }
 
-    auto const& peerID = newPeerProp.nodeID();
+    auto const& peerID = newPeerProp.participantID();
 
     if (deadNodes_.find(peerID) != deadNodes_.end())
     {
@@ -860,7 +860,7 @@ Consensus<Adaptor>::peerProposalInternal(
         }
         else if (result_)
         {
-            updateDisputes(newPeerProp.nodeID(), ait->second);
+            updateDisputes(newPeerProp.participantID(), ait->second);
         }
     }
 
@@ -933,11 +933,11 @@ Consensus<Adaptor>::gotTxSet(NetClock::TimePoint const& now, TxSetT const& txSet
             id != result_->position.position(),
             "xrpl::Consensus::gotTxSet : updated transaction set");
         bool any = false;
-        for (auto const& [nodeId, peerPos] : currPeerPositions_)
+        for (auto const& [participantID, peerPos] : currPeerPositions_)
         {
             if (peerPos.proposal().position() == id)
             {
-                updateDisputes(nodeId, txSet);
+                updateDisputes(participantID, txSet);
                 any = true;
             }
         }
@@ -1015,9 +1015,9 @@ Consensus<Adaptor>::getJson(bool full) const
         {
             json::Value ppj(json::ValueType::Object);
 
-            for (auto const& [nodeId, peerPos] : currPeerPositions_)
+            for (auto const& [participantID, peerPos] : currPeerPositions_)
             {
-                ppj[to_string(nodeId)] = peerPos.getJson();
+                ppj[to_string(participantID)] = peerPos.getJson();
             }
             ret["peer_positions"] = std::move(ppj);
         }
@@ -1088,9 +1088,9 @@ Consensus<Adaptor>::logRoundFailure(std::string const& reason)
     summary.removeMember("disputes");
     JLOG(j_.error()) << header << " summary " << json::Compact{std::move(summary)};
 
-    for (auto const& [nodeId, peerPos] : currPeerPositions_)
+    for (auto const& [participantID, peerPos] : currPeerPositions_)
     {
-        JLOG(j_.error()) << header << " peer_position " << to_string(nodeId) << " "
+        JLOG(j_.error()) << header << " peer_position " << to_string(participantID) << " "
                          << json::Compact{peerPos.getJson()};
     }
 
@@ -1553,7 +1553,7 @@ Consensus<Adaptor>::updateOurPositions(std::unique_ptr<std::stringstream> const&
             if (peerProp.isStale(peerCutoff))
             {
                 // peer's proposal is stale, so remove it
-                NodeIDT const& peerID = peerProp.nodeID();
+                ParticipantIDT const& peerID = peerProp.participantID();
                 JLOG(j_.warn()) << "Removing stale proposal from " << peerID;
                 for (auto& dt : result_->disputes)
                     dt.second.unVote(peerID);
@@ -1702,11 +1702,11 @@ Consensus<Adaptor>::updateOurPositions(std::unique_ptr<std::stringstream> const&
             if (!result_->position.isBowOut())
                 adaptor_.share(result_->txns);
 
-            for (auto const& [nodeId, peerPos] : currPeerPositions_)
+            for (auto const& [participantID, peerPos] : currPeerPositions_)
             {
                 ProposalT const& p = peerPos.proposal();
                 if (p.position() == newID)
-                    updateDisputes(nodeId, result_->txns);
+                    updateDisputes(participantID, result_->txns);
             }
         }
 
@@ -1731,7 +1731,7 @@ Consensus<Adaptor>::haveConsensus(std::unique_ptr<std::stringstream> const& clog
     auto const ourPosition = result_->position.position();
 
     // Count number of agreements/disagreements with our position
-    for (auto const& [nodeId, peerPos] : currPeerPositions_)
+    for (auto const& [participantID, peerPos] : currPeerPositions_)
     {
         ProposalT const& peerProp = peerPos.proposal();
         if (peerProp.position() == ourPosition)
@@ -1740,7 +1740,7 @@ Consensus<Adaptor>::haveConsensus(std::unique_ptr<std::stringstream> const& clog
         }
         else
         {
-            JLOG(j_.debug()) << "Proposal disagreement: Peer " << nodeId << " has "
+            JLOG(j_.debug()) << "Proposal disagreement: Peer " << participantID << " has "
                              << peerProp.position();
             ++disagree;
         }
@@ -1898,11 +1898,11 @@ Consensus<Adaptor>::createDisputes(TxSetT const& o, std::unique_ptr<std::strings
         };
 
         // Update all of the available peer's votes on the disputed transaction
-        for (auto const& [nodeId, peerPos] : currPeerPositions_)
+        for (auto const& [participantID, peerPos] : currPeerPositions_)
         {
             ProposalT const& peerProp = peerPos.proposal();
             auto const cit = acquired_.find(peerProp.position());
-            if (cit != acquired_.end() && dtx.setVote(nodeId, cit->second.exists(txID)))
+            if (cit != acquired_.end() && dtx.setVote(participantID, cit->second.exists(txID)))
                 peerUnchangedCounter_ = 0;
         }
         adaptor_.share(dtx.tx());
@@ -1916,7 +1916,7 @@ Consensus<Adaptor>::createDisputes(TxSetT const& o, std::unique_ptr<std::strings
 
 template <class Adaptor>
 void
-Consensus<Adaptor>::updateDisputes(NodeIDT const& node, TxSetT const& other)
+Consensus<Adaptor>::updateDisputes(ParticipantIDT const& node, TxSetT const& other)
 {
     // Cannot updateDisputes without our stance
     XRPL_ASSERT(result_, "xrpl::Consensus::updateDisputes : result is set");

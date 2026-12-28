@@ -87,7 +87,7 @@ class RCLConsensus
 
     public:
         using LedgerT = RCLCxLedger;
-        using NodeIDT = NodeID;
+        using ParticipantIDT = NodeID;
         using TxSetT = RCLTxSet;
         using PeerPositionT = RCLCxPeerPos;
 
@@ -147,11 +147,11 @@ class RCLConsensus
         LedgerIndex
         getValidLedgerIndex() const;
 
-        std::pair<std::size_t, HashSet<NodeIDT>>
+        std::pair<std::size_t, HashSet<ParticipantIDT>>
         getQuorumKeys() const;
 
         std::size_t
-        getLaggards(LedgerT::Seq const seq, HashSet<NodeIDT>& trustedNodes) const;
+        getLaggards(LedgerT::Seq const seq, HashSet<ParticipantIDT>& trustedNodes) const;
 
         /**
          * Whether I am a validator.
