@@ -21,6 +21,7 @@
 #include <xrpl/ledger/AmendmentTable.h>
 #include <xrpl/ledger/View.h>
 #include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/Rules.h>
@@ -481,12 +482,12 @@ public:
     {
         std::vector<std::pair<PublicKey, SecretKey>> ret;
         ret.reserve(num);
-        HashSet<NodeID> trustedValidators;
+        HashSet<ManifestID> trustedValidators;
         trustedValidators.reserve(num);
         for (int i = 0; i < num; ++i)
         {
             auto const& back = ret.emplace_back(randomKeyPair(KeyType::Secp256k1));
-            trustedValidators.insert(calcNodeID(back.first));
+            trustedValidators.insert(calcManifestID(back.first));
         }
         table->trustChanged(trustedValidators);
         return ret;
@@ -542,7 +543,11 @@ public:
             }
 
             auto const v = std::make_shared<STValidation>(
-                xrpl::NetClock::TimePoint{}, pub, sec, calcNodeID(pub), [&field](STValidation& v) {
+                xrpl::NetClock::TimePoint{},
+                pub,
+                sec,
+                calcManifestID(pub),
+                [&field](STValidation& v) {
                     if (!field.empty())
                         v.setFieldV256(sfAmendments, STVector256(sfAmendments, field));
                     v.setFieldU32(sfLedgerSequence, 6180339);
@@ -989,10 +994,10 @@ public:
             [](std::vector<std::pair<PublicKey, SecretKey>> const& validators,
                std::unique_ptr<AmendmentTable> const& table) {
                 // We need a HashSet to pass to trustChanged.
-                HashSet<NodeID> trustedValidators;
+                HashSet<ManifestID> trustedValidators;
                 trustedValidators.reserve(validators.size());
                 std::ranges::for_each(validators, [&trustedValidators](auto const& val) {
-                    trustedValidators.insert(calcNodeID(val.first));
+                    trustedValidators.insert(calcManifestID(val.first));
                 });
 
                 // Tell the AmendmentTable that the UNL changed.
@@ -1220,13 +1225,13 @@ public:
             return table.getJson(amendment, true)[to_string(amendment)];
         };
 
-        // A validation signed by signingKeys, carrying the master key's NodeID
+        // A validation signed by signingKeys, carrying the master key's ManifestID
         auto const validation = [&](std::pair<PublicKey, SecretKey> const& signingKeys, bool yes) {
             return std::make_shared<STValidation>(
                 NetClock::TimePoint{},
                 signingKeys.first,
                 signingKeys.second,
-                calcNodeID(masterKeys.first),
+                calcManifestID(masterKeys.first),
                 [&amendment, yes](STValidation& stValidation) {
                     if (yes)
                     {
@@ -1257,7 +1262,7 @@ public:
         BEAST_EXPECT(json[jss::count].asInt() == 0);
 
         // A validation received before its manifest is applied and handled after it
-        // carries the master key's NodeID and counts
+        // carries the master key's ManifestID and counts
         auto const signingKeys3 = randomKeyPair(KeyType::Secp256k1);
         auto const closed = env.closed();
         auto const blob =
@@ -1265,7 +1270,7 @@ public:
                 env.app().getTimeKeeper().closeTime(),
                 signingKeys3.first,
                 signingKeys3.second,
-                calcNodeID(masterKeys.first),
+                calcManifestID(masterKeys.first),
                 [&amendment, &closed](STValidation& stValidation) {
                     stValidation.setFieldV256(
                         sfAmendments, STVector256(sfAmendments, std::vector<UInt256>{amendment}));
@@ -1276,17 +1281,17 @@ public:
         SerialIter sit(makeSlice(blob));
         auto const received = std::make_shared<STValidation>(
             sit,
-            [](PublicKey const& pk) { return calcNodeID(pk); },
+            [](PublicKey const& pk) { return calcManifestID(pk); },
             STValidation::DeserializeOptions{
                 .checkSignature = true,
             });
-        // Without the updated manifest, deserialization uses signingKeys3's NodeID
-        BEAST_EXPECT(received->getNodeID() == calcNodeID(signingKeys3.first));
+        // Without the updated manifest, deserialization uses signingKeys3's ManifestID
+        BEAST_EXPECT(received->getManifestID() == calcManifestID(signingKeys3.first));
         rotate(signingKeys3, 3);
         handleNewValidation(env.app(), received, "test", env.journal, BypassAccept::Yes);
         BEAST_EXPECT(received->isTrusted());
-        // With the manifest from rotate, handleNewValidation updated it to masterKeys's NodeID
-        BEAST_EXPECT(received->getNodeID() == calcNodeID(masterKeys.first));
+        // With the manifest from rotate, handleNewValidation updated it to masterKeys's ManifestID
+        BEAST_EXPECT(received->getManifestID() == calcManifestID(masterKeys.first));
         json = tally(kAfterRace, {received});
         BEAST_EXPECT(json[jss::validations].asInt() == 1);
         BEAST_EXPECT(json[jss::count].asInt() == 1);

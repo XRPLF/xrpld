@@ -11,6 +11,7 @@
 #include <xrpl/protocol/Keylet.h>
 #include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SeqProxy.h>
 #include <xrpl/protocol/UintTypes.h>
 
@@ -389,6 +390,18 @@ permissionedDomain(AccountID const& account, SeqProxy const& seq) noexcept;
 Keylet
 permissionedDomain(UInt256 const& domainID) noexcept;
 }  // namespace keylet
+
+/**
+ * Calculate the identifier of a validator or a validator list publisher.
+ *
+ * The identifier is computed the way a ledger index is, from the ledger namespace reserved for
+ * on-ledger manifests, so it can later serve as the index of the identity's manifest entry.
+ *
+ * @param masterKey The master public key of the identity.
+ * @return The identifier, which does not change when the identity rotates its signing key.
+ */
+[[nodiscard]] ManifestID
+calcManifestID(PublicKey const& masterKey);
 
 // Everything below is deprecated and should be removed in favor of keylets:
 

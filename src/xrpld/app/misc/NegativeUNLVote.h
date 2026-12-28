@@ -72,10 +72,10 @@ public:
     /**
      * Constructor
      *
-     * @param myId the NodeID of the local node
+     * @param myId the ManifestID of the local node
      * @param j log
      */
-    NegativeUNLVote(NodeID const& myId, beast::Journal j);
+    NegativeUNLVote(ManifestID const& myId, beast::Journal j);
     ~NegativeUNLVote() = default;
 
     /**
@@ -105,21 +105,21 @@ public:
      * @param nowTrusted the new validators
      */
     void
-    newValidators(LedgerIndex seq, HashSet<NodeID> const& nowTrusted);
+    newValidators(LedgerIndex seq, HashSet<ManifestID> const& nowTrusted);
 
 private:
-    NodeID const myId_;
+    ManifestID const myId_;
     beast::Journal j_;
     mutable std::mutex mutex_;
-    HashMap<NodeID, LedgerIndex> newValidators_;
+    HashMap<ManifestID, LedgerIndex> newValidators_;
 
     /**
      * UNLModify Tx candidates
      */
     struct Candidates
     {
-        std::vector<NodeID> toDisableCandidates;
-        std::vector<NodeID> toReEnableCandidates;
+        std::vector<ManifestID> toDisableCandidates;
+        std::vector<ManifestID> toReEnableCandidates;
     };
 
     /**
@@ -138,16 +138,29 @@ private:
         std::shared_ptr<SHAMap> const& initialSet);
 
     /**
+     * Compute the value that choose() ranks a candidate by.
+     *
+     * @param masterKey the master public key of the candidate
+     * @return the RIPEMD-160 hash of the SHA-256 hash of the key
+     * @note Every validator must rank the candidates the same way to pick the
+     *       same one, so this computation is part of the protocol and cannot
+     *       change without an amendment.
+     */
+    static UInt160
+    rank(PublicKey const& masterKey);
+
+    /**
      * Pick one candidate from a vector of candidates.
      *
      * @param randomPadData the data used for picking a candidate.
      * @note Nodes must use the same randomPadData for picking the same
      *       candidate. The hash of the parent ledger is used.
-     * @param candidates the vector of candidates
-     * @return the picked candidate
+     * @param candidates the master public keys of the candidates
+     * @return the master public key of the picked candidate, which is the one
+     *         whose rank XOR the first 160 bits of randomPadData is lowest
      */
-    static NodeID
-    choose(UInt256 const& randomPadData, std::vector<NodeID> const& candidates);
+    static PublicKey
+    choose(UInt256 const& randomPadData, std::vector<PublicKey> const& candidates);
 
     /**
      * Build a reliability measurement score table of validators' validation
@@ -163,10 +176,10 @@ private:
      * @return the built scoreTable or empty optional if table could not be
      * built
      */
-    std::optional<HashMap<NodeID, std::uint32_t>>
+    std::optional<HashMap<ManifestID, std::uint32_t>>
     buildScoreTable(
         std::shared_ptr<Ledger const> const& prevLedger,
-        HashSet<NodeID> const& unl,
+        HashSet<ManifestID> const& unl,
         RCLValidations& validations);
 
     /**
@@ -180,9 +193,9 @@ private:
      */
     Candidates
     findAllCandidates(
-        HashSet<NodeID> const& unl,
-        HashSet<NodeID> const& negUnl,
-        HashMap<NodeID, std::uint32_t> const& scoreTable);
+        HashSet<ManifestID> const& unl,
+        HashSet<ManifestID> const& negUnl,
+        HashMap<ManifestID, std::uint32_t> const& scoreTable);
 
     /**
      * Purge validators that are not new anymore.

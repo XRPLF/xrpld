@@ -7,6 +7,7 @@
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/xor_shift_engine.h>
 #include <xrpl/json/to_string.h>  // IWYU pragma: keep
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STValidation.h>
@@ -159,7 +160,7 @@ public:
     {
         testcase("Deserialization: Canonical Field Order");
 
-        auto const lookup = [](PublicKey const& pk) { return calcNodeID(pk); };
+        auto const lookup = [](PublicKey const& pk) { return calcManifestID(pk); };
 
         // Parse a known-good, canonically ordered validation, then rebuild it
         // with its fields reversed on the wire.
@@ -196,7 +197,7 @@ public:
 
             auto const val = std::make_shared<STValidation>(
                 sit,
-                [](PublicKey const& pk) { return calcNodeID(pk); },
+                [](PublicKey const& pk) { return calcManifestID(pk); },
                 STValidation::DeserializeOptions{.checkSignature = true});
 
             BEAST_EXPECT(val);
@@ -219,7 +220,7 @@ public:
             SerialIter sit{kPayload1};
             auto const val = std::make_shared<xrpl::STValidation>(
                 sit,
-                [](PublicKey const& pk) { return calcNodeID(pk); },
+                [](PublicKey const& pk) { return calcManifestID(pk); },
                 STValidation::DeserializeOptions{.checkSignature = false});
             fail("An exception should have been thrown");
         }
@@ -233,7 +234,7 @@ public:
             SerialIter sit{kPayload2};
             auto const val = std::make_shared<xrpl::STValidation>(
                 sit,
-                [](PublicKey const& pk) { return calcNodeID(pk); },
+                [](PublicKey const& pk) { return calcManifestID(pk); },
                 STValidation::DeserializeOptions{.checkSignature = false});
             fail("An exception should have been thrown");
         }
@@ -247,7 +248,7 @@ public:
             SerialIter sit{kPayload3};
             auto const val = std::make_shared<xrpl::STValidation>(
                 sit,
-                [](PublicKey const& pk) { return calcNodeID(pk); },
+                [](PublicKey const& pk) { return calcManifestID(pk); },
                 STValidation::DeserializeOptions{.checkSignature = false});
             fail("An exception should have been thrown");
         }
@@ -261,7 +262,7 @@ public:
             SerialIter sit{kPayload4};
             auto const val = std::make_shared<xrpl::STValidation>(
                 sit,
-                [](PublicKey const& pk) { return calcNodeID(pk); },
+                [](PublicKey const& pk) { return calcManifestID(pk); },
                 STValidation::DeserializeOptions{.checkSignature = false});
             fail("An exception should have been thrown");
         }
@@ -277,7 +278,7 @@ public:
             SerialIter sit{kPayload5};
             auto const val = std::make_shared<STValidation>(
                 sit,
-                [](PublicKey const& pk) { return calcNodeID(pk); },
+                [](PublicKey const& pk) { return calcManifestID(pk); },
                 STValidation::DeserializeOptions{.checkSignature = false});
             fail("Expected exception not thrown from validation");
         }
@@ -291,7 +292,7 @@ public:
             SerialIter sit{kPayload6};
             auto const val = std::make_shared<STValidation>(
                 sit,
-                [](PublicKey const& pk) { return calcNodeID(pk); },
+                [](PublicKey const& pk) { return calcManifestID(pk); },
                 STValidation::DeserializeOptions{.checkSignature = false});
             fail("Expected exception not thrown from validation");
         }
@@ -306,7 +307,7 @@ public:
 
             auto const val = std::make_shared<STValidation>(
                 sit,
-                [](PublicKey const& pk) { return calcNodeID(pk); },
+                [](PublicKey const& pk) { return calcManifestID(pk); },
                 STValidation::DeserializeOptions{.checkSignature = false});
 
             fail("Expected exception not thrown from validation");
@@ -338,7 +339,7 @@ public:
 
                 auto const val = std::make_shared<STValidation>(
                     sit,
-                    [](PublicKey const& pk) { return calcNodeID(pk); },
+                    [](PublicKey const& pk) { return calcManifestID(pk); },
                     STValidation::DeserializeOptions{.checkSignature = true});
 
                 fail("Mutated validation signature checked out: offset=" + std::to_string(i));

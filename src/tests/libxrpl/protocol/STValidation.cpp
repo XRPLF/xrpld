@@ -7,6 +7,7 @@
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
 #include <xrpl/json/to_string.h>  // IWYU pragma: keep
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SField.h>
@@ -47,7 +48,7 @@ makeRoundTrippedValidation()
         NetClock::TimePoint{NetClock::Duration{1000}},
         publicKey,
         secretKey,
-        calcNodeID(publicKey),
+        calcManifestID(publicKey),
         [](STValidation& val) {
             val.setFieldH256(sfLedgerHash, UInt256{1});
             val.setFieldU32(sfLedgerSequence, 42);
@@ -58,7 +59,7 @@ makeRoundTrippedValidation()
 
     return std::make_unique<STValidation>(
         std::ref(sit),
-        [](PublicKey const& pk) { return calcNodeID(pk); },
+        [](PublicKey const& pk) { return calcManifestID(pk); },
         STValidation::DeserializeOptions{.checkSignature = false});
 }
 

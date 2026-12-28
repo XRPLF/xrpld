@@ -15,7 +15,6 @@
 #include <xrpl/protocol/Fees.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
-#include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STTx.h>
@@ -787,9 +786,11 @@ class FeeVote_test : public beast::unit_test::Suite
             auto const pub = derivePublicKey(KeyType::Secp256k1, sec);
 
             auto const val = std::make_shared<STValidation>(
-                env.app().getTimeKeeper().now(), pub, sec, calcNodeID(pub), [](STValidation& v) {
-                    v.setFieldU32(sfLedgerSequence, 12345);
-                });
+                env.app().getTimeKeeper().now(),
+                pub,
+                sec,
+                calcManifestID(pub),
+                [](STValidation& v) { v.setFieldU32(sfLedgerSequence, 12345); });
 
             // Use the current ledger's fees as the "current" fees for
             // doValidation
@@ -820,9 +821,11 @@ class FeeVote_test : public beast::unit_test::Suite
             auto const pub = derivePublicKey(KeyType::Secp256k1, sec);
 
             auto const val = std::make_shared<STValidation>(
-                env.app().getTimeKeeper().now(), pub, sec, calcNodeID(pub), [](STValidation& v) {
-                    v.setFieldU32(sfLedgerSequence, 12345);
-                });
+                env.app().getTimeKeeper().now(),
+                pub,
+                sec,
+                calcManifestID(pub),
+                [](STValidation& v) { v.setFieldU32(sfLedgerSequence, 12345); });
 
             feeVote->doValidation(ledger->fees(), ledger->rules(), *val);
 
@@ -874,7 +877,11 @@ class FeeVote_test : public beast::unit_test::Suite
             auto const pub = derivePublicKey(KeyType::Secp256k1, sec);
 
             auto const val = std::make_shared<STValidation>(
-                env.app().getTimeKeeper().now(), pub, sec, calcNodeID(pub), [&](STValidation& v) {
+                env.app().getTimeKeeper().now(),
+                pub,
+                sec,
+                calcManifestID(pub),
+                [&](STValidation& v) {
                     v.setFieldU32(sfLedgerSequence, ledger->seq());
                     // Vote for different fees than current
                     v.setFieldAmount(sfBaseFeeDrops, XRPAmount{setup.referenceFee});
@@ -1015,7 +1022,11 @@ class FeeVote_test : public beast::unit_test::Suite
             auto const pub = derivePublicKey(KeyType::Secp256k1, sec);
 
             auto const val = std::make_shared<STValidation>(
-                env.app().getTimeKeeper().now(), pub, sec, calcNodeID(pub), [&](STValidation& v) {
+                env.app().getTimeKeeper().now(),
+                pub,
+                sec,
+                calcManifestID(pub),
+                [&](STValidation& v) {
                     v.setFieldU32(sfLedgerSequence, ledger->seq());
                     // Everyone is content with the fees as they stand.
                     v.setFieldAmount(sfBaseFeeDrops, XRPAmount{setup.referenceFee});
@@ -1092,7 +1103,7 @@ class FeeVote_test : public beast::unit_test::Suite
                     env.app().getTimeKeeper().now(),
                     pub,
                     sec,
-                    calcNodeID(pub),
+                    calcManifestID(pub),
                     [&](STValidation& v) {
                         v.setFieldU32(sfLedgerSequence, ledger->seq());
                         // Vote for different fees than current

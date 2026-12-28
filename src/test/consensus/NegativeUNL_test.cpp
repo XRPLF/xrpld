@@ -20,6 +20,7 @@
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/STValidation.h>
 #include <xrpl/protocol/SecretKey.h>
+#include <xrpl/protocol/Seed.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/TxFormats.h>
 #include <xrpl/protocol/UintTypes.h>
@@ -27,12 +28,14 @@
 #include <xrpl/shamap/SHAMapMissingNode.h>
 #include <xrpl/tx/apply.h>
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -558,7 +561,7 @@ struct NetworkHistory
         for (int i = 0; i < param.numNodes; ++i)
         {
             unlKeySet.insert(unlKeys[i]);
-            unlNodeIDs.push_back(calcNodeID(unlKeys[i]));
+            unlNodeIDs.push_back(calcManifestID(unlKeys[i]));
             unlNodeIdSet.insert(unlNodeIDs.back());
         }
     }
@@ -628,7 +631,7 @@ struct NetworkHistory
      * @return the validation
      */
     std::shared_ptr<STValidation>
-    createSTVal(std::shared_ptr<Ledger const> const& ledger, NodeID const& v)
+    createSTVal(std::shared_ptr<Ledger const> const& ledger, ManifestID const& v)
     {
         static auto const kEyPair = randomKeyPair(KeyType::Secp256k1);
         return std::make_shared<STValidation>(
@@ -684,8 +687,8 @@ struct NetworkHistory
     RCLValidations& validations;
     std::vector<PublicKey> unlKeys;
     HashSet<PublicKey> unlKeySet;
-    std::vector<NodeID> unlNodeIDs;
-    HashSet<NodeID> unlNodeIdSet;
+    std::vector<ManifestID> unlNodeIDs;
+    HashSet<ManifestID> unlNodeIdSet;
     LedgerHistory history;
     bool goodHistory;
 };
@@ -706,7 +709,7 @@ template <typename PreVote = decltype(gDefaultPreVote)>
 bool
 voteAndCheck(
     NetworkHistory& history,
-    NodeID const& myId,
+    ManifestID const& myId,
     std::size_t expect,
     PreVote const& pre = gDefaultPreVote)
 {
@@ -729,7 +732,7 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
         testcase("Create UNLModify Tx");
         jtx::Env env(*this);
 
-        NodeID const myId(0xA0);
+        ManifestID const myId(0xA0);
         NegativeUNLVote vote(myId, env.journal);
 
         // one add, one remove
@@ -753,23 +756,44 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
         testcase("Pick One Candidate");
         jtx::Env const env(*this);
 
-        NodeID const myId(0xA0);
+        ManifestID const myId(0xA0);
         NegativeUNLVote const vote(myId, env.journal);
+
+        // Every validator must rank a key the same way, so the rank of a known
+        // key is fixed.
+        auto const knownKey = [](KeyType type) {
+            return derivePublicKey(type, generateSecretKey(type, generateSeed("masterpassphrase")));
+        };
+        BEAST_EXPECT(
+            to_string(NegativeUNLVote::rank(knownKey(KeyType::Secp256k1))) ==
+            "7E59C17D50F5959C7B158FEC95C8F815BF653DC8");
+        BEAST_EXPECT(
+            to_string(NegativeUNLVote::rank(knownKey(KeyType::Ed25519))) ==
+            "AA066C988C712815CC37AF71472B7CBBBD4E2A0A");
+
+        // Three keys in ascending order of rank. A zero pad picks the lowest
+        // rank. An all-ones pad inverts every bit, so it picks the highest.
+        std::vector<PublicKey> keys;
+        keys.reserve(3);
+        for (int i = 0; i < 3; ++i)
+            keys.push_back(randomKeyPair(KeyType::Ed25519).first);
+        std::ranges::sort(keys, {}, &NegativeUNLVote::rank);
+        PublicKey const& k1 = keys[0];
+        PublicKey const& k2 = keys[1];
+        PublicKey const& k3 = keys[2];
 
         UInt256 const pad0(0);
         UInt256 const padF = ~pad0;
-        NodeID const n1(1);
-        NodeID const n2(2);
-        NodeID const n3(3);
-        std::vector<NodeID> candidates({n1});
-        BEAST_EXPECT(vote.choose(pad0, candidates) == n1);
-        BEAST_EXPECT(vote.choose(padF, candidates) == n1);
-        candidates.emplace_back(2);
-        BEAST_EXPECT(vote.choose(pad0, candidates) == n1);
-        BEAST_EXPECT(vote.choose(padF, candidates) == n2);
-        candidates.emplace_back(3);
-        BEAST_EXPECT(vote.choose(pad0, candidates) == n1);
-        BEAST_EXPECT(vote.choose(padF, candidates) == n3);
+        std::vector<PublicKey> candidates({k1});
+        BEAST_EXPECT(vote.choose(pad0, candidates) == k1);
+        BEAST_EXPECT(vote.choose(padF, candidates) == k1);
+        candidates.push_back(k2);
+        BEAST_EXPECT(vote.choose(pad0, candidates) == k1);
+        BEAST_EXPECT(vote.choose(padF, candidates) == k2);
+        // The pick does not depend on the order of the candidates.
+        candidates.insert(candidates.begin(), k3);
+        BEAST_EXPECT(vote.choose(pad0, candidates) == k1);
+        BEAST_EXPECT(vote.choose(padF, candidates) == k3);
     }
 
     void
@@ -838,7 +862,7 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
             BEAST_EXPECT(history.goodHistory);
             if (history.goodHistory)
             {
-                NodeID myId = history.unlNodeIDs[3];
+                ManifestID myId = history.unlNodeIDs[3];
                 history.walkHistoryAndAddValidations(
                     [&](std::shared_ptr<Ledger const> const& l, std::size_t idx) -> bool {
                         // skip half my validations.
@@ -873,8 +897,8 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
 
             if (history.goodHistory && wrongChainSuccess)
             {
-                NodeID myId = history.unlNodeIDs[3];
-                NodeID const badNode = history.unlNodeIDs[4];
+                ManifestID myId = history.unlNodeIDs[3];
+                ManifestID const badNode = history.unlNodeIDs[4];
                 history.walkHistoryAndAddValidations(
                     [&](std::shared_ptr<Ledger const> const& l, std::size_t idx) -> bool {
                         // everyone but me
@@ -969,9 +993,9 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
     static bool
     checkCandidateSizes(
         NegativeUNLVote& vote,
-        HashSet<NodeID> const& unl,
-        HashSet<NodeID> const& negUnl,
-        HashMap<NodeID, std::uint32_t> const& scoreTable,
+        HashSet<ManifestID> const& unl,
+        HashSet<ManifestID> const& negUnl,
+        HashMap<ManifestID, std::uint32_t> const& scoreTable,
         std::size_t numDisable,
         std::size_t numReEnable)
     {
@@ -1012,12 +1036,12 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
                 .numLedgers = 0,
             }};
 
-        HashSet<NodeID> negUnl012;
+        HashSet<ManifestID> negUnl012;
         for (std::uint32_t i = 0; i < 3; ++i)
             negUnl012.insert(history.unlNodeIDs[i]);
 
         // build a good scoreTable to use, or copy and modify
-        HashMap<NodeID, std::uint32_t> goodScoreTable;
+        HashMap<ManifestID, std::uint32_t> goodScoreTable;
         for (auto const& n : history.unlNodeIDs)
             goodScoreTable[n] = NegativeUNLVote::kNegativeUnlHighWaterMark + 1;
 
@@ -1030,7 +1054,7 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
         }
         {
             // all bad scores
-            HashMap<NodeID, std::uint32_t> scoreTable;
+            HashMap<ManifestID, std::uint32_t> scoreTable;
             for (auto const& n : history.unlNodeIDs)
                 scoreTable[n] = NegativeUNLVote::kNegativeUnlLowWaterMark - 1;
             BEAST_EXPECT(
@@ -1038,7 +1062,7 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
         }
         {
             // all between watermarks
-            HashMap<NodeID, std::uint32_t> scoreTable;
+            HashMap<ManifestID, std::uint32_t> scoreTable;
             for (auto const& n : history.unlNodeIDs)
                 scoreTable[n] = NegativeUNLVote::kNegativeUnlLowWaterMark + 1;
             BEAST_EXPECT(
@@ -1065,7 +1089,7 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
         {
             // 2 in negUnl but not in unl, have a remove candidate from score
             // table
-            HashSet<NodeID> unlTemp = history.unlNodeIdSet;
+            HashSet<ManifestID> unlTemp = history.unlNodeIdSet;
             unlTemp.erase(history.unlNodeIDs[0]);
             unlTemp.erase(history.unlNodeIDs[1]);
             BEAST_EXPECT(checkCandidateSizes(vote, unlTemp, negUnl012, goodScoreTable, 0, 3));
@@ -1077,7 +1101,7 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
             scoreTable.erase(history.unlNodeIDs[0]);
             scoreTable.erase(history.unlNodeIDs[1]);
             scoreTable[history.unlNodeIDs[2]] = NegativeUNLVote::kNegativeUnlLowWaterMark + 1;
-            HashSet<NodeID> unlTemp = history.unlNodeIdSet;
+            HashSet<ManifestID> unlTemp = history.unlNodeIdSet;
             unlTemp.erase(history.unlNodeIDs[0]);
             unlTemp.erase(history.unlNodeIDs[1]);
             BEAST_EXPECT(checkCandidateSizes(vote, unlTemp, negUnl012, scoreTable, 0, 2));
@@ -1085,10 +1109,10 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
 
         {
             // 2 new validators
-            NodeID const new1(0xbead);
-            NodeID const new2(0xbeef);
-            HashSet<NodeID> const nowTrusted = {new1, new2};
-            HashSet<NodeID> unlTemp = history.unlNodeIdSet;
+            ManifestID const new1(0xbead);
+            ManifestID const new2(0xbeef);
+            HashSet<ManifestID> const nowTrusted = {new1, new2};
+            HashSet<ManifestID> unlTemp = history.unlNodeIdSet;
             unlTemp.insert(new1);
             unlTemp.insert(new2);
             vote.newValidators(256, nowTrusted);
@@ -1097,7 +1121,7 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
                 auto scoreTable = goodScoreTable;
                 scoreTable[new1] = NegativeUNLVote::kNegativeUnlHighWaterMark + 1;
                 scoreTable[new2] = NegativeUNLVote::kNegativeUnlHighWaterMark + 1;
-                HashSet<NodeID> negUnlTemp = negUnl012;
+                HashSet<ManifestID> negUnlTemp = negUnl012;
                 negUnlTemp.insert(new1);
                 negUnlTemp.insert(new2);
                 BEAST_EXPECT(checkCandidateSizes(vote, unlTemp, negUnlTemp, scoreTable, 0, 3 + 2));
@@ -1142,7 +1166,7 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
 
         jtx::Env const env(*this);
 
-        NodeID const myId(0xA0);
+        ManifestID const myId(0xA0);
         NegativeUNLVote vote(myId, env.journal);
 
         std::array<std::uint32_t, 3> const unlSizes = {34, 35, 80};
@@ -1163,14 +1187,14 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
             auto const fillScoreTable = [&](std::uint32_t unlSize,
                                             std::uint32_t nUnlSize,
                                             std::uint32_t score,
-                                            HashSet<NodeID>& unl,
-                                            HashSet<NodeID>& negUnl,
-                                            HashMap<NodeID, std::uint32_t>& scoreTable) {
-                std::vector<NodeID> nodeIDs;
+                                            HashSet<ManifestID>& unl,
+                                            HashSet<ManifestID>& negUnl,
+                                            HashMap<ManifestID, std::uint32_t>& scoreTable) {
+                std::vector<ManifestID> nodeIDs;
                 std::vector<PublicKey> const keys = createPublicKeys(unlSize);
                 for (auto const& k : keys)
                 {
-                    nodeIDs.emplace_back(calcNodeID(k));
+                    nodeIDs.emplace_back(calcManifestID(k));
                     unl.emplace(nodeIDs.back());
                     scoreTable[nodeIDs.back()] = score;
                 }
@@ -1184,9 +1208,9 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
                 {
                     for (auto const score : scores)
                     {
-                        HashSet<NodeID> unl;
-                        HashSet<NodeID> negUnl;
-                        HashMap<NodeID, std::uint32_t> scoreTable;
+                        HashSet<ManifestID> unl;
+                        HashSet<ManifestID> negUnl;
+                        HashMap<ManifestID, std::uint32_t> scoreTable;
                         fillScoreTable(us, us * np / 100, score, unl, negUnl, scoreTable);
                         BEAST_EXPECT(unl.size() == us);
                         BEAST_EXPECT(negUnl.size() == us * np / 100);
@@ -1225,14 +1249,14 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
             {
                 auto const fillScoreTable = [&](std::uint32_t unlSize,
                                                 std::uint32_t nUnlPercent,
-                                                HashSet<NodeID>& unl,
-                                                HashSet<NodeID>& negUnl,
-                                                HashMap<NodeID, std::uint32_t>& scoreTable) {
-                    std::vector<NodeID> nodeIDs;
+                                                HashSet<ManifestID>& unl,
+                                                HashSet<ManifestID>& negUnl,
+                                                HashMap<ManifestID, std::uint32_t>& scoreTable) {
+                    std::vector<ManifestID> nodeIDs;
                     std::vector<PublicKey> const keys = createPublicKeys(unlSize);
                     for (auto const& k : keys)
                     {
-                        nodeIDs.emplace_back(calcNodeID(k));
+                        nodeIDs.emplace_back(calcManifestID(k));
                         unl.emplace(nodeIDs.back());
                     }
 
@@ -1262,9 +1286,9 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
                 {
                     for (auto const np : nUnlPercent)
                     {
-                        HashSet<NodeID> unl;
-                        HashSet<NodeID> negUnl;
-                        HashMap<NodeID, std::uint32_t> scoreTable;
+                        HashSet<ManifestID> unl;
+                        HashSet<ManifestID> negUnl;
+                        HashMap<ManifestID, std::uint32_t> scoreTable;
 
                         fillScoreTable(us, np, unl, negUnl, scoreTable);
                         BEAST_EXPECT(unl.size() == us);
@@ -1299,7 +1323,7 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
         testcase("New Validators");
         jtx::Env const env(*this);
 
-        NodeID const myId(0xA0);
+        ManifestID const myId(0xA0);
         NegativeUNLVote vote(myId, env.journal);
 
         // test cases:
@@ -1308,9 +1332,9 @@ class NegativeUNLVoteInternal_test : public beast::unit_test::Suite
         // add a new one and some already added
         // purge and see some are expired
 
-        NodeID const n1(0xA1);
-        NodeID const n2(0xA2);
-        NodeID const n3(0xA3);
+        ManifestID const n1(0xA1);
+        ManifestID const n2(0xA2);
+        ManifestID const n3(0xA3);
 
         vote.newValidators(2, {n1});
         BEAST_EXPECT(vote.newValidators_.size() == 1);
@@ -1398,7 +1422,7 @@ class NegativeUNLVoteScoreTable_test : public beast::unit_test::Suite
                 BEAST_EXPECT(history.goodHistory);
                 if (history.goodHistory)
                 {
-                    NodeID myId = history.unlNodeIDs[3];
+                    ManifestID myId = history.unlNodeIDs[3];
                     history.walkHistoryAndAddValidations(
                         [&](std::shared_ptr<Ledger const> const& l, std::size_t idx) -> bool {
                             std::size_t k = 0;
@@ -1606,9 +1630,9 @@ class NegativeUNLVoteOffline_test : public beast::unit_test::Suite
             BEAST_EXPECT(history.goodHistory);
             if (history.goodHistory)
             {
-                NodeID n1 = calcNodeID(*history.lastLedger()->negativeUNL().begin());
+                ManifestID n1 = calcManifestID(*history.lastLedger()->negativeUNL().begin());
                 // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-                NodeID n2 = calcNodeID(*history.lastLedger()->validatorToDisable());
+                ManifestID n2 = calcManifestID(*history.lastLedger()->validatorToDisable());
                 history.walkHistoryAndAddValidations(
                     [&](std::shared_ptr<Ledger const> const& l, std::size_t idx) -> bool {
                         // skip node 0 and node 1
@@ -1714,7 +1738,7 @@ class NegativeUNLVoteRetiredValidator_test : public beast::unit_test::Suite
                     [&](std::shared_ptr<Ledger const> const& l, std::size_t idx) -> bool {
                         return idx > 1;
                     });
-                BEAST_EXPECT(voteAndCheck(history, NodeID(0xdeadbeef), 0));
+                BEAST_EXPECT(voteAndCheck(history, ManifestID(0xdeadbeef), 0));
             }
         }
 
@@ -1785,9 +1809,9 @@ class NegativeUNLVoteNewValidator_test : public beast::unit_test::Suite
                         auto const extraKey2 = randomKeyPair(KeyType::Ed25519).first;
                         history.unlKeySet.insert(extraKey1);
                         history.unlKeySet.insert(extraKey2);
-                        HashSet<NodeID> nowTrusted;
-                        nowTrusted.insert(calcNodeID(extraKey1));
-                        nowTrusted.insert(calcNodeID(extraKey2));
+                        HashSet<ManifestID> nowTrusted;
+                        nowTrusted.insert(calcManifestID(extraKey1));
+                        nowTrusted.insert(calcManifestID(extraKey2));
                         vote.newValidators(history.lastLedger()->seq(), nowTrusted);
                     }));
             }
@@ -1818,9 +1842,9 @@ class NegativeUNLVoteNewValidator_test : public beast::unit_test::Suite
                         auto const extraKey2 = randomKeyPair(KeyType::Ed25519).first;
                         history.unlKeySet.insert(extraKey1);
                         history.unlKeySet.insert(extraKey2);
-                        HashSet<NodeID> nowTrusted;
-                        nowTrusted.insert(calcNodeID(extraKey1));
-                        nowTrusted.insert(calcNodeID(extraKey2));
+                        HashSet<ManifestID> nowTrusted;
+                        nowTrusted.insert(calcManifestID(extraKey1));
+                        nowTrusted.insert(calcManifestID(extraKey2));
                         vote.newValidators(256, nowTrusted);
                     }));
             }
@@ -1853,7 +1877,7 @@ class NegativeUNLVoteFilterValidations_test : public beast::unit_test::Suite
                 env.app().getTimeKeeper().now(),
                 keys.first,
                 keys.second,
-                calcNodeID(keys.first),
+                calcManifestID(keys.first),
                 [&](STValidation& v) {
                     v.setFieldH256(sfLedgerHash, l->header().hash);
                     v.setFieldU32(sfLedgerSequence, l->seq());
@@ -1865,7 +1889,7 @@ class NegativeUNLVoteFilterValidations_test : public beast::unit_test::Suite
         std::uint32_t const numNodes = 10;
         std::uint32_t const negUnlSize = 3;
         std::vector<std::string> cfgKeys;
-        HashSet<NodeID> activeValidators;
+        HashSet<ManifestID> activeValidators;
         HashSet<PublicKey> nUnlKeys;
         std::vector<std::shared_ptr<STValidation>> vals;
         for (int i = 0; i < numNodes; ++i)
@@ -1873,7 +1897,7 @@ class NegativeUNLVoteFilterValidations_test : public beast::unit_test::Suite
             auto const keyPair = randomKeyPair(KeyType::Secp256k1);
             vals.emplace_back(createSTVal(keyPair));
             cfgKeys.push_back(toBase58(TokenType::NodePublic, keyPair.first));
-            activeValidators.emplace(calcNodeID(keyPair.first));
+            activeValidators.emplace(calcManifestID(keyPair.first));
             if (i < negUnlSize)
             {
                 nUnlKeys.insert(keyPair.first);

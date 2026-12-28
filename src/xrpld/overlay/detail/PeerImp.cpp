@@ -25,7 +25,7 @@
 #include <xrpld/overlay/detail/ProtocolMessage.h>
 #include <xrpld/overlay/detail/ProtocolVersion.h>
 #include <xrpld/overlay/detail/RepeatFilter.h>
-#include <xrpld/overlay/detail/SignerNodeID.h>
+#include <xrpld/overlay/detail/SignerManifestID.h>
 #include <xrpld/overlay/detail/TrafficCount.h>
 #include <xrpld/overlay/detail/Tuning.h>
 
@@ -2678,7 +2678,7 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMProposeSet> const& m)
             proposeHash,
             closeTime,
             app_.getTimeKeeper().closeTime(),
-            signerNodeID(publicKey, trustedMaster, [this](PublicKey const& pk) {
+            signerManifestID(publicKey, trustedMaster, [this](PublicKey const& pk) {
                 return app_.getValidatorManifests().getMasterKey(pk);
             })});
 
@@ -3265,7 +3265,7 @@ PeerImp::deserializeValidation(protocol::TMValidation const& packet, UInt256 con
             std::ref(sit),
             [this, &parsed](PublicKey const& pk) {
                 parsed.trustedMaster = app_.getValidators().getTrustedKey(pk);
-                return signerNodeID(pk, parsed.trustedMaster, [this](PublicKey const& signer) {
+                return signerManifestID(pk, parsed.trustedMaster, [this](PublicKey const& signer) {
                     return app_.getValidatorManifests().getMasterKey(signer);
                 });
             },

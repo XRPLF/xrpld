@@ -22,10 +22,10 @@ public:
     explicit DirectoryTag() = default;
 };
 
-class NodeIDTag
+class ManifestIDTag
 {
 public:
-    explicit NodeIDTag() = default;
+    explicit ManifestIDTag() = default;
 };
 
 }  // namespace detail
@@ -42,9 +42,14 @@ using Directory = BaseUInt<256, detail::DirectoryTag>;
 using Currency = BaseUInt<160, detail::CurrencyTag>;
 
 /**
- * NodeID is a 160-bit hash representing one node.
+ * ManifestID is a 256-bit hash that identifies a validator or a validator list publisher.
+ *
+ * It is derived from the identity's master public key and stays the same when the signing key is
+ * rotated.
+ *
+ * @see calcManifestID
  */
-using NodeID = BaseUInt<160, detail::NodeIDTag>;
+using ManifestID = BaseUInt<256, detail::ManifestIDTag>;
 
 /**
  * MPTID is a 192-bit value representing MPT Issuance ID,
@@ -129,7 +134,7 @@ struct hash<xrpl::Currency> : xrpl::Currency::Hasher
 };
 
 template <>
-struct hash<xrpl::NodeID> : xrpl::NodeID::Hasher
+struct hash<xrpl::ManifestID> : xrpl::ManifestID::Hasher
 {
     hash() = default;
 };

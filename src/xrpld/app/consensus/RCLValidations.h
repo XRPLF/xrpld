@@ -38,7 +38,7 @@ class RCLValidation
 
 public:
     using NodeKey = xrpl::PublicKey;
-    using ParticipantID = xrpl::NodeID;
+    using ParticipantID = xrpl::ManifestID;
 
     /**
      * Constructor
@@ -95,12 +95,12 @@ public:
     }
 
     /**
-     * NodeID of validator that published the validation
+     * ManifestID of validator that published the validation
      */
-    [[nodiscard]] NodeID
+    [[nodiscard]] ManifestID
     participantID() const
     {
-        return val_->getNodeID();
+        return val_->getManifestID();
     }
 
     /**
@@ -271,7 +271,7 @@ using RCLValidations = Validations<RCLValidationsAdaptor>;
  * Handle a new validation
  *
  * Also sets the trust status of a validation based on the validating node's
- * public key and this node's current UNL, and sets its NodeID to the one it
+ * public key and this node's current UNL, and sets its ManifestID to the one it
  * is stored under, from the master key a manifest now maps its signer to. A
  * validation this node signed is marked untrusted when a manifest has since
  * revoked or replaced the signing key it was signed with.

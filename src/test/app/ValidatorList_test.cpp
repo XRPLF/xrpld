@@ -16,6 +16,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
 #include <xrpl/protocol/HashPrefix.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SField.h>
@@ -164,13 +165,13 @@ private:
         return strHex(sign(keys.first, keys.second, makeSlice(data)));
     }
 
-    static HashSet<NodeID>
+    static HashSet<ManifestID>
     asNodeIDs(std::initializer_list<PublicKey> const& pks)
     {
-        HashSet<NodeID> res;
+        HashSet<ManifestID> res;
         res.reserve(pks.size());
         for (auto const& pk : pks)
-            res.insert(calcNodeID(pk));
+            res.insert(calcManifestID(pk));
         return res;
     }
 
@@ -178,9 +179,9 @@ private:
     static bool
     quorumKeysMatchTrusted(ValidatorList const& validators)
     {
-        HashSet<NodeID> trusted;
+        HashSet<ManifestID> trusted;
         for (auto const& key : validators.getTrustedMasterKeys())
-            trusted.insert(calcNodeID(key));
+            trusted.insert(calcManifestID(key));
         auto const [quorum, nodeIDs] = validators.getQuorumKeys();
         return quorum == validators.quorum() && nodeIDs == trusted;
     }
@@ -1171,13 +1172,13 @@ private:
             env.journal);
 
         std::vector<std::string> const cfgPublishersOuter;
-        HashSet<NodeID> activeValidatorsOuter;
+        HashSet<ManifestID> activeValidatorsOuter;
 
         std::size_t const maxKeys = 40;
         {
             std::vector<std::string> cfgKeys;
             cfgKeys.reserve(maxKeys);
-            HashSet<NodeID> unseenValidators;
+            HashSet<ManifestID> unseenValidators;
 
             while (cfgKeys.size() != maxKeys)
             {
@@ -1185,11 +1186,11 @@ private:
                 cfgKeys.push_back(toBase58(TokenType::NodePublic, valKey));
                 if (cfgKeys.size() <= maxKeys - 5)
                 {
-                    activeValidatorsOuter.emplace(calcNodeID(valKey));
+                    activeValidatorsOuter.emplace(calcManifestID(valKey));
                 }
                 else
                 {
-                    unseenValidators.emplace(calcNodeID(valKey));
+                    unseenValidators.emplace(calcManifestID(valKey));
                 }
             }
 
@@ -1247,7 +1248,7 @@ private:
 
             auto const signingKeys1 = randomKeyPair(KeyType::Secp256k1);
             auto const signingPublic1 = signingKeys1.first;
-            activeValidatorsOuter.emplace(calcNodeID(masterPublic));
+            activeValidatorsOuter.emplace(calcManifestID(masterPublic));
 
             // Should not trust ephemeral signing key if there is no manifest
             TrustChanges changes = trustedKeysOuter->updateTrusted(
@@ -1260,7 +1261,7 @@ private:
             BEAST_EXPECT(changes.removed.empty());
             BEAST_EXPECT(trustedKeysOuter->quorum() == std::ceil((maxKeys + 1) * 0.8f));
             BEAST_EXPECT(
-                trustedKeysOuter->getQuorumKeys().second.contains(calcNodeID(masterPublic)));
+                trustedKeysOuter->getQuorumKeys().second.contains(calcManifestID(masterPublic)));
             BEAST_EXPECT(quorumKeysMatchTrusted(*trustedKeysOuter));
             BEAST_EXPECT(trustedKeysOuter->listed(masterPublic));
             BEAST_EXPECT(trustedKeysOuter->trusted(masterPublic));
@@ -1309,13 +1310,13 @@ private:
             BEAST_EXPECT(changes.added.empty());
             BEAST_EXPECT(changes.removed.empty());
             BEAST_EXPECT(
-                trustedKeysOuter->getQuorumKeys().second.contains(calcNodeID(masterPublic)));
+                trustedKeysOuter->getQuorumKeys().second.contains(calcManifestID(masterPublic)));
             BEAST_EXPECT(quorumKeysMatchTrusted(*trustedKeysOuter));
 
             // Should not trust keys from revoked master public key
             auto const signingKeysMax = randomKeyPair(KeyType::Secp256k1);
             auto const signingPublicMax = signingKeysMax.first;
-            activeValidatorsOuter.emplace(calcNodeID(signingPublicMax));
+            activeValidatorsOuter.emplace(calcManifestID(signingPublicMax));
             auto max = deserializeManifest(makeRevocationString(masterPublic, masterPrivate));
 
             // NOLINTBEGIN(bugprone-unchecked-optional-access)
@@ -1343,7 +1344,7 @@ private:
             BEAST_EXPECT(changes.added.empty());
             BEAST_EXPECT(trustedKeysOuter->quorum() == std::ceil(maxKeys * 0.8f));
             BEAST_EXPECT(
-                !trustedKeysOuter->getQuorumKeys().second.contains(calcNodeID(masterPublic)));
+                !trustedKeysOuter->getQuorumKeys().second.contains(calcManifestID(masterPublic)));
             BEAST_EXPECT(quorumKeysMatchTrusted(*trustedKeysOuter));
             BEAST_EXPECT(trustedKeysOuter->listed(masterPublic));
             BEAST_EXPECT(!trustedKeysOuter->trusted(masterPublic));
@@ -1429,22 +1430,22 @@ private:
             std::size_t const n = 10;
             std::vector<std::string> cfgKeys;
             cfgKeys.reserve(n);
-            HashSet<NodeID> expectedTrusted;
-            HashSet<NodeID> activeValidators;
-            NodeID toBeSeen;
+            HashSet<ManifestID> expectedTrusted;
+            HashSet<ManifestID> activeValidators;
+            ManifestID toBeSeen;
 
             while (cfgKeys.size() < n)
             {
                 auto const valKey = randomNode();
                 cfgKeys.push_back(toBase58(TokenType::NodePublic, valKey));
-                expectedTrusted.emplace(calcNodeID(valKey));
+                expectedTrusted.emplace(calcManifestID(valKey));
                 if (cfgKeys.size() < std::ceil(n * 0.8f))
                 {
-                    activeValidators.emplace(calcNodeID(valKey));
+                    activeValidators.emplace(calcManifestID(valKey));
                 }
                 else if (cfgKeys.size() < std::ceil(n * 0.8f))
                 {
-                    toBeSeen = calcNodeID(valKey);
+                    toBeSeen = calcManifestID(valKey);
                 }
             }
 
@@ -1496,7 +1497,7 @@ private:
             BEAST_EXPECT(trustedKeys->load({}, emptyCfgKeys, cfgPublisherKeys));
 
             std::vector<Validator> list({randomValidator(), randomValidator()});
-            HashSet<NodeID> activeValidators(
+            HashSet<ManifestID> activeValidators(
                 asNodeIDs({list[0].masterPublic, list[1].masterPublic}));
 
             // do not apply expired list
@@ -1542,7 +1543,7 @@ private:
 
             // (Re)trust validators from new valid list
             std::vector<Validator> list2({list[0], randomValidator()});
-            activeValidators.insert(calcNodeID(list2[1].masterPublic));
+            activeValidators.insert(calcManifestID(list2[1].masterPublic));
             auto const sequence2 = 2;
             NetClock::TimePoint const expiration2 = env.timeKeeper().now() + 60s;
             auto const blob2 = makeList(list2, sequence2, expiration2.time_since_epoch().count());
@@ -1581,7 +1582,7 @@ private:
                 env.journal);
 
             std::vector<std::string> const cfgPublishers;
-            HashSet<NodeID> activeValidators;
+            HashSet<ManifestID> activeValidators;
             HashSet<PublicKey> activeKeys;
 
             std::vector<std::string> cfgKeys;
@@ -1591,7 +1592,7 @@ private:
             {
                 auto const valKey = randomNode();
                 cfgKeys.push_back(toBase58(TokenType::NodePublic, valKey));
-                activeValidators.emplace(calcNodeID(valKey));
+                activeValidators.emplace(calcManifestID(valKey));
                 activeKeys.emplace(valKey);
                 BEAST_EXPECT(trustedKeys->load({}, cfgKeys, cfgPublishers));
                 TrustChanges const changes = trustedKeys->updateTrusted(
@@ -1618,7 +1619,7 @@ private:
 
             auto const localKey = randomNode();
             std::vector<std::string> const cfgPublishers;
-            HashSet<NodeID> activeValidators;
+            HashSet<ManifestID> activeValidators;
             HashSet<PublicKey> activeKeys;
             std::vector<std::string> cfgKeys{toBase58(TokenType::NodePublic, localKey)};
             cfgKeys.reserve(9);
@@ -1627,7 +1628,7 @@ private:
             {
                 auto const valKey = randomNode();
                 cfgKeys.push_back(toBase58(TokenType::NodePublic, valKey));
-                activeValidators.emplace(calcNodeID(valKey));
+                activeValidators.emplace(calcManifestID(valKey));
                 activeKeys.emplace(valKey);
 
                 BEAST_EXPECT(trustedKeys->load(localKey, cfgKeys, cfgPublishers));
@@ -1663,14 +1664,14 @@ private:
                 app.config().legacy(Sections::kDatabasePath),
                 env.journal);
 
-            HashSet<NodeID> activeValidators;
+            HashSet<ManifestID> activeValidators;
             std::vector<Validator> valKeys;
             valKeys.reserve(maxKeys);
 
             while (valKeys.size() != maxKeys)
             {
                 valKeys.push_back(randomValidator());
-                activeValidators.emplace(calcNodeID(valKeys.back().masterPublic));
+                activeValidators.emplace(calcManifestID(valKeys.back().masterPublic));
             }
 
             // locals[0]: from 0 to maxKeys - 4
@@ -1732,11 +1733,11 @@ private:
 
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(valKeys.size() * 0.8f));
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -1751,14 +1752,14 @@ private:
                 app.config().legacy(Sections::kDatabasePath),
                 env.journal);
 
-            HashSet<NodeID> activeValidators;
+            HashSet<ManifestID> activeValidators;
             std::vector<Validator> valKeys;
             valKeys.reserve(maxKeys);
 
             while (valKeys.size() != maxKeys)
             {
                 valKeys.push_back(randomValidator());
-                activeValidators.emplace(calcNodeID(valKeys.back().masterPublic));
+                activeValidators.emplace(calcManifestID(valKeys.back().masterPublic));
             }
 
             // locals[0]: from 0 to maxKeys - 4
@@ -1850,14 +1851,14 @@ private:
             for (auto const& val : valKeys)
                 BEAST_EXPECT(trustedKeys->listed(val.masterPublic));
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (std::size_t i = 0; i < maxKeys; ++i)
             {
                 auto const& val = valKeys[i];
                 if (i >= 1 && i < maxKeys - 2)
                 {
                     BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                    added.insert(calcNodeID(val.masterPublic));
+                    added.insert(calcManifestID(val.masterPublic));
                 }
                 else
                 {
@@ -1881,7 +1882,7 @@ private:
             for (auto const& val : valKeys)
                 BEAST_EXPECT(trustedKeys->listed(val.masterPublic));
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             for (std::size_t i = 0; i < maxKeys; ++i)
             {
                 auto const& val = valKeys[i];
@@ -1893,7 +1894,7 @@ private:
                 {
                     BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
                     if (i >= 1 && i < maxKeys - 2)
-                        removed.insert(calcNodeID(val.masterPublic));
+                        removed.insert(calcManifestID(val.masterPublic));
                 }
             }
 
@@ -1926,7 +1927,7 @@ private:
 
                 BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
                 if (i >= 2 && i < maxKeys - 4)
-                    removed.insert(calcNodeID(val.masterPublic));
+                    removed.insert(calcManifestID(val.masterPublic));
             }
 
             BEAST_EXPECT(changes.added.empty());
@@ -1981,9 +1982,9 @@ private:
                 env.journal);
 
             std::vector<Validator> validators = {randomValidator()};
-            HashSet<NodeID> activeValidators;
+            HashSet<ManifestID> activeValidators;
             for (Validator const& val : validators)
-                activeValidators.insert(calcNodeID(val.masterPublic));
+                activeValidators.insert(calcManifestID(val.masterPublic));
             // Store prepared list data to control when it is applied
             struct PreparedList
             {
@@ -2129,13 +2130,13 @@ private:
 
             std::vector<std::string> const cfgPublishers;
             std::vector<std::string> cfgKeys;
-            HashSet<NodeID> activeValidators;
+            HashSet<ManifestID> activeValidators;
             cfgKeys.reserve(vlSize);
             while (cfgKeys.size() < cfgKeys.capacity())
             {
                 auto const valKey = randomNode();
                 cfgKeys.push_back(toBase58(TokenType::NodePublic, valKey));
-                activeValidators.emplace(calcNodeID(valKey));
+                activeValidators.emplace(calcManifestID(valKey));
             }
             if (trustedKeys->load({}, cfgKeys, cfgPublishers))
             {
@@ -2166,7 +2167,7 @@ private:
          */
 
         {
-            HashSet<NodeID> const activeValidators;
+            HashSet<ManifestID> const activeValidators;
             //== Combinations ==
             std::array<std::uint32_t, 4> const unlSizes = {34, 35, 39, 60};
             std::array<std::uint32_t, 4> const nUnlPercent = {0, 20, 30, 50};
@@ -2209,7 +2210,7 @@ private:
             BEAST_EXPECT(validators);
             if (validators)
             {
-                HashSet<NodeID> activeValidators;
+                HashSet<ManifestID> activeValidators;
                 auto unl = validators->getTrustedMasterKeys();
                 BEAST_EXPECT(unl.size() == 60);
                 {
@@ -2283,12 +2284,12 @@ private:
             BEAST_EXPECT(validators);
             if (validators)
             {
-                HashSet<NodeID> activeValidators;
+                HashSet<ManifestID> activeValidators;
                 HashSet<PublicKey> unl = validators->getTrustedMasterKeys();
                 auto it = unl.begin();
                 for (std::uint32_t i = 0; i < 50; ++i)
                 {
-                    activeValidators.insert(calcNodeID(*it));
+                    activeValidators.insert(calcManifestID(*it));
                     ++it;
                 }
                 validators->updateTrusted(
@@ -2560,12 +2561,12 @@ private:
         auto& app = env.app();
 
         static constexpr std::size_t kMaxKeys = 20;
-        HashSet<NodeID> activeValidators;
+        HashSet<ManifestID> activeValidators;
         std::vector<Validator> valKeys;
         while (valKeys.size() != kMaxKeys)
         {
             valKeys.push_back(randomValidator());
-            activeValidators.emplace(calcNodeID(valKeys.back().masterPublic));
+            activeValidators.emplace(calcManifestID(valKeys.back().masterPublic));
         }
 
         struct Publisher
@@ -2684,12 +2685,12 @@ private:
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
             BEAST_EXPECT(quorumKeysMatchTrusted(*trustedKeys));
 
-            HashSet<NodeID> added;
-            added.insert(calcNodeID(self.masterPublic));
+            HashSet<ManifestID> added;
+            added.insert(calcManifestID(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -2706,13 +2707,13 @@ private:
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == 1);
             BEAST_EXPECT(quorumKeysMatchTrusted(*trustedKeys));
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             BEAST_EXPECT(trustedKeys->trusted(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->listed(val.masterPublic));
                 BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                removed.insert(calcNodeID(val.masterPublic));
+                removed.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added.empty());
             BEAST_EXPECT(changes.removed == removed);
@@ -2744,11 +2745,11 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -2764,12 +2765,12 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().empty());
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->listed(val.masterPublic));
                 BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                removed.insert(calcNodeID(val.masterPublic));
+                removed.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added.empty());
             BEAST_EXPECT(changes.removed == removed);
@@ -2809,11 +2810,11 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -2829,7 +2830,7 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == 1);
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             BEAST_EXPECT(trustedKeys->trusted(self.masterPublic));
             for (auto const& val : valKeys)
             {
@@ -2837,7 +2838,7 @@ private:
                 if (val.masterPublic != self.masterPublic)
                 {
                     BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                    removed.insert(calcNodeID(val.masterPublic));
+                    removed.insert(calcManifestID(val.masterPublic));
                 }
             }
             BEAST_EXPECT(changes.added.empty());
@@ -2878,12 +2879,12 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
-            added.insert(calcNodeID(self.masterPublic));
+            HashSet<ManifestID> added;
+            added.insert(calcManifestID(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -2899,13 +2900,13 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == 1);
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             BEAST_EXPECT(trustedKeys->trusted(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->listed(val.masterPublic));
                 BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                removed.insert(calcNodeID(val.masterPublic));
+                removed.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added.empty());
             BEAST_EXPECT(changes.removed == removed);
@@ -2945,11 +2946,11 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -2965,7 +2966,7 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == 1);
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             BEAST_EXPECT(trustedKeys->trusted(self.masterPublic));
             for (auto const& val : valKeys)
             {
@@ -2973,7 +2974,7 @@ private:
                 if (val.masterPublic != self.masterPublic)
                 {
                     BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                    removed.insert(calcNodeID(val.masterPublic));
+                    removed.insert(calcManifestID(val.masterPublic));
                 }
             }
             BEAST_EXPECT(changes.added.empty());
@@ -3012,11 +3013,11 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3032,12 +3033,12 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().empty());
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->listed(val.masterPublic));
                 BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                removed.insert(calcNodeID(val.masterPublic));
+                removed.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added.empty());
             BEAST_EXPECT(changes.removed == removed);
@@ -3077,12 +3078,12 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
-            added.insert(calcNodeID(self.masterPublic));
+            HashSet<ManifestID> added;
+            added.insert(calcManifestID(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3136,12 +3137,12 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
-            added.insert(calcNodeID(self.masterPublic));
+            HashSet<ManifestID> added;
+            added.insert(calcManifestID(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3195,11 +3196,11 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3251,11 +3252,11 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3316,12 +3317,12 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
-            added.insert(calcNodeID(self.masterPublic));
+            HashSet<ManifestID> added;
+            added.insert(calcManifestID(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3337,13 +3338,13 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == 1);
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             BEAST_EXPECT(trustedKeys->trusted(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(!trustedKeys->listed(val.masterPublic));
                 BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                removed.insert(calcNodeID(val.masterPublic));
+                removed.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added.empty());
             BEAST_EXPECT(changes.removed == removed);
@@ -3383,11 +3384,11 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3403,7 +3404,7 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == 1);
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             BEAST_EXPECT(trustedKeys->trusted(self.masterPublic));
             for (auto const& val : valKeys)
             {
@@ -3411,7 +3412,7 @@ private:
                 {
                     BEAST_EXPECT(!trustedKeys->listed(val.masterPublic));
                     BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                    removed.insert(calcNodeID(val.masterPublic));
+                    removed.insert(calcManifestID(val.masterPublic));
                 }
             }
             BEAST_EXPECT(changes.added.empty());
@@ -3450,11 +3451,11 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3470,12 +3471,12 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().empty());
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(!trustedKeys->listed(val.masterPublic));
                 BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                removed.insert(calcNodeID(val.masterPublic));
+                removed.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added.empty());
             BEAST_EXPECT(changes.removed == removed);
@@ -3509,12 +3510,12 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
-            added.insert(calcNodeID(self.masterPublic));
+            HashSet<ManifestID> added;
+            added.insert(calcManifestID(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3530,13 +3531,13 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == 1);
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             BEAST_EXPECT(trustedKeys->trusted(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->listed(val.masterPublic));
                 BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                removed.insert(calcNodeID(val.masterPublic));
+                removed.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added.empty());
             BEAST_EXPECT(changes.removed == removed);
@@ -3570,12 +3571,12 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
-            added.insert(calcNodeID(self.masterPublic));
+            HashSet<ManifestID> added;
+            added.insert(calcManifestID(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3591,7 +3592,7 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == 1);
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             BEAST_EXPECT(trustedKeys->trusted(self.masterPublic));
             for (auto const& val : valKeys)
             {
@@ -3599,7 +3600,7 @@ private:
                 {
                     BEAST_EXPECT(trustedKeys->listed(val.masterPublic));
                     BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                    removed.insert(calcNodeID(val.masterPublic));
+                    removed.insert(calcManifestID(val.masterPublic));
                 }
             }
             BEAST_EXPECT(changes.added.empty());
@@ -3632,11 +3633,11 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3652,12 +3653,12 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().empty());
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->listed(val.masterPublic));
                 BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                removed.insert(calcNodeID(val.masterPublic));
+                removed.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added.empty());
             BEAST_EXPECT(changes.removed == removed);
@@ -3693,12 +3694,12 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
-            added.insert(calcNodeID(self.masterPublic));
+            HashSet<ManifestID> added;
+            added.insert(calcManifestID(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3714,13 +3715,13 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == 1);
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             BEAST_EXPECT(trustedKeys->trusted(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(!trustedKeys->listed(val.masterPublic));
                 BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                removed.insert(calcNodeID(val.masterPublic));
+                removed.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added.empty());
             BEAST_EXPECT(changes.removed == removed);
@@ -3756,11 +3757,11 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3794,11 +3795,11 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3840,12 +3841,12 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
-            added.insert(calcNodeID(self.masterPublic));
+            HashSet<ManifestID> added;
+            added.insert(calcManifestID(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3861,13 +3862,13 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == 1);
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             BEAST_EXPECT(trustedKeys->trusted(self.masterPublic));
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->listed(val.masterPublic));
                 BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                removed.insert(calcNodeID(val.masterPublic));
+                removed.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added.empty());
             BEAST_EXPECT(changes.removed == removed);
@@ -3909,11 +3910,11 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == std::ceil(keysTotal * 0.8f));
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == keysTotal);
 
-            HashSet<NodeID> added;
+            HashSet<ManifestID> added;
             for (auto const& val : valKeys)
             {
                 BEAST_EXPECT(trustedKeys->trusted(val.masterPublic));
-                added.insert(calcNodeID(val.masterPublic));
+                added.insert(calcManifestID(val.masterPublic));
             }
             BEAST_EXPECT(changes.added == added);
             BEAST_EXPECT(changes.removed.empty());
@@ -3929,7 +3930,7 @@ private:
             BEAST_EXPECT(trustedKeys->quorum() == kQuorumDisabled);
             BEAST_EXPECT(trustedKeys->getTrustedMasterKeys().size() == 1);
 
-            HashSet<NodeID> removed;
+            HashSet<ManifestID> removed;
             BEAST_EXPECT(trustedKeys->trusted(self.masterPublic));
             for (auto const& val : valKeys)
             {
@@ -3937,7 +3938,7 @@ private:
                 {
                     BEAST_EXPECT(trustedKeys->listed(val.masterPublic));
                     BEAST_EXPECT(!trustedKeys->trusted(val.masterPublic));
-                    removed.insert(calcNodeID(val.masterPublic));
+                    removed.insert(calcManifestID(val.masterPublic));
                 }
             }
             BEAST_EXPECT(changes.added.empty());

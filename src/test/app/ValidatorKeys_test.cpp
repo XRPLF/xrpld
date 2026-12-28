@@ -9,6 +9,7 @@
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SecretKey.h>
@@ -74,7 +75,7 @@ public:
             // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
             generateSecretKey(KeyType::Secp256k1, *parseBase58<Seed>(seed_));
         PublicKey const seedPublicKey = derivePublicKey(KeyType::Secp256k1, seedSecretKey);
-        NodeID const seedNodeID = calcNodeID(seedPublicKey);
+        ManifestID const seedManifestID = calcManifestID(seedPublicKey);
 
         // Keys when using [validation_token]
         auto const tokenSecretKey =
@@ -87,7 +88,7 @@ public:
         BEAST_EXPECT(m);
 
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-        NodeID const tokenNodeID = calcNodeID(m->masterKey);
+        ManifestID const tokenManifestID = calcManifestID(m->masterKey);
 
         {
             // No config -> no key but valid
@@ -108,7 +109,7 @@ public:
                 BEAST_EXPECT(k.keys->publicKey == seedPublicKey);
                 BEAST_EXPECT(test::equal(k.keys->secretKey, seedSecretKey));
             }
-            BEAST_EXPECT(k.nodeID == seedNodeID);
+            BEAST_EXPECT(k.manifestID == seedManifestID);
             BEAST_EXPECT(k.manifest.empty());
             BEAST_EXPECT(!k.configInvalid());
         }
@@ -135,7 +136,7 @@ public:
                 BEAST_EXPECT(k.keys->publicKey == tokenPublicKey);
                 BEAST_EXPECT(test::equal(k.keys->secretKey, tokenSecretKey));
             }
-            BEAST_EXPECT(k.nodeID == tokenNodeID);
+            BEAST_EXPECT(k.manifestID == tokenManifestID);
             BEAST_EXPECT(k.manifest == tokenManifest_);
             BEAST_EXPECT(!k.configInvalid());
         }

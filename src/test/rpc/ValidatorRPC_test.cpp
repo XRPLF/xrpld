@@ -12,6 +12,7 @@
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/config/Constants.h>
 #include <xrpl/json/json_value.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SecretKey.h>
@@ -335,9 +336,9 @@ public:
 
             env.app().getValidatorSites().start();
             env.app().getValidatorSites().join();
-            HashSet<NodeID> startKeys;
+            HashSet<ManifestID> startKeys;
             for (auto const& val : validators)
-                startKeys.insert(calcNodeID(val.masterPublic));
+                startKeys.insert(calcManifestID(val.masterPublic));
 
             env.app().getValidators().updateTrusted(
                 startKeys,
@@ -428,9 +429,9 @@ public:
 
             env.app().getValidatorSites().start();
             env.app().getValidatorSites().join();
-            HashSet<NodeID> startKeys;
+            HashSet<ManifestID> startKeys;
             for (auto const& val : validators)
-                startKeys.insert(calcNodeID(val.masterPublic));
+                startKeys.insert(calcManifestID(val.masterPublic));
 
             env.app().getValidators().updateTrusted(
                 startKeys,
