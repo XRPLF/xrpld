@@ -2634,7 +2634,8 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMProposeSet> const& m)
     UInt256 const suppression = proposalUniqueId(
         proposeHash, prevLedger, set.proposeseq(), closeTime, publicKey.slice(), sig);
 
-    if (auto [added, relayed] = app_.getHashRouter().addSuppressionPeerWithStatus(suppression, id_);
+    if (auto const [added, relayed, flags] =
+            app_.getHashRouter().addSuppressionPeerWithStatus(suppression, id_);
         !added)
     {
         // Count unique messages (Slots has it's own 'HashRouter'), which a peer
@@ -3191,11 +3192,12 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMValidation> const& packet)
         // The key hashes the raw bytes. So duplicates are checked before any
         // parse.
         auto const key = validationUniqueId(makeSlice(packet->validation()));
-        auto const [added, relayed] = app_.getHashRouter().addSuppressionPeerWithStatus(key, id_);
+        auto const [added, relayed, flags] =
+            app_.getHashRouter().addSuppressionPeerWithStatus(key, id_);
 
         if (!added)
         {
-            onDuplicateValidation(*packet, key, relayed);
+            onDuplicateValidation(*packet, key, relayed, flags);
             return;
         }
 
@@ -3232,9 +3234,10 @@ void
 PeerImp::onDuplicateValidation(
     protocol::TMValidation const& packet,
     UInt256 const& key,
-    std::optional<Stopwatch::TimePoint> const& relayed)
+    std::optional<Stopwatch::TimePoint> const& relayed,
+    HashRouterFlags flags)
 {
-    if (any(app_.getHashRouter().getFlags(key) & HashRouterFlags::BAD))
+    if (any(flags & HashRouterFlags::BAD))
     {
         JLOG(pJournal_.debug()) << "Validation: copy of an invalid validation";
         fee_.update(resource::kFeeInvalidData, "copy of an invalid validation");
