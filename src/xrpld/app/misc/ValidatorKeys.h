@@ -15,7 +15,7 @@ class Config;
 
 /**
  * Validator keys and manifest as set in configuration file.  Values will be
- * empty if not configured as a validator or not configured with a manifest.
+ * empty if not configured as a validator.
  */
 class ValidatorKeys
 {

@@ -8,9 +8,7 @@
 #include <xrpl/config/Constants.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
-#include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SecretKey.h>
-#include <xrpl/protocol/Seed.h>
 #include <xrpl/server/Manifest.h>
 
 #include <utility>
@@ -18,10 +16,11 @@
 namespace xrpl {
 ValidatorKeys::ValidatorKeys(Config const& config, beast::Journal j)
 {
-    if (config.exists(Sections::kValidatorToken) && config.exists(Sections::kValidationSeed))
+    if (config.exists(Sections::kValidationSeed))
     {
         configInvalid_ = true;
-        JLOG(j.fatal()) << "Cannot specify both [" << Sections::kValidationSeed << "] and ["
+        JLOG(j.fatal()) << "The [" << Sections::kValidationSeed
+                        << "] section is no longer supported. Use validator-keys-tool to create a ["
                         << Sections::kValidatorToken << "]";
         return;
     }
@@ -52,24 +51,6 @@ ValidatorKeys::ValidatorKeys(Config const& config, beast::Journal j)
         {
             configInvalid_ = true;
             JLOG(j.fatal()) << "Invalid token specified in [" << Sections::kValidatorToken << "]";
-        }
-    }
-    else if (config.exists(Sections::kValidationSeed))
-    {
-        auto const seed =
-            parseBase58<Seed>(config.section(Sections::kValidationSeed).lines().front());
-        if (!seed)
-        {
-            configInvalid_ = true;
-            JLOG(j.fatal()) << "Invalid seed specified in [" << Sections::kValidationSeed << "]";
-        }
-        else
-        {
-            SecretKey const sk = generateSecretKey(KeyType::Secp256k1, *seed);
-            PublicKey const pk = derivePublicKey(KeyType::Secp256k1, sk);
-            keys.emplace(pk, pk, sk);
-            manifestID = calcManifestID(pk);
-            sequence = 0;
         }
     }
 }

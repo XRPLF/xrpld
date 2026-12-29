@@ -13,7 +13,6 @@
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SecretKey.h>
-#include <xrpl/protocol/Seed.h>
 #include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/tokens.h>
 #include <xrpl/server/Manifest.h>
@@ -25,7 +24,7 @@ namespace xrpl::test {
 
 class ValidatorKeys_test : public beast::unit_test::Suite
 {
-    // Used with [validation_seed]
+    // Used with [validation_seed], which is no longer supported
     std::string const seed_ = "shUwVw52ofnCUX5m7kPTKzJdr4HEH";
 
     // Used with [validation_token]
@@ -70,13 +69,6 @@ public:
         test::jtx::Env env{*this, test::jtx::envconfig(), nullptr, beast::Severity::Disabled};
         beast::Journal const journal{env.app().getJournal("ValidatorKeys_test")};
 
-        // Keys/ID when using [validation_seed]
-        SecretKey const seedSecretKey =
-            // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-            generateSecretKey(KeyType::Secp256k1, *parseBase58<Seed>(seed_));
-        PublicKey const seedPublicKey = derivePublicKey(KeyType::Secp256k1, seedSecretKey);
-        ManifestID const seedManifestID = calcManifestID(seedPublicKey);
-
         // Keys when using [validation_token]
         auto const tokenSecretKey =
             // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
@@ -99,30 +91,17 @@ public:
             BEAST_EXPECT(!k.configInvalid());
         }
         {
-            // validation seed section -> empty manifest and valid seeds
-            Config c;
-            c.section(Sections::kValidationSeed).append(seed_);
-
-            ValidatorKeys k{c, journal};
-            if (BEAST_EXPECT(k.keys); k.keys.has_value())
+            // validation seed section -> invalid, whatever it holds
+            for (auto const& value : {seed_, std::string{"badseed"}})
             {
-                BEAST_EXPECT(k.keys->publicKey == seedPublicKey);
-                BEAST_EXPECT(test::equal(k.keys->secretKey, seedSecretKey));
+                Config c;
+                c.section(Sections::kValidationSeed).append(value);
+
+                ValidatorKeys const k{c, journal};
+                BEAST_EXPECT(k.configInvalid());
+                BEAST_EXPECT(!k.keys);
+                BEAST_EXPECT(k.manifest.empty());
             }
-            BEAST_EXPECT(k.manifestID == seedManifestID);
-            BEAST_EXPECT(k.manifest.empty());
-            BEAST_EXPECT(!k.configInvalid());
-        }
-
-        {
-            // validation seed bad seed -> invalid
-            Config c;
-            c.section(Sections::kValidationSeed).append("badseed");
-
-            ValidatorKeys const k{c, journal};
-            BEAST_EXPECT(k.configInvalid());
-            BEAST_EXPECT(!k.keys);
-            BEAST_EXPECT(k.manifest.empty());
         }
 
         {
@@ -151,7 +130,7 @@ public:
         }
 
         {
-            // Cannot specify both
+            // validation seed section -> invalid, even with a valid token
             Config c;
             c.section(Sections::kValidationSeed).append(seed_);
             c.section(Sections::kValidatorToken).append(tokenBlob_);
