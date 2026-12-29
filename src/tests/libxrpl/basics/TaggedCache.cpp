@@ -14,9 +14,12 @@
 #include <helpers/TestSink.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <future>
 #include <latch>
@@ -499,6 +502,16 @@ public:
         ++held;
     }
 
+    bool
+    try_lock()
+    {
+        if (!mutex_.try_lock())
+            return false;
+        ++locks;
+        ++held;
+        return true;
+    }
+
     void
     unlock()
     {
@@ -526,7 +539,7 @@ struct CountingMutexTaggedCacheTest : public TaggedCacheTestBase
         CountingRecursiveMutex>;
 
     // Buckets the sweep walks per lock hold.
-    static constexpr std::size_t kSweepChunkBuckets = 4096;
+    static constexpr std::size_t kSweepChunkBuckets = 1024;
 
     Cache cache{"counting", kTargetSize, kExpiration, clock, journal};
 
@@ -628,9 +641,9 @@ namespace {
 class PausingRecursiveMutex : public std::recursive_mutex
 {
 public:
-    // This thread's lock() calls so far.
+    // This thread's lock() calls and try_lock() calls that took the lock, so far.
     static inline thread_local int locks = 0;
-    // This thread's lock() call that pauses, counting from 1; 0 means none.
+    // This thread's counted call that pauses, counting from 1; 0 means none.
     static inline thread_local int pauseAt = 0;
     // Counted down by this thread's first lock() call, before it waits for the lock.
     static inline thread_local std::latch* entered = nullptr;
@@ -649,6 +662,20 @@ public:
             paused->count_down();
             resume->wait();
         }
+    }
+
+    bool
+    try_lock()
+    {
+        if (!std::recursive_mutex::try_lock())
+            return false;
+        ++locks;
+        if (locks == pauseAt)
+        {
+            paused->count_down();
+            resume->wait();
+        }
+        return true;
     }
 };
 
@@ -791,6 +818,191 @@ TEST_F(PausingMutexTaggedCacheTest, try_batch_waits_for_a_lock_held_outside_a_sc
     EXPECT_TRUE(ran);
     EXPECT_EQ(cache.size(), kEntries + 1);
     EXPECT_EQ(*cache.fetch(kNewKey), "new");
+}
+
+namespace {
+
+// A cache pointer whose isWeak() does about kSpin of CPU work on a thread that sets `spinning`.
+// The sweep asks each entry whether it is weak, so on that thread it works on the CPU for each
+// entry while it holds the lock.
+template <class T>
+struct SpinningCachePointer : SharedWeakCachePointer<T>
+{
+    using SharedWeakCachePointer<T>::SharedWeakCachePointer;
+    using SharedWeakCachePointer<T>::operator=;
+
+    static constexpr std::chrono::microseconds kSpin{1};
+    static inline thread_local bool spinning = false;
+
+    [[nodiscard]] bool
+    isWeak() const
+    {
+        if (spinning)
+        {
+            auto const until = std::chrono::steady_clock::now() + kSpin;
+            while (std::chrono::steady_clock::now() < until)
+            {
+            }
+        }
+        return SharedWeakCachePointer<T>::isWeak();
+    }
+};
+
+// A recursive mutex that, as glibc's mutex, gives no handoff: unlock() wakes one waiter, and
+// that waiter takes the lock only if no other thread took it before the waiter ran.
+class NoHandoffRecursiveMutex
+{
+public:
+    void
+    lock()
+    {
+        std::unique_lock guard(state_);
+        if (!take())
+        {
+            unlocked_.wait(guard, [this] { return owner_ == std::thread::id{}; });
+            take();
+        }
+    }
+
+    bool
+    try_lock()
+    {
+        std::scoped_lock const guard(state_);
+        return take();
+    }
+
+    void
+    unlock()
+    {
+        {
+            std::scoped_lock const guard(state_);
+            if (--depth_ != 0)
+                return;
+            owner_ = std::thread::id{};
+        }
+        unlocked_.notify_one();
+    }
+
+private:
+    // Takes the lock if this thread holds it or nobody does. The caller holds state_.
+    bool
+    take()
+    {
+        auto const self = std::this_thread::get_id();
+        if (owner_ != self && owner_ != std::thread::id{})
+            return false;
+        owner_ = self;
+        ++depth_;
+        return true;
+    }
+
+    std::mutex state_;
+    std::condition_variable unlocked_;
+    std::thread::id owner_;
+    int depth_ = 0;
+};
+
+}  // namespace
+
+struct BusyTaggedCacheTest : public TaggedCacheTestBase
+{
+    using Value = std::string;
+    using Cache = TaggedCache<
+        Key,
+        Value,
+        /*IsKeyCache*/ false,
+        SpinningCachePointer<Value>,
+        std::shared_ptr<Value>,
+        HardenedHash<>,
+        std::equal_to<>,
+        NoHandoffRecursiveMutex>;
+
+    static constexpr Key kEntries = 1'000'000;
+    static constexpr std::size_t kFetchers = 8;
+
+    Cache cache{"busy", kTargetSize, kExpiration, clock, journal};
+};
+
+// A busy node: a large cache, callers that fetch while the sweep runs, and a spinning thread on
+// each core. The callers fetch first for kControl with no sweep, then during one sweep.
+TEST_F(BusyTaggedCacheTest, fetches_keep_their_rate_during_a_sweep_on_busy_cores)
+{
+    using namespace std::chrono;
+    constexpr milliseconds kControl{1000};
+    constexpr milliseconds kLongestWait{250};
+    enum Phase : std::uint8_t { control, sweep, after, phases };
+
+    for (Key key = 0; key < kEntries; ++key)
+        ASSERT_FALSE(cache.insert(key, "fresh"));
+
+    std::atomic<bool> spin{true};
+    std::vector<std::jthread> spinners;
+    for (unsigned core = 0; core < std::max(1u, std::thread::hardware_concurrency()); ++core)
+    {
+        spinners.emplace_back([&spin] {
+            while (spin.load(std::memory_order_relaxed))
+            {
+            }
+        });
+    }
+
+    // Each fetcher asks for keys the cache does not hold, and counts its calls by phase.
+    std::atomic<Phase> phase{control};
+    std::latch started(kFetchers + 1);
+    std::vector<steady_clock::duration> longest(kFetchers);
+    std::vector<std::array<std::size_t, phases>> calls(kFetchers);
+    std::vector<std::jthread> fetchers;
+    for (std::size_t i = 0; i < kFetchers; ++i)
+    {
+        fetchers.emplace_back([&, i] {
+            started.arrive_and_wait();
+            for (Key key = kEntries + i;; key += kFetchers)
+            {
+                auto const during = phase.load();
+                if (during == after)
+                    break;
+                auto const start = steady_clock::now();
+                EXPECT_EQ(cache.fetch(key), nullptr);
+                if (during == sweep)
+                    longest[i] = std::max(longest[i], steady_clock::now() - start);
+                ++calls[i][during];
+            }
+        });
+    }
+
+    started.arrive_and_wait();
+    auto const controlStart = steady_clock::now();
+    std::this_thread::sleep_for(kControl);
+    SpinningCachePointer<Value>::spinning = true;
+    auto const sweepStart = steady_clock::now();
+    phase = sweep;
+    cache.sweep();
+    phase = after;
+    auto const sweepEnd = steady_clock::now();
+    SpinningCachePointer<Value>::spinning = false;
+    fetchers.clear();
+    spin = false;
+    spinners.clear();
+
+    // The sweep finished, and no entry was old enough to expire.
+    EXPECT_EQ(cache.getCacheSize(), kEntries);
+
+    auto const rate = [&](Phase p, steady_clock::duration took) {
+        std::size_t total = 0;
+        for (auto const& counts : calls)
+            total += counts[p];
+        return static_cast<double>(total) / duration<double>(took).count();
+    };
+    auto const controlRate = rate(control, sweepStart - controlStart);
+    auto const sweepRate = rate(sweep, sweepEnd - sweepStart);
+    auto const waited = duration_cast<milliseconds>(*std::ranges::max_element(longest));
+    auto const swept = duration_cast<milliseconds>(sweepEnd - sweepStart);
+
+    ASSERT_GT(swept, kControl / 2);
+    EXPECT_GE(sweepRate, controlRate / 2)
+        << "fetches per second: " << sweepRate << " during the sweep, " << controlRate
+        << " without; sweep took " << swept.count() << " ms";
+    EXPECT_LT(waited, kLongestWait) << "sweep took " << swept.count() << " ms";
 }
 
 }  // namespace xrpl

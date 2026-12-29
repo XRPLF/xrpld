@@ -260,7 +260,9 @@ TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash,
         }
     }
 
+    auto const sweepStart = std::chrono::steady_clock::now();
     std::chrono::steady_clock::duration lockHeld{};
+    std::chrono::steady_clock::duration yielded{};
     std::size_t chunks = 0;
     std::vector<key_type> expired;
 
@@ -270,6 +272,8 @@ TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash,
         std::size_t bucketCount = 0;
         do
         {
+            yielded += mutex_.yieldToWaiters(kSweepYieldCap);
+
             // Declared before the lock so the swept pointers are released after it.
             SweptPointersVector swept;
             std::scoped_lock const lock(mutex_);
@@ -289,10 +293,14 @@ TaggedCache<Key, T, IsKeyCache, SharedWeakUnionPointer, SharedPointerType, Hash,
         } while (bucket < bucketCount);
     }
 
-    JLOG(journal_.debug())
-        << name_ << " TaggedCache sweep lock duration "
-        << std::chrono::duration_cast<std::chrono::milliseconds>(lockHeld).count() << "ms over "
-        << chunks << " chunks";
+    using std::chrono::duration_cast;
+    using std::chrono::milliseconds;
+    auto const took = std::chrono::steady_clock::now() - sweepStart;
+    JLOG(journal_.debug()) << name_ << " TaggedCache sweep took "
+                           << duration_cast<milliseconds>(took).count() << "ms, held the lock "
+                           << duration_cast<milliseconds>(lockHeld).count() << "ms over " << chunks
+                           << " chunks, yielded " << duration_cast<milliseconds>(yielded).count()
+                           << "ms to waiting callers";
 }
 
 template <

@@ -3,6 +3,7 @@
 #include <xrpl/basics/SharedWeakCachePointer.h>
 #include <xrpl/basics/SharedWeakCachePointer.ipp>  // IWYU pragma: keep
 #include <xrpl/basics/UnorderedContainers.h>
+#include <xrpl/basics/WaitCountingMutex.h>
 #include <xrpl/basics/hardened_hash.h>
 #include <xrpl/beast/clock/abstract_clock.h>
 #include <xrpl/beast/insight/Collector.h>
@@ -66,7 +67,7 @@ template <
 class TaggedCache
 {
 public:
-    using MutexType = Mutex;
+    using MutexType = WaitCountingMutex<Mutex>;
     using key_type = Key;
     using mapped_type = T;
     using ClockType = beast::AbstractClock<std::chrono::steady_clock>;
@@ -440,8 +441,12 @@ private:
 
     using CacheType = HardenedPartitionedHashMap<key_type, Entry, Hash, KeyEqual>;
 
+    // Before each chunk, sweep() yields while a caller waits in mutex_.lock(). It stops yielding
+    // once this long has passed; the last yield can end later.
+    static constexpr std::chrono::milliseconds kSweepYieldCap{1};
+
     // Most buckets of one partition that sweep() walks per hold of mutex_.
-    static constexpr std::size_t kSweepChunkBuckets = 4096;
+    static constexpr std::size_t kSweepChunkBuckets = 1024;
 
     // Sweeps buckets [first, last) into `expired`; returns the strong entries dropped or made weak.
     int
