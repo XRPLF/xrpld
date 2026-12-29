@@ -72,10 +72,10 @@ public:
     /**
      * Constructor
      *
-     * @param myId the ManifestID of the local node
+     * @param myId the ManifestID of the local node, if it is a validator
      * @param j log
      */
-    NegativeUNLVote(ManifestID const& myId, beast::Journal j);
+    NegativeUNLVote(std::optional<ManifestID> const& myId, beast::Journal j);
     ~NegativeUNLVote() = default;
 
     /**
@@ -108,7 +108,7 @@ public:
     newValidators(LedgerIndex seq, HashSet<ManifestID> const& nowTrusted);
 
 private:
-    ManifestID const myId_;
+    std::optional<ManifestID> const myId_;
     beast::Journal j_;
     mutable std::mutex mutex_;
     HashMap<ManifestID, LedgerIndex> newValidators_;

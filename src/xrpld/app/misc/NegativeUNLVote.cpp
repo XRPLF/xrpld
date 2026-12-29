@@ -32,7 +32,8 @@
 
 namespace xrpl {
 
-NegativeUNLVote::NegativeUNLVote(ManifestID const& myId, beast::Journal j) : myId_(myId), j_(j)
+NegativeUNLVote::NegativeUNLVote(std::optional<ManifestID> const& myId, beast::Journal j)
+    : myId_(myId), j_(j)
 {
 }
 
@@ -239,7 +240,9 @@ NegativeUNLVote::buildScoreTable(
     // Return false if the validation message history or local node's
     // participation in the history is not good.
     auto const myValidationCount = [&] -> std::uint32_t {
-        if (auto const it = scoreTable.find(myId_); it != scoreTable.end())
+        if (!myId_)
+            return 0;
+        if (auto const it = scoreTable.find(*myId_); it != scoreTable.end())
             return it->second;
         return 0;
     }();
@@ -281,8 +284,8 @@ NegativeUNLVote::findAllCandidates(
                 ++negativeListed;
         }
         bool const result = negativeListed < maxNegativeListed;
-        JLOG(j_.trace()) << "N-UNL: nodeId " << myId_ << " lowWaterMark "
-                         << kNegativeUnlLowWaterMark << " highWaterMark "
+        JLOG(j_.trace()) << "N-UNL: nodeId " << (myId_ ? to_string(*myId_) : "none")
+                         << " lowWaterMark " << kNegativeUnlLowWaterMark << " highWaterMark "
                          << kNegativeUnlHighWaterMark << " canAdd " << result << " negativeListed "
                          << negativeListed << " maxNegativeListed " << maxNegativeListed;
         return result;

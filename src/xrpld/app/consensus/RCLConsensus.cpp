@@ -27,7 +27,6 @@
 #include <xrpl/basics/contract.h>
 #include <xrpl/basics/random.h>
 #include <xrpl/beast/utility/Journal.h>
-#include <xrpl/beast/utility/Zero.h>
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/consensus/CensorshipDetector.h>
 #include <xrpl/consensus/Consensus.h>
@@ -94,7 +93,7 @@ RCLConsensus::RCLConsensus(
     LocalTxs& localTxs,
     InboundTransactions& inboundTransactions,
     Consensus<Adaptor>::ClockType const& clock,
-    ValidatorKeys const& validatorKeys,
+    std::optional<ValidatorKeys> const& validatorKeys,
     beast::Journal journal)
     : adaptor_(
           app,
@@ -115,7 +114,7 @@ RCLConsensus::Adaptor::Adaptor(
     LedgerMaster& ledgerMaster,
     LocalTxs& localTxs,
     InboundTransactions& inboundTransactions,
-    ValidatorKeys const& validatorKeys,
+    std::optional<ValidatorKeys> const& validatorKeys,
     beast::Journal journal)
     : app_(app)
     , feeVote_(std::move(feeVote))
@@ -125,23 +124,22 @@ RCLConsensus::Adaptor::Adaptor(
     , j_(journal)
     , validatorKeys_(validatorKeys)
     , valCookie_(1 + randInt(cryptoPrng(), std::numeric_limits<std::uint64_t>::max() - 1))
-    , nUnlVote_(validatorKeys_.manifestID, j_)
+    , nUnlVote_(
+          validatorKeys_ ? std::optional<ManifestID>{validatorKeys_->manifestID()} : std::nullopt,
+          j_)
 {
     XRPL_ASSERT(valCookie_, "xrpl::RCLConsensus::Adaptor::Adaptor : nonzero cookie");
 
     JLOG(j_.info()) << "Consensus engine started (cookie: " + std::to_string(valCookie_) + ")";
 
-    if (validatorKeys_.manifestID != beast::kZero && validatorKeys_.keys)
+    if (validatorKeys_)
     {
         JLOG(j_.info()) << "Validator identity: "
-                        << toBase58(TokenType::NodePublic, validatorKeys_.keys->masterPublicKey);
+                        << toBase58(TokenType::NodePublic, validatorKeys_->masterKey());
 
-        if (validatorKeys_.keys->masterPublicKey != validatorKeys_.keys->publicKey)
-        {
-            JLOG(j_.debug()) << "Validator ephemeral signing key: "
-                             << toBase58(TokenType::NodePublic, validatorKeys_.keys->publicKey)
-                             << " (seq: " << std::to_string(validatorKeys_.sequence) << ")";
-        }
+        JLOG(j_.debug()) << "Validator ephemeral signing key: "
+                         << toBase58(TokenType::NodePublic, validatorKeys_->signingKey())
+                         << " (seq: " << std::to_string(validatorKeys_->manifest().sequence) << ")";
     }
 }
 
@@ -236,18 +234,18 @@ RCLConsensus::Adaptor::propose(RCLCxPeerPos::Proposal const& proposal)
     prop.set_proposeseq(proposal.proposeSeq());
     prop.set_closetime(proposal.closeTime().time_since_epoch().count());
 
-    if (!validatorKeys_.keys)
+    if (!validatorKeys_)
     {
         JLOG(j_.warn()) << "RCLConsensus::Adaptor::propose: ValidatorKeys "
                            "not set: \n";
         return;
     }
 
-    auto const& keys = *validatorKeys_.keys;
+    auto const& signingKey = validatorKeys_->signingKey();
 
-    prop.set_nodepubkey(keys.publicKey.data(), keys.publicKey.size());
+    prop.set_nodepubkey(signingKey.data(), signingKey.size());
 
-    auto sig = signDigest(keys.publicKey, keys.secretKey, proposal.signingHash());
+    auto sig = signDigest(signingKey, validatorKeys_->secretKey(), proposal.signingHash());
 
     prop.set_signature(sig.data(), sig.size());
 
@@ -256,7 +254,7 @@ RCLConsensus::Adaptor::propose(RCLCxPeerPos::Proposal const& proposal)
         proposal.prevLedger(),
         proposal.proposeSeq(),
         proposal.closeTime(),
-        keys.publicKey,
+        signingKey,
         sig);
 
     app_.getHashRouter().addSuppression(suppression);
@@ -415,7 +413,9 @@ RCLConsensus::Adaptor::onClose(
             setHash,
             closeTime,
             app_.getTimeKeeper().closeTime(),
-            validatorKeys_.manifestID}};
+            // A server that is not a validator still takes a position, which
+            // it never shares, so the position carries no identity.
+            validatorKeys_ ? validatorKeys_->manifestID() : ManifestID{}}};
 }
 
 void
@@ -836,20 +836,18 @@ RCLConsensus::Adaptor::validate(RCLCxLedger const& ledger, RCLTxSet const& txns,
         validationTime = lastValidationTime_ + 1s;
     lastValidationTime_ = validationTime;
 
-    if (!validatorKeys_.keys)
+    if (!validatorKeys_)
     {
         JLOG(j_.warn()) << "RCLConsensus::Adaptor::validate: ValidatorKeys "
                            "not set\n";
         return;
     }
 
-    auto const& keys = *validatorKeys_.keys;
-
     auto const v = std::make_shared<STValidation>(
         lastValidationTime_,
-        keys.publicKey,
-        keys.secretKey,
-        validatorKeys_.manifestID,
+        validatorKeys_->signingKey(),
+        validatorKeys_->secretKey(),
+        validatorKeys_->manifestID(),
         [&](STValidation& v) {
             v.setFieldH256(sfLedgerHash, ledger.id());
             v.setFieldH256(sfConsensusHash, txns.id());
@@ -991,8 +989,34 @@ RCLConsensus::simulate(
 }
 
 bool
+RCLConsensus::Adaptor::isOwnProposal(RCLCxPeerPos const& peerPos) const noexcept
+{
+    if (!validatorKeys_)
+        return false;
+
+    return peerPos.proposal().participantID() == validatorKeys_->manifestID();
+}
+
+bool
 RCLConsensus::peerProposal(NetClock::TimePoint const& now, RCLCxPeerPos const& newProposal)
 {
+    if (adaptor_.isOwnProposal(newProposal))
+    {
+        // Could indicate a operator misconfiguration where two nodes are configured
+        // with the same validator manifest configured, so this isn't fatal; it does
+        // not necessarily indicate peer misbehavior. We log this and avoid relaying
+        // the proposal. The byzantine behavior detector in handleNewValidation will
+        // notify other peers.
+        //
+        // Another, innocuous explanation is unusual message routing and delays,
+        // causing this node to receive its own messages back.
+        JLOG(j_.error()) << "Received a proposal signed by OUR KEY from a peer. This may "
+                            "indicate a misconfiguration where another node has the same "
+                            "validator key, but it may also be caused by unusual message "
+                            "routing and/or delays.";
+        return false;
+    }
+
     std::scoped_lock const _{mutex_};
     return consensus_.peerProposal(now, newProposal);
 }
@@ -1004,7 +1028,7 @@ RCLConsensus::Adaptor::preStartRound(
 {
     // We have a key, we do not want out of sync validations after a restart
     // and are not amendment blocked.
-    validating_ = validatorKeys_.keys && prevLgr.seq() >= app_.getMaxDisallowedLedger() &&
+    validating_ = validatorKeys_ && prevLgr.seq() >= app_.getMaxDisallowedLedger() &&
         !app_.getOPs().isBlocked();
 
     // If we are not running in standalone mode and there's a configured UNL,
@@ -1026,17 +1050,17 @@ RCLConsensus::Adaptor::preStartRound(
     // They will not be valid. Peers that have processed the manifest will not
     // trust this node's validations until the node's configuration is updated to
     // use the new manifest.
-    if (validating_ && validatorKeys_.keys)
+    if (validating_ && validatorKeys_)
     {
-        auto const& keys = *validatorKeys_.keys;
+        auto const& masterKey = validatorKeys_->masterKey();
         auto const& manifests = app_.getValidatorManifests();
-        if (manifests.revoked(keys.masterPublicKey) ||
-            manifests.getSigningKey(keys.masterPublicKey) != keys.publicKey)
+        if (manifests.revoked(masterKey) ||
+            manifests.getSigningKey(masterKey) != validatorKeys_->signingKey())
         {
             JLOG(j_.error()) << "Voluntarily bowing out of consensus process "
                                 "because this node's validator signing key is not the "
                                 "current signing key for master key "
-                             << toBase58(TokenType::NodePublic, keys.masterPublicKey)
+                             << toBase58(TokenType::NodePublic, masterKey)
                              << "; restart with a current [validator_token].";
             validating_ = false;
         }
@@ -1096,7 +1120,7 @@ RCLConsensus::Adaptor::getLaggards(
 bool
 RCLConsensus::Adaptor::validator() const
 {
-    return validatorKeys_.keys.has_value();
+    return validatorKeys_.has_value();
 }
 
 void

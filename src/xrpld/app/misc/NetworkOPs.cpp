@@ -318,7 +318,7 @@ public:
         bool startValid,
         JobQueue& jobQueue,
         LedgerMaster& ledgerMaster,
-        ValidatorKeys const& validatorKeys,
+        std::optional<ValidatorKeys> const& validatorKeys,
         boost::asio::io_context& ioCtx,
         beast::Journal journal,
         beast::insight::Collector::Ptr const& collector)
@@ -340,11 +340,6 @@ public:
               beast::getAbstractClock<std::chrono::steady_clock>(),
               validatorKeys,
               registry_.get().getJournal("LedgerConsensus"))
-        , validatorPK_(
-              validatorKeys.keys ? validatorKeys.keys->publicKey : decltype(validatorPK_){})
-        , validatorMasterPK_(
-              validatorKeys.keys ? validatorKeys.keys->masterPublicKey
-                                 : decltype(validatorMasterPK_){})
         , ledgerMaster_(ledgerMaster)
         , jobQueue_(jobQueue)
         , standalone_(standalone)
@@ -1053,9 +1048,6 @@ private:
     boost::asio::steady_timer accountHistoryTxTimer_;
 
     RCLConsensus consensus_;
-
-    std::optional<PublicKey> const validatorPK_;
-    std::optional<PublicKey> const validatorMasterPK_;
 
     ConsensusPhase lastConsensusPhase_{ConsensusPhase::Open};
 
@@ -2485,25 +2477,6 @@ NetworkOPsImp::beginConsensus(
 bool
 NetworkOPsImp::processTrustedProposal(RCLCxPeerPos peerPos)
 {
-    auto const& peerKey = peerPos.publicKey();
-    if (validatorPK_ == peerKey || validatorMasterPK_ == peerKey)
-    {
-        // Could indicate a operator misconfiguration where two nodes are
-        // running with the same validator key configured, so this isn't fatal,
-        // and it doesn't necessarily indicate peer misbehavior. But since this
-        // is a trusted message, it could be a very big deal. Either way, we
-        // don't want to relay the proposal. Note that the byzantine behavior
-        // detection in handleNewValidation will notify other peers.
-        //
-        // Another, innocuous explanation is unusual message routing and delays,
-        // causing this node to receive its own messages back.
-        JLOG(journal_.error()) << "Received a proposal signed by MY KEY from a peer. This may "
-                                  "indicate a misconfiguration where another node has the same "
-                                  "validator key, or may be caused by unusual message routing and "
-                                  "delays.";
-        return false;
-    }
-
     return consensus_.peerProposal(registry_.get().getTimeKeeper().closeTime(), peerPos);
 }
 
@@ -5730,7 +5703,7 @@ makeNetworkOPs(
     bool startValid,
     JobQueue& jobQueue,
     LedgerMaster& ledgerMaster,
-    ValidatorKeys const& validatorKeys,
+    std::optional<ValidatorKeys> const& validatorKeys,
     boost::asio::io_context& ioCtx,
     beast::Journal journal,
     beast::insight::Collector::Ptr const& collector)

@@ -62,8 +62,8 @@ class RCLConsensus
         InboundTransactions& inboundTransactions_;
         beast::Journal const j_;
 
-        // If the server is validating, the necessary keying information:
-        ValidatorKeys const& validatorKeys_;
+        // The keys to validate with, if the server is configured as a validator:
+        std::optional<ValidatorKeys> const& validatorKeys_;
 
         // A randomly selected non-zero value used to tag our validations
         std::uint64_t const valCookie_;
@@ -99,7 +99,7 @@ class RCLConsensus
             LedgerMaster& ledgerMaster,
             LocalTxs& localTxs,
             InboundTransactions& inboundTransactions,
-            ValidatorKeys const& validatorKeys,
+            std::optional<ValidatorKeys> const& validatorKeys,
             beast::Journal journal);
 
         bool
@@ -160,6 +160,16 @@ class RCLConsensus
          */
         bool
         validator() const;
+
+        /**
+         * Whether a peer's proposal carries the identity of this validator.
+         *
+         * @param peerPos the proposal a peer sent
+         * @return whether this node is a validator and the proposal's
+         *         signer has this validator's identity
+         */
+        bool
+        isOwnProposal(RCLCxPeerPos const& peerPos) const noexcept;
 
         /**
          * Update operating mode based on current peer positions.
@@ -439,7 +449,7 @@ public:
         LocalTxs& localTxs,
         InboundTransactions& inboundTransactions,
         Consensus<Adaptor>::ClockType const& clock,
-        ValidatorKeys const& validatorKeys,
+        std::optional<ValidatorKeys> const& validatorKeys,
         beast::Journal journal);
 
     RCLConsensus(RCLConsensus const&) = delete;

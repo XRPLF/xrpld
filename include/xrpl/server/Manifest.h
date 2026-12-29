@@ -843,8 +843,8 @@ public:
      *
      * @param dbTable Database table
      *
-     * @param configManifest Base64 encoded manifest for local node's
-     *     validator keys
+     * @param configManifest Manifest for local node's validator keys, or
+     *     nullptr if the node is not configured as a validator
      *
      * @param configRevocation Base64 encoded validator key revocation
      *     from the config
@@ -857,7 +857,7 @@ public:
     load(
         DatabaseCon& dbCon,
         std::string const& dbTable,
-        std::string const& configManifest,
+        Manifest const* configManifest,
         std::vector<std::string> const& configRevocation);
 
     /**

@@ -1,4 +1,3 @@
-#include <test/jtx/Env.h>
 #include <test/jtx/envconfig.h>
 #include <test/unit_test/utils.h>
 
@@ -6,27 +5,34 @@
 #include <xrpld/core/Config.h>
 
 #include <xrpl/basics/base64.h>
+#include <xrpl/basics/strHex.h>
 #include <xrpl/beast/unit_test/suite.h>
-#include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
+#include <xrpl/json/json_value.h>
+#include <xrpl/json/to_string.h>
+#include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PublicKey.h>
+#include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/SecretKey.h>
-#include <xrpl/protocol/UintTypes.h>
+#include <xrpl/protocol/Serializer.h>
+#include <xrpl/protocol/Sign.h>
 #include <xrpl/protocol/tokens.h>
 #include <xrpl/server/Manifest.h>
 
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace xrpl::test {
 
 class ValidatorKeys_test : public beast::unit_test::Suite
 {
-    // Used with [validation_seed], which is no longer supported
-    std::string const seed_ = "shUwVw52ofnCUX5m7kPTKzJdr4HEH";
-
     // Used with [validation_token]
     std::string const tokenSecretStr_ = "paQmjZ37pKKPMrgadBLsuf9ab7Y7EUNzh27LQrZqoexpAs31nJi";
 
@@ -60,15 +66,36 @@ class ValidatorKeys_test : public beast::unit_test::Suite
         "MzQTUzMzI3NzBDMkUwMTA4MDI0NTZFOEM2QkI0NEQ0N0FFREQ0NzJGMDQ2RkYifQ==\n",
     };
 
+    // The value of a [validator_token] section that holds the given manifest
+    // and secret key.
+    static std::string
+    makeToken(std::string const& manifest, SecretKey const& secretKey)
+    {
+        json::Value token{json::ValueType::Object};
+        token["manifest"] = base64Encode(manifest);
+        token["validation_secret_key"] = strHex(secretKey);
+        return base64Encode(to_string(token));
+    }
+
+    // Expect loading the validator keys to fail for the given reason.
+    void
+    expectInvalid(Config const& config, std::string_view reason)
+    {
+        try
+        {
+            (void)loadValidatorKeys(config);
+            fail(std::string{"loaded a token where "} + std::string{reason});
+        }
+        catch (std::runtime_error const& e)
+        {
+            BEAST_EXPECT(std::string_view{e.what()}.contains(reason));
+        }
+    }
+
 public:
     void
     run() override
     {
-        // We're only using Env for its Journal.  That Journal gives better
-        // coverage in unit tests.
-        test::jtx::Env env{*this, test::jtx::envconfig(), nullptr, beast::Severity::Disabled};
-        beast::Journal const journal{env.app().getJournal("ValidatorKeys_test")};
-
         // Keys when using [validation_token]
         auto const tokenSecretKey =
             // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
@@ -77,79 +104,128 @@ public:
         auto const tokenPublicKey = derivePublicKey(KeyType::Secp256k1, tokenSecretKey);
 
         auto const m = deserializeManifest(base64Decode(tokenManifest_));
-        BEAST_EXPECT(m);
-
-        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-        ManifestID const tokenManifestID = calcManifestID(m->masterKey);
+        if (BEAST_EXPECT(m); !m.has_value())
+            return;
 
         {
-            // No config -> no key but valid
+            // No config -> not a validator
             Config const c;
-            ValidatorKeys const k{c, journal};
-            BEAST_EXPECT(!k.keys);
-            BEAST_EXPECT(k.manifest.empty());
-            BEAST_EXPECT(!k.configInvalid());
-        }
-        {
-            // validation seed section -> invalid, whatever it holds
-            for (auto const& value : {seed_, std::string{"badseed"}})
-            {
-                Config c;
-                c.section(Sections::kValidationSeed).append(value);
-
-                ValidatorKeys const k{c, journal};
-                BEAST_EXPECT(k.configInvalid());
-                BEAST_EXPECT(!k.keys);
-                BEAST_EXPECT(k.manifest.empty());
-            }
+            BEAST_EXPECT(!loadValidatorKeys(c));
         }
 
         {
             // validator token
             Config c;
             c.section(Sections::kValidatorToken).append(tokenBlob_);
-            ValidatorKeys k{c, journal};
+            auto const k = loadValidatorKeys(c);
 
-            if (BEAST_EXPECT(k.keys); k.keys.has_value())
+            if (BEAST_EXPECT(k); k.has_value())
             {
-                BEAST_EXPECT(k.keys->publicKey == tokenPublicKey);
-                BEAST_EXPECT(test::equal(k.keys->secretKey, tokenSecretKey));
+                BEAST_EXPECT(k->masterKey() == m->masterKey);
+                BEAST_EXPECT(k->signingKey() == tokenPublicKey);
+                BEAST_EXPECT(test::equal(k->secretKey(), tokenSecretKey));
+                BEAST_EXPECT(k->manifestID() == calcManifestID(m->masterKey));
+                BEAST_EXPECT(k->manifest().serialized == m->serialized);
+                BEAST_EXPECT(k->manifest().sequence == m->sequence);
             }
-            BEAST_EXPECT(k.manifestID == tokenManifestID);
-            BEAST_EXPECT(k.manifest == tokenManifest_);
-            BEAST_EXPECT(!k.configInvalid());
         }
+
         {
             // invalid validator token
             Config c;
             c.section(Sections::kValidatorToken).append("badtoken");
-            ValidatorKeys const k{c, journal};
-            BEAST_EXPECT(k.configInvalid());
-            BEAST_EXPECT(!k.keys);
-            BEAST_EXPECT(k.manifest.empty());
-        }
-
-        {
-            // validation seed section -> invalid, even with a valid token
-            Config c;
-            c.section(Sections::kValidationSeed).append(seed_);
-            c.section(Sections::kValidatorToken).append(tokenBlob_);
-            ValidatorKeys const k{c, journal};
-
-            BEAST_EXPECT(k.configInvalid());
-            BEAST_EXPECT(!k.keys);
-            BEAST_EXPECT(k.manifest.empty());
+            expectInvalid(c, "the token is malformed");
         }
 
         {
             // Token manifest and private key must match
             Config c;
             c.section(Sections::kValidatorToken).append(invalidTokenBlob_);
-            ValidatorKeys const k{c, journal};
+            expectInvalid(c, "the secret key does not match");
+        }
 
-            BEAST_EXPECT(k.configInvalid());
-            BEAST_EXPECT(!k.keys);
-            BEAST_EXPECT(k.manifest.empty());
+        auto const credentials = test::jtx::validatorCredentials();
+        auto const manifest = base64Decode(credentials.manifest);
+
+        {
+            // The token the test harness builds is valid
+            Config c;
+            c.section(Sections::kValidatorToken).append(credentials.token);
+            auto const k = loadValidatorKeys(c);
+
+            if (BEAST_EXPECT(k); k.has_value())
+            {
+                BEAST_EXPECT(k->masterKey() == credentials.masterPublic);
+                BEAST_EXPECT(k->signingKey() == credentials.signingPublic);
+                BEAST_EXPECT(k->manifestID() == calcManifestID(credentials.masterPublic));
+            }
+        }
+
+        {
+            // The manifest must be well formed
+            Config c;
+            c.section(Sections::kValidatorToken)
+                .append(makeToken("not a manifest", credentials.signingSecret));
+            expectInvalid(c, "the manifest is malformed");
+        }
+
+        {
+            // The manifest must be signed properly. The master signature is the
+            // last field of a serialized manifest, so this corrupts it.
+            auto corrupted = manifest;
+            corrupted.back() ^= 0x01;
+
+            Config c;
+            c.section(Sections::kValidatorToken)
+                .append(makeToken(corrupted, credentials.signingSecret));
+            expectInvalid(c, "the manifest is not signed properly");
+        }
+
+        {
+            // The manifest must not be a revocation
+            STObject st(sfGeneric);
+            st[sfSequence] = std::numeric_limits<std::uint32_t>::max();
+            st[sfPublicKey] = credentials.masterPublic;
+            sign(
+                st,
+                HashPrefix::Manifest,
+                KeyType::Secp256k1,
+                credentials.masterSecret,
+                sfMasterSignature);
+            Serializer s;
+            st.add(s);
+
+            Config c;
+            c.section(Sections::kValidatorToken)
+                .append(makeToken(
+                    std::string(static_cast<char const*>(s.data()), s.size()),
+                    credentials.signingSecret));
+            expectInvalid(c, "the manifest revokes the validator's keys");
+        }
+
+        {
+            // The signing key must be a secp256k1 key
+            auto const signing = randomKeyPair(KeyType::Ed25519);
+
+            STObject st(sfGeneric);
+            st[sfSequence] = 1;
+            st[sfPublicKey] = credentials.masterPublic;
+            st[sfSigningPubKey] = signing.first;
+            sign(st, HashPrefix::Manifest, KeyType::Ed25519, signing.second);
+            sign(
+                st,
+                HashPrefix::Manifest,
+                KeyType::Secp256k1,
+                credentials.masterSecret,
+                sfMasterSignature);
+            Serializer s;
+            st.add(s);
+
+            Config c;
+            c.section(Sections::kValidatorToken)
+                .append(makeToken(
+                    std::string(static_cast<char const*>(s.data()), s.size()), signing.second));
+            expectInvalid(c, "the signing key is not a secp256k1 key");
         }
     }
 };
