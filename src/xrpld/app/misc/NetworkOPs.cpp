@@ -4,6 +4,7 @@
 #include <xrpld/app/consensus/RCLCxPeerPos.h>
 #include <xrpld/app/consensus/RCLValidations.h>
 #include <xrpld/app/ledger/AcceptedLedger.h>
+#include <xrpld/app/ledger/HeldTransactions.h>
 #include <xrpld/app/ledger/InboundLedger.h>
 #include <xrpld/app/ledger/InboundLedgers.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
@@ -57,6 +58,7 @@
 #include <xrpl/consensus/ConsensusCheckThrottle.h>
 #include <xrpl/consensus/ConsensusParms.h>
 #include <xrpl/consensus/ConsensusTypes.h>
+#include <xrpl/consensus/Validations.h>
 #include <xrpl/core/ClosureCounter.h>
 #include <xrpl/core/HashRouter.h>
 #include <xrpl/core/Job.h>
@@ -154,6 +156,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -453,10 +456,65 @@ private:
     bool
     preProcessTransaction(std::shared_ptr<Transaction>& transaction);
 
+    /**
+     * Holds a transaction for the next open ledger, if its signer may sign for its account in
+     * @p openLedger and its account has room.
+     *
+     * @return Whether the transaction was held.
+     */
+    bool
+    holdTransaction(TransactionStatus const& e, ReadView const& openLedger);
+
     void
     doTransactionSyncBatch(
         std::unique_lock<std::mutex>& lock,
         std::function<bool(std::unique_lock<std::mutex> const&)> retryCallback);
+
+    /**
+     * What postProcess() adds up over one batch: the parts of the Perf txbatch line and the
+     * transactions to relay.
+     */
+    struct PostTotals
+    {
+        std::chrono::steady_clock::duration pubTime{};
+        std::chrono::steady_clock::duration batchLockTime{};
+        std::chrono::steady_clock::duration relayTime{};
+        std::chrono::steady_clock::duration stateTime{};
+        LedgerMaster::PopTimes popTimes;
+        std::vector<TxRelay> relays;
+    };
+
+    /**
+     * Does the work of apply(), which handles any exception thrown here.
+     */
+    void
+    applyTransactions(
+        std::unique_lock<std::mutex>& batchLock,
+        std::vector<TransactionStatus>& transactions,
+        std::vector<TransactionStatus>& submitHeld,
+        bool& resultsSet);
+
+    /**
+     * Records the result of an applied transaction, then holds it and queues its relay.
+     *
+     * @param appliedSeq Sequence of the open view the batch applied to.
+     * @param totals Receives the step times and the relay of this transaction.
+     */
+    void
+    postProcess(
+        TransactionStatus const& txStatus,
+        std::unique_lock<std::mutex>& batchLock,
+        std::vector<TransactionStatus>& submitHeld,
+        std::optional<LedgerIndex> const& validatedLedgerIndex,
+        std::shared_ptr<OpenView const> const& newOL,
+        LedgerIndex appliedSeq,
+        PostTotals& totals);
+
+    /**
+     * Gives a transaction its result after an exception.
+     */
+    static void
+    recover(TransactionStatus const& txStatus, bool resultsSet);
 
     /**
      * Schedule the batch job unless one is scheduled or running. Caller holds mutex_.
@@ -516,6 +574,17 @@ public:
     bool
     processTrustedProposal(RCLCxPeerPos proposal) override;
 
+    /**
+     * Handles a validation that a peer sent.
+     *
+     * Adds it to this node's validations and publishes it to subscribers.
+     *
+     * @param val The validation. The caller must have checked its signature.
+     * @param source The peer it came from, for logging
+     *
+     * @return true when the caller should relay the validation to peers, as
+     *         shouldRelayValidation decides
+     */
     bool
     recvValidation(std::shared_ptr<STValidation> const& val, std::string const& source) override;
 
@@ -626,21 +695,24 @@ public:
     // InfoSub::Source.
     //
     void
-    subAccount(InfoSub::Ref ispListener, HashSet<AccountID> const& vnaAccountIDs, bool rt) override;
+    subAccount(InfoSub::Ref ispListener, HardenedHashSet<AccountID> const& vnaAccountIDs, bool rt)
+        override;
     void
-    unsubAccount(InfoSub::Ref ispListener, HashSet<AccountID> const& vnaAccountIDs, bool rt)
+    unsubAccount(InfoSub::Ref ispListener, HardenedHashSet<AccountID> const& vnaAccountIDs, bool rt)
         override;
 
     // Just remove the subscription from the tracking
     // not from the InfoSub. Needed for InfoSub destruction
     void
-    unsubAccountInternal(std::uint64_t seq, HashSet<AccountID> const& vnaAccountIDs, bool rt)
-        override;
+    unsubAccountInternal(
+        std::uint64_t seq,
+        HardenedHashSet<AccountID> const& vnaAccountIDs,
+        bool rt) override;
 
     void
-    subMPT(InfoSub::Ref ispListener, HashSet<MPTID> const& mptIDs) override;
+    subMPT(InfoSub::Ref ispListener, HardenedHashSet<MPTID> const& mptIDs) override;
     void
-    unsubMPT(InfoSub::Ref ispListener, HashSet<MPTID> const& mptIDs) override;
+    unsubMPT(InfoSub::Ref ispListener, HardenedHashSet<MPTID> const& mptIDs) override;
     void
     unsubMPTInternal(std::uint64_t seq, MPTID const& mptID) override;
 
@@ -657,9 +729,9 @@ public:
     void
     scheduleAccountCleanup(
         std::uint64_t seq,
-        HashSet<AccountID> rtAccounts,
-        HashSet<AccountID> normalAccounts,
-        HashSet<AccountID> historyAccounts) override;
+        HardenedHashSet<AccountID> rtAccounts,
+        HardenedHashSet<AccountID> normalAccounts,
+        HardenedHashSet<AccountID> historyAccounts) override;
 
     bool
     subLedger(InfoSub::Ref ispListener, json::Value& jvResult) override;
@@ -795,6 +867,31 @@ public:
     stateAccounting(json::Value& obj) override;
 
 private:
+    /**
+     * Decides whether to relay a validation that recvValidation has handled.
+     *
+     * A trusted validation is always relayed. Under `[relay_validations]`
+     * "all", an untrusted one is relayed when the outcome is `Current`, when
+     * it is `Conflicting` or `Multiple` and its signer is listed, or when its
+     * signer is not listed, so it was not added. Any other validation gets
+     * false.
+     *
+     * `PeerImp::checkValidation`, which calls recvValidation, relays a
+     * validation from a cluster peer regardless of this result, even when
+     * handling it threw.
+     *
+     * @param val The validation, with its trust status as handleNewValidation
+     *        left it
+     * @param handled false if handling the validation threw
+     * @param outcome What adding it to this node's validations returned, or
+     *        unset if its signer is neither trusted nor listed
+     *
+     * @return true to relay the validation to peers
+     */
+    [[nodiscard]] bool
+    shouldRelayValidation(STValidation const& val, bool handled, std::optional<ValStatus> outcome)
+        const;
+
     void
     setTimer(
         boost::asio::steady_timer& timer,
@@ -907,9 +1004,9 @@ private:
 
 private:
     using SubMapType = HashMap<std::uint64_t, InfoSub::Wptr>;
-    using SubInfoMapType = HashMap<AccountID, SubMapType>;
+    using SubInfoMapType = HardenedHashMap<AccountID, SubMapType>;
     using SubRpcMapType = HashMap<std::string, InfoSub::pointer>;
-    using SubMPTInfoMapType = HashMap<MPTID, SubMapType>;
+    using SubMPTInfoMapType = HardenedHashMap<MPTID, SubMapType>;
 
     /*
      * With a validated ledger to separate history and future, the node
@@ -947,7 +1044,7 @@ private:
         std::shared_ptr<SubAccountHistoryIndex> index;
     };
     using SubAccountHistoryMapType =
-        HashMap<AccountID, HashMap<std::uint64_t, SubAccountHistoryInfoWeak>>;
+        HardenedHashMap<AccountID, HashMap<std::uint64_t, SubAccountHistoryInfoWeak>>;
 
     /**
      * @note called while holding accountLock_ (it only touches
@@ -964,16 +1061,18 @@ private:
     setAccountHistoryJobTimer(SubAccountHistoryInfoWeak subInfo);
 
     /**
-     * Maximum number of account entries erased per accountLock_ acquisition
-     * during disconnect-time cleanup.
+     * Maximum number of subscription entries processed per lock acquisition:
+     * per accountLock_ acquisition by account subscribe, unsubscribe and
+     * disconnect-time cleanup, and per mptLock_ acquisition by MPT subscribe.
      *
-     * The cleanup erase loops drop and reacquire accountLock_ after every
-     * chunk of this many accounts, bounding how long a large teardown holds
-     * the lock. A concurrent publish may interleave between chunks; that is
-     * safe because publishing tolerates a partially-cleaned map (a dead
+     * These loops use forEachChunkLocked, which drops and reacquires the lock
+     * after every chunk of this many entries, bounding how long one request or
+     * teardown holds it. A concurrent publish may interleave between chunks;
+     * that is safe because publishing tolerates a partially-updated map (a
+     * subscriber is notified only for the entries already added, and a dead
      * subscriber is simply not notified).
      */
-    static constexpr std::size_t kAccountCleanupChunk = 4096;
+    static constexpr std::size_t kSubscriptionLockChunk = 4096;
 
     /**
      * Erase one connection's entries from a subscription map in
@@ -986,7 +1085,7 @@ private:
      * between chunks so a competing publish can interleave; no iterator is held
      * across the unlock, so a concurrent mutation cannot dangle.
      *
-     * @tparam OuterMap    HashMap<AccountID, HashMap<seq, value>>.
+     * @tparam OuterMap    HardenedHashMap<AccountID, HashMap<seq, value>>.
      * @tparam BeforeErase Invoked with the inner value about to be erased, for
      * per-entry teardown the plain account maps do not need
      * (the history map uses it to stop its paging job).
@@ -994,13 +1093,13 @@ private:
      * @param accounts     The accounts this connection was subscribed to.
      * @param outerMap     The subscription map to erase from.
      * @param beforeErase  Called on each inner value just before it is erased.
-     * See kAccountCleanupChunk.
+     * See kSubscriptionLockChunk.
      */
     template <typename OuterMap, typename BeforeErase>
     void
     cleanupSubscriptionMap(
         std::uint64_t seq,
-        HashSet<AccountID> const& accounts,
+        HardenedHashSet<AccountID> const& accounts,
         OuterMap& outerMap,
         BeforeErase&& beforeErase);
 
@@ -1009,20 +1108,22 @@ private:
      * or subRTAccount_) in accountLock_-bounded chunks. The caller selects the
      * map, so this need not know about the real-time/normal distinction. Keyed
      * on seq, so it only removes the disconnecting connection's entries.
-     * See kAccountCleanupChunk.
+     * See kSubscriptionLockChunk.
      */
     void
     cleanupAccountSubscriptions(
         std::uint64_t seq,
-        HashSet<AccountID> const& accounts,
+        HardenedHashSet<AccountID> const& accounts,
         SubInfoMapType& subMap);
 
     /**
      * Erase one connection's entries from subAccountHistory_ in
-     * accountLock_-bounded chunks. Keyed on seq. See kAccountCleanupChunk.
+     * accountLock_-bounded chunks. Keyed on seq. See kSubscriptionLockChunk.
      */
     void
-    cleanupAccountHistorySubscriptions(std::uint64_t seq, HashSet<AccountID> const& accounts);
+    cleanupAccountHistorySubscriptions(
+        std::uint64_t seq,
+        HardenedHashSet<AccountID> const& accounts);
 
     std::reference_wrapper<ServiceRegistry> registry_;
     beast::Journal journal_;
@@ -1078,7 +1179,7 @@ private:
      * by pubBookTransaction and eagerly by unsubBookInternal (~InfoSub path).
      * Guarded by bookLock_.
      */
-    using SubBookMapType = HashMap<Book, SubMapType>;
+    using SubBookMapType = HardenedHashMap<Book, SubMapType>;
 
     SubInfoMapType subAccount_;
     SubInfoMapType subRTAccount_;
@@ -1872,15 +1973,43 @@ NetworkOPsImp::transactionBatch()
     }
 }
 
-void
-NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
+bool
+NetworkOPsImp::holdTransaction(TransactionStatus const& e, ReadView const& openLedger)
 {
-    std::vector<TransactionStatus> submitHeld;
-    std::vector<TransactionStatus> transactions;
+    // Anyone can sign a future-sequence transaction for an account they do not control, and it
+    // would be held and replayed at every close, so only an authorized signer's is held.
+    auto const& id = e.transaction->getID();
+    auto const authorized =
+        SignerCheckedTx::check(openLedger, e.transaction->getSTransaction(), journal_);
+    if (!authorized)
+    {
+        JLOG(journal_.debug()) << "Not holding transaction " << id << ": signer not authorized, "
+                               << transToken(authorized.error());
+        return false;
+    }
+    if (!ledgerMaster_.addHeldTransaction(*authorized, e.local, openLedger))
+    {
+        JLOG(journal_.debug()) << "Not holding transaction " << id
+                               << ": its account holds too many";
+        return false;
+    }
+    return true;
+}
+
+void
+NetworkOPsImp::applyTransactions(
+    std::unique_lock<std::mutex>& batchLock,
+    std::vector<TransactionStatus>& transactions,
+    std::vector<TransactionStatus>& submitHeld,
+    bool& resultsSet)
+{
+    XRPL_ASSERT(batchLock.owns_lock(), "xrpl::NetworkOPsImp::applyTransactions : lock is owned");
     transactions_.swap(transactions);
-    XRPL_ASSERT(!transactions.empty(), "xrpl::NetworkOPsImp::apply : non-empty transactions");
     XRPL_ASSERT(
-        dispatchState_ != DispatchState::Running, "xrpl::NetworkOPsImp::apply : is not running");
+        !transactions.empty(), "xrpl::NetworkOPsImp::applyTransactions : non-empty transactions");
+    XRPL_ASSERT(
+        dispatchState_ != DispatchState::Running,
+        "xrpl::NetworkOPsImp::applyTransactions : is not running");
 
     dispatchState_ = DispatchState::Running;
 
@@ -1931,6 +2060,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 }
                 return changed;
             });
+            resultsSet = true;
             modifyUs = perf::elapsedUs(modifyStart);
             modifyCpuUs = perf::elapsedCpuUs(modifyCpuStart);
         }
@@ -1939,14 +2069,8 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
 
         auto const postStart = std::chrono::steady_clock::now();
         auto const postCpuStart = perf::threadCpuNow();
-        // Parts of the post loop for the Perf txbatch line, summed over the batch.
         std::chrono::steady_clock::duration headTime{};
-        std::chrono::steady_clock::duration pubTime{};
-        std::chrono::steady_clock::duration batchLockTime{};
-        std::chrono::steady_clock::duration relayTime{};
-        std::chrono::steady_clock::duration stateTime{};
-        LedgerMaster::PopTimes popTimes;
-        std::vector<TxRelay> relays;
+        PostTotals totals;
 
         std::optional<LedgerIndex> validatedLedgerIndex;
         std::shared_ptr<OpenView const> newOL;
@@ -1956,204 +2080,41 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 validatedLedgerIndex = l->header().seq;
             newOL = registry_.get().getOpenLedger().current();
         }
-        for (TransactionStatus const& e : transactions)
+        for (TransactionStatus const& txStatus : transactions)
         {
-            e.transaction->clearSubmitResult();
-
-            if (e.applied)
+            try
             {
-                {
-                    AddElapsed const timed(pubTime);
-                    pubProposedTransaction(newOL, e.transaction->getSTransaction(), e.result);
-                }
-                e.transaction->setApplied();
+                postProcess(
+                    txStatus,
+                    batchLock,
+                    submitHeld,
+                    validatedLedgerIndex,
+                    newOL,
+                    appliedSeq,
+                    totals);
+            }
+            catch (std::exception const& ex)
+            {
+                JLOG(journal_.error()) << "Unable to finish transaction "
+                                       << txStatus.transaction->getID() << ": " << ex.what();
+                recover(txStatus, true);
+            }
+            catch (...)
+            {
+                JLOG(journal_.error()) << "Unable to finish transaction "
+                                       << txStatus.transaction->getID() << ": unknown exception";
+                recover(txStatus, true);
             }
 
-            e.transaction->setResult(e.result);
-
-            if (isTemMalformed(e.result))
-            {
-                registry_.get().getHashRouter().setFlags(
-                    e.transaction->getID(), HashRouterFlags::BAD);
-            }
-
-#ifdef DEBUG
-            if (!isTesSuccess(e.result))
-            {
-                std::string token, human;
-
-                if (transResultInfo(e.result, token, human))
-                {
-                    JLOG(journal_.info()) << "TransactionResult: " << token << ": " << human;
-                }
-            }
-#endif
-
-            bool const addLocal = e.local;
-
-            if (isTesSuccess(e.result))
-            {
-                JLOG(journal_.debug()) << "Transaction is now included in open ledger";
-                e.transaction->setStatus(TransStatus::INCLUDED);
-
-                // Pop as many "reasonable" transactions for this account as
-                // possible. "Reasonable" means they have sequential sequence
-                // numbers, or use tickets.
-                auto const& txCur = e.transaction->getSTransaction();
-
-                std::size_t count = 0;
-                for (auto txNext = ledgerMaster_.popAcctTransaction(txCur, &popTimes);
-                     txNext && count < kMaxPoppedTransactions;
-                     txNext = ledgerMaster_.popAcctTransaction(txCur, &popTimes), ++count)
-                {
-                    if (!batchLock.owns_lock())
-                    {
-                        AddElapsed const timed(batchLockTime);
-                        batchLock.lock();
-                    }
-                    std::string reason;
-                    auto const trans = sterilize(*txNext);
-                    auto const t =
-                        std::make_shared<Transaction>(trans, reason, registry_.get().getApp());
-                    if (t->getApplying())
-                        break;
-                    submitHeld.emplace_back(t, false, false, FailHard::No);
-                    t->setApplying();
-                }
-                if (batchLock.owns_lock())
-                {
-                    AddElapsed const timed(batchLockTime);
-                    batchLock.unlock();
-                }
-            }
-            else if (e.result == tefPAST_SEQ)
-            {
-                // duplicate or conflict
-                JLOG(journal_.info()) << "Transaction is obsolete";
-                e.transaction->setStatus(TransStatus::OBSOLETE);
-            }
-            else if (e.result == terQUEUED)
-            {
-                JLOG(journal_.debug()) << "Transaction is likely to claim a"
-                                       << " fee, but is queued until fee drops";
-
-                e.transaction->setStatus(TransStatus::HELD);
-                // Add to held transactions, because it could get
-                // kicked out of the queue, and this will try to
-                // put it back.
-                ledgerMaster_.addHeldTransaction(e.transaction);
-                e.transaction->setQueued();
-                e.transaction->setKept();
-            }
-            else if (isTerRetry(e.result) || isTelLocal(e.result) || isTefFailure(e.result))
-            {
-                if (e.failType != FailHard::Yes)
-                {
-                    auto const lastLedgerSeq =
-                        e.transaction->getSTransaction()->at(~sfLastLedgerSequence);
-                    auto const ledgersLeft =
-                        lastLedgerSeq ? *lastLedgerSeq - appliedSeq : std::optional<LedgerIndex>{};
-                    // If any of these conditions are met, the transaction can
-                    // be held:
-                    // 1. It was submitted locally. (Note that this flag is only
-                    //    true on the initial submission.)
-                    // 2. The transaction has a LastLedgerSequence, and the
-                    //    LastLedgerSequence is fewer than LocalTxs::kHoldLedgers
-                    //    (5) ledgers into the future. (Remember that an
-                    //    unseated optional compares as less than all seated
-                    //    values, so it has to be checked explicitly first.)
-                    // 3. The HashRouterFlags::BAD flag is not set on the txID.
-                    // (setFlags
-                    //    checks before setting. If the flag is set, it returns
-                    //    false, which means it's been held once without one of
-                    //    the other conditions, so don't hold it again. Time's
-                    //    up!)
-                    //
-                    if (e.local || (ledgersLeft && ledgersLeft <= LocalTxs::kHoldLedgers) ||
-                        registry_.get().getHashRouter().setFlags(
-                            e.transaction->getID(), HashRouterFlags::HELD))
-                    {
-                        // transaction should be held
-                        JLOG(journal_.debug()) << "Transaction should be held: " << e.result;
-                        e.transaction->setStatus(TransStatus::HELD);
-                        ledgerMaster_.addHeldTransaction(e.transaction);
-                        e.transaction->setKept();
-                    }
-                    else
-                    {
-                        JLOG(journal_.debug())
-                            << "Not holding transaction " << e.transaction->getID() << ": "
-                            << (e.local ? "local" : "network") << ", "
-                            << "result: " << e.result << " ledgers left: "
-                            << (ledgersLeft ? to_string(*ledgersLeft) : "unspecified");
-                    }
-                }
-            }
-            else
-            {
-                JLOG(journal_.debug()) << "Status other than success " << e.result;
-                e.transaction->setStatus(TransStatus::INVALID);
-            }
-
-            auto const enforceFailHard = e.failType == FailHard::Yes && !isTesSuccess(e.result);
-
-            if (addLocal && !enforceFailHard)
-            {
-                localTX_->pushBack(appliedSeq, e.transaction->getSTransaction());
-                e.transaction->setKept();
-            }
-
-            if ((e.applied ||
-                 ((mode_ != OperatingMode::FULL) && (e.failType != FailHard::Yes) && e.local) ||
-                 (e.result == terQUEUED)) &&
-                !enforceFailHard)
-            {
-                AddElapsed const timed(relayTime);
-                auto toSkip = registry_.get().getHashRouter().shouldRelay(e.transaction->getID());
-                if (toSkip &&
-                    // Skip relaying if it's an inner batch txn. The flag should
-                    // only be set if the Batch feature is enabled. If Batch is
-                    // not enabled, the flag is always invalid, so don't relay
-                    // it regardless.
-                    !e.transaction->getSTransaction()->isFlag(tfInnerBatchTxn))
-                {
-                    relays.push_back({
-                        .tx = e.transaction->getSTransaction(),
-                        .firstSeenMs = txSeenMs(e.transaction->getFirstSeen()),
-                        .deferred = e.result == terQUEUED,
-                        .toSkip = std::move(*toSkip),
-                    });
-                    // Set here, not in the job, so the submit response that reads it is exact.
-                    e.transaction->setBroadcast();
-                }
-            }
-
-            // Only the submit response of a local submission reads this state.
-            if (e.local && validatedLedgerIndex)
-            {
-                AddElapsed const timed(stateTime);
-                auto maybeFeeAndSeq = registry_.get().getTxQ().getTxRequiredFeeAndSeq(
-                    *newOL, e.transaction->getSTransaction());
-                if (maybeFeeAndSeq.has_value())
-                {
-                    auto [fee, accountSeq, availableSeq] = *maybeFeeAndSeq;
-                    e.transaction->setCurrentLedgerState(
-                        *validatedLedgerIndex, fee, accountSeq, availableSeq);
-                }
-                else
-                {
-                    JLOG(journal_.debug())
-                        << "Unable to compute current ledger state for tx "
-                        << e.transaction->getID() << " in validated ledger "
-                        << *validatedLedgerIndex << ": " << transToken(maybeFeeAndSeq.error());
-                }
-            }
+            // A throw can leave the lock held.
+            if (batchLock.owns_lock())
+                batchLock.unlock();
         }
 
-        if (!relays.empty())
+        if (!totals.relays.empty())
         {
-            AddElapsed const timed(relayTime);
-            relayTransactions(std::move(relays));
+            AddElapsed const timed(totals.relayTime);
+            relayTransactions(std::move(totals.relays));
         }
 
         auto const us = [](std::chrono::steady_clock::duration d) {
@@ -2211,27 +2172,275 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                     ++count.deferredIn;
             }
         }
-        JLOG(perfJournal_.info()) << "txbatch n=" << transactions.size() << " applied=" << count.ok
-                                  << " modify_us=" << modifyUs
-                                  << " post_us=" << perf::elapsedUs(postStart)
-                                  << " modify_cpu_us=" << modifyCpuUs
-                                  << " post_cpu_us=" << perf::elapsedCpuUs(postCpuStart)
-                                  << " post_head_us=" << us(headTime) << " pub_us=" << us(pubTime)
-                                  << " pop_wait_us=" << us(popTimes.wait)
-                                  << " pop_us=" << us(popTimes.held)
-                                  << " batchlock_us=" << us(batchLockTime)
-                                  << " relay_us=" << us(relayTime) << " state_us=" << us(stateTime)
-                                  << " open_txs=" << newOL->txCount() << " res_ok=" << count.ok
-                                  << " res_queued=" << count.queued
-                                  << " res_preseq=" << count.preSeq
-                                  << " res_pastseq=" << count.pastSeq << " res_tel=" << count.tel
-                                  << " res_other=" << count.other << " local=" << count.local
-                                  << " relayed=" << count.relayed
-                                  << " deferred_in=" << count.deferredIn
-                                  << " modify_fail_us=" << us(modifyFailTime);
+        JLOG(perfJournal_.info())
+            << "txbatch n=" << transactions.size() << " applied=" << count.ok
+            << " modify_us=" << modifyUs << " post_us=" << perf::elapsedUs(postStart)
+            << " modify_cpu_us=" << modifyCpuUs
+            << " post_cpu_us=" << perf::elapsedCpuUs(postCpuStart)
+            << " post_head_us=" << us(headTime) << " pub_us=" << us(totals.pubTime)
+            << " pop_wait_us=" << us(totals.popTimes.wait) << " pop_us=" << us(totals.popTimes.held)
+            << " batchlock_us=" << us(totals.batchLockTime) << " relay_us=" << us(totals.relayTime)
+            << " state_us=" << us(totals.stateTime) << " open_txs=" << newOL->txCount()
+            << " res_ok=" << count.ok << " res_queued=" << count.queued
+            << " res_preseq=" << count.preSeq << " res_pastseq=" << count.pastSeq
+            << " res_tel=" << count.tel << " res_other=" << count.other << " local=" << count.local
+            << " relayed=" << count.relayed << " deferred_in=" << count.deferredIn
+            << " modify_fail_us=" << us(modifyFailTime);
+    }
+}
+
+void
+NetworkOPsImp::postProcess(
+    TransactionStatus const& txStatus,
+    std::unique_lock<std::mutex>& batchLock,
+    std::vector<TransactionStatus>& submitHeld,
+    std::optional<LedgerIndex> const& validatedLedgerIndex,
+    std::shared_ptr<OpenView const> const& newOL,
+    LedgerIndex appliedSeq,
+    PostTotals& totals)
+{
+    txStatus.transaction->clearSubmitResult();
+
+    if (txStatus.applied)
+    {
+        {
+            AddElapsed const timed(totals.pubTime);
+            pubProposedTransaction(newOL, txStatus.transaction->getSTransaction(), txStatus.result);
+        }
+        txStatus.transaction->setApplied();
     }
 
-    batchLock.lock();
+    txStatus.transaction->setResult(txStatus.result);
+
+    if (isTemMalformed(txStatus.result))
+    {
+        registry_.get().getHashRouter().setFlags(
+            txStatus.transaction->getID(), HashRouterFlags::BAD);
+    }
+
+#ifdef DEBUG
+    if (!isTesSuccess(txStatus.result))
+    {
+        std::string token, human;
+
+        if (transResultInfo(txStatus.result, token, human))
+        {
+            JLOG(journal_.info()) << "TransactionResult: " << token << ": " << human;
+        }
+    }
+#endif
+
+    bool const addLocal = txStatus.local;
+
+    if (isTesSuccess(txStatus.result))
+    {
+        JLOG(journal_.debug()) << "Transaction is now included in open ledger";
+        txStatus.transaction->setStatus(TransStatus::INCLUDED);
+
+        // Pop as many "reasonable" transactions for this account as
+        // possible. "Reasonable" means they have sequential sequence
+        // numbers, or use tickets.
+        auto const& txCur = txStatus.transaction->getSTransaction();
+
+        std::size_t count = 0;
+        for (auto txNext = ledgerMaster_.popAcctTransaction(txCur, &totals.popTimes);
+             txNext && count < kMaxPoppedTransactions;
+             txNext = ledgerMaster_.popAcctTransaction(txCur, &totals.popTimes), ++count)
+        {
+            if (!batchLock.owns_lock())
+            {
+                AddElapsed const timed(totals.batchLockTime);
+                batchLock.lock();
+            }
+            std::string reason;
+            auto const trans = sterilize(*txNext);
+            auto const tx = std::make_shared<Transaction>(trans, reason, registry_.get().getApp());
+            if (tx->getApplying())
+                break;
+            submitHeld.emplace_back(tx, false, false, FailHard::No);
+            tx->setApplying();
+        }
+        if (batchLock.owns_lock())
+        {
+            AddElapsed const timed(totals.batchLockTime);
+            batchLock.unlock();
+        }
+    }
+    else if (txStatus.result == tefPAST_SEQ)
+    {
+        // duplicate or conflict
+        JLOG(journal_.info()) << "Transaction is obsolete";
+        txStatus.transaction->setStatus(TransStatus::OBSOLETE);
+    }
+    else if (txStatus.result == terQUEUED)
+    {
+        JLOG(journal_.debug()) << "Transaction is likely to claim a"
+                               << " fee, but is queued until fee drops";
+
+        txStatus.transaction->setStatus(TransStatus::HELD);
+        // Add to held transactions, because it could get
+        // kicked out of the queue, and this will try to
+        // put it back.
+        holdTransaction(txStatus, *newOL);
+        txStatus.transaction->setQueued();
+        txStatus.transaction->setKept();
+    }
+    else if (
+        isTerRetry(txStatus.result) || isTelLocal(txStatus.result) || isTefFailure(txStatus.result))
+    {
+        if (txStatus.failType != FailHard::Yes)
+        {
+            auto const lastLedgerSeq =
+                txStatus.transaction->getSTransaction()->at(~sfLastLedgerSequence);
+            auto const ledgersLeft =
+                lastLedgerSeq ? *lastLedgerSeq - appliedSeq : std::optional<LedgerIndex>{};
+            // If any of these conditions are met, the transaction can
+            // be held:
+            // 1. It was submitted locally. (Note that this flag is only
+            //    true on the initial submission.)
+            // 2. The transaction has a LastLedgerSequence, and the
+            //    LastLedgerSequence is fewer than LocalTxs::kHoldLedgers
+            //    (5) ledgers into the future. (Remember that an
+            //    unseated optional compares as less than all seated
+            //    values, so it has to be checked explicitly first.)
+            // 3. The HashRouterFlags::HELD flag is not set on the txID.
+            //    It is set once the transaction is held without one of
+            //    the other conditions, so it is not held that way
+            //    again. Time's up!
+            //
+            auto& hashRouter = registry_.get().getHashRouter();
+            auto const& txID = txStatus.transaction->getID();
+            bool const expiresSoon = ledgersLeft && ledgersLeft <= LocalTxs::kHoldLedgers;
+            bool const onlyOneHold = !txStatus.local && !expiresSoon;
+            auto const usedOneHold = [&] {
+                return any(hashRouter.getFlags(txID) & HashRouterFlags::HELD);
+            };
+            if ((!onlyOneHold || !usedOneHold()) && holdTransaction(txStatus, *newOL))
+            {
+                if (onlyOneHold)
+                    hashRouter.setFlags(txID, HashRouterFlags::HELD);
+                JLOG(journal_.debug()) << "Transaction is held: " << txStatus.result;
+                txStatus.transaction->setStatus(TransStatus::HELD);
+                txStatus.transaction->setKept();
+            }
+            else
+            {
+                JLOG(journal_.debug())
+                    << "Not holding transaction " << txID << ": "
+                    << (txStatus.local ? "local" : "network") << ", "
+                    << "result: " << txStatus.result
+                    << " ledgers left: " << (ledgersLeft ? to_string(*ledgersLeft) : "unspecified");
+            }
+        }
+    }
+    else
+    {
+        JLOG(journal_.debug()) << "Status other than success " << txStatus.result;
+        txStatus.transaction->setStatus(TransStatus::INVALID);
+    }
+
+    auto const enforceFailHard =
+        txStatus.failType == FailHard::Yes && !isTesSuccess(txStatus.result);
+
+    if (addLocal && !enforceFailHard && !isTemMalformed(txStatus.result))
+    {
+        localTX_->pushBack(appliedSeq, txStatus.transaction->getSTransaction());
+        txStatus.transaction->setKept();
+    }
+
+    if ((txStatus.applied ||
+         ((mode_ != OperatingMode::FULL) && (txStatus.failType != FailHard::Yes) &&
+          txStatus.local) ||
+         (txStatus.result == terQUEUED)) &&
+        !enforceFailHard)
+    {
+        AddElapsed const timed(totals.relayTime);
+        auto toSkip = registry_.get().getHashRouter().shouldRelay(txStatus.transaction->getID());
+        if (toSkip &&
+            // Skip relaying if it's an inner batch txn. The flag should
+            // only be set if the Batch feature is enabled. If Batch is
+            // not enabled, the flag is always invalid, so don't relay
+            // it regardless.
+            !txStatus.transaction->getSTransaction()->isFlag(tfInnerBatchTxn))
+        {
+            totals.relays.push_back({
+                .tx = txStatus.transaction->getSTransaction(),
+                .firstSeenMs = txSeenMs(txStatus.transaction->getFirstSeen()),
+                .deferred = txStatus.result == terQUEUED,
+                .toSkip = std::move(*toSkip),
+            });
+            // Set here, not in the job, so the submit response that reads it is exact.
+            txStatus.transaction->setBroadcast();
+        }
+    }
+
+    // Only the submit response of a local submission reads this state.
+    if (txStatus.local && validatedLedgerIndex)
+    {
+        AddElapsed const timed(totals.stateTime);
+        auto const maybeFeeAndSeq = registry_.get().getTxQ().getTxRequiredFeeAndSeq(
+            *newOL, txStatus.transaction->getSTransaction());
+        if (maybeFeeAndSeq.has_value())
+        {
+            auto const [fee, accountSeq, availableSeq] = *maybeFeeAndSeq;
+            txStatus.transaction->setCurrentLedgerState(
+                *validatedLedgerIndex, fee, accountSeq, availableSeq);
+        }
+        else
+        {
+            JLOG(journal_.debug())
+                << "Unable to compute current ledger state for tx " << txStatus.transaction->getID()
+                << " in validated ledger " << *validatedLedgerIndex << ": "
+                << transToken(maybeFeeAndSeq.error());
+        }
+    }
+}
+
+void
+NetworkOPsImp::recover(TransactionStatus const& txStatus, bool resultsSet)
+{
+    if (resultsSet)
+    {
+        if (txStatus.applied)
+            txStatus.transaction->setApplied();
+        txStatus.transaction->setResult(txStatus.result);
+    }
+    else
+    {
+        txStatus.transaction->clearSubmitResult();
+        txStatus.transaction->setResult(tefEXCEPTION);
+    }
+}
+
+void
+NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
+{
+    std::vector<TransactionStatus> submitHeld;
+    std::vector<TransactionStatus> transactions;
+
+    // Results are final once the open ledger has been modified.
+    bool resultsSet = false;
+
+    try
+    {
+        applyTransactions(batchLock, transactions, submitHeld, resultsSet);
+    }
+    catch (std::exception const& ex)
+    {
+        JLOG(journal_.error()) << "Unable to apply transactions: " << ex.what();
+        for (TransactionStatus const& txStatus : transactions)
+            recover(txStatus, resultsSet);
+    }
+    catch (...)
+    {
+        JLOG(journal_.error()) << "Unable to apply transactions: unknown exception";
+        for (TransactionStatus const& txStatus : transactions)
+            recover(txStatus, resultsSet);
+    }
+
+    // The helper can throw with the lock held.
+    if (!batchLock.owns_lock())
+        batchLock.lock();
 
     for (TransactionStatus const& e : transactions)
         e.transaction->clearApplying();
@@ -2368,13 +2577,15 @@ NetworkOPsImp::getOwnerInfo(std::shared_ptr<ReadView const> lpLedger, AccountID 
 
                     case ltACCOUNT_ROOT:
                     case ltDIR_NODE:
-                    // LCOV_EXCL_START
-                    default:
+                        // LCOV_EXCL_START
                         UNREACHABLE(
                             "xrpl::NetworkOPsImp::getOwnerInfo : invalid "
                             "type");
                         break;
                         // LCOV_EXCL_STOP
+
+                    default:
+                        break;
                 }
             }
 
@@ -3172,6 +3383,8 @@ NetworkOPsImp::recvValidation(std::shared_ptr<STValidation> const& val, std::str
 
     std::unique_lock lock(validationsMutex_);
     BypassAccept bypassAccept = BypassAccept::No;
+    bool handled = false;
+    std::optional<ValStatus> outcome;
     try
     {
         if (pendingValidations_.contains(val->getLedgerHash()))
@@ -3183,12 +3396,14 @@ NetworkOPsImp::recvValidation(std::shared_ptr<STValidation> const& val, std::str
             pendingValidations_.insert(val->getLedgerHash());
         }
         ScopeUnlock const unlock(lock);
-        handleNewValidation(registry_.get().getApp(), val, source, bypassAccept, journal_);
+        outcome =
+            handleNewValidation(registry_.get().getApp(), val, source, journal_, bypassAccept);
+        handled = true;
     }
-    catch (std::exception const& e)
+    catch (std::exception const& ex)
     {
         JLOG(journal_.warn()) << "Exception thrown for handling new validation "
-                              << val->getLedgerHash() << ": " << e.what();
+                              << val->getLedgerHash() << ": " << ex.what();
     }
     catch (...)
     {
@@ -3223,9 +3438,37 @@ NetworkOPsImp::recvValidation(std::shared_ptr<STValidation> const& val, std::str
         return ss.str();
     }();
 
-    // We will always relay trusted validations; if configured, we will
-    // also relay all untrusted validations.
-    return registry_.get().getApp().config().relayUntrustedValidations == 1 || val->isTrusted();
+    return shouldRelayValidation(*val, handled, outcome);
+}
+
+bool
+NetworkOPsImp::shouldRelayValidation(
+    STValidation const& val,
+    bool handled,
+    std::optional<ValStatus> outcome) const
+{
+    // The values of Config::relayUntrustedValidations
+    enum class RelayUntrustedValidations : int { DropUntrusted = -1, Trusted = 0, All = 1 };
+
+    if (val.isTrusted())
+        return true;
+
+    if (registry_.get().getApp().config().relayUntrustedValidations !=
+            std::to_underlying(RelayUntrustedValidations::All) ||
+        !handled)
+        return false;
+
+    // Its signer is neither trusted nor listed, so it was not added
+    if (!outcome)
+        return true;
+
+    if (outcome == ValStatus::Current)
+        return true;
+
+    if (outcome == ValStatus::Conflicting || outcome == ValStatus::Multiple)
+        return registry_.get().getValidators().getListedKey(val.getSignerPublic()).has_value();
+
+    return false;
 }
 
 json::Value
@@ -3897,8 +4140,16 @@ NetworkOPsImp::reportFeeChange()
         registry_.get().getTxQ().getMetrics(*registry_.get().getOpenLedger().current()),
         registry_.get().getFeeTrack()};
 
+    // pubServer() writes lastFeeSummary_ under streamLock_. Read it under the
+    // same lock. f is built first. So this never holds streamLock_ while it
+    // takes the TxQ lock.
+    bool const changed = [&] {
+        std::scoped_lock const sl(streamLock_);
+        return f != lastFeeSummary_;
+    }();
+
     // only schedule the job if something has changed
-    if (f != lastFeeSummary_)
+    if (changed)
     {
         jobQueue_.addJob(JtClientFeeChange, "PubFee", [this] { pubServer(); });
     }
@@ -3978,7 +4229,27 @@ NetworkOPsImp::transJson(
     if (meta)
     {
         jvObj[jss::meta] = meta->get().getJson(JsonOptions::Values::None);
-        rpc::insertAllSyntheticInJson(jvObj[jss::meta], *ledger, transaction, meta->get());
+        try
+        {
+            rpc::insertAllSyntheticInJson(jvObj[jss::meta], *ledger, transaction, meta->get());
+        }
+        // LCOV_EXCL_START
+        catch (std::exception const& e)
+        {
+            UNREACHABLE("xrpl::NetworkOPsImp::transJson : synthetic fields threw");
+            JLOG(journal_.error())
+                << "transJson: synthetic fields for " << to_string(transaction->getTransactionID())
+                << ": " << e.what();
+        }
+        catch (...)
+        {
+            UNREACHABLE(
+                "xrpl::NetworkOPsImp::transJson : synthetic fields threw unknown exception");
+            JLOG(journal_.error())
+                << "transJson: synthetic fields for " << to_string(transaction->getTransactionID())
+                << ": unknown exception";
+        }
+        // LCOV_EXCL_STOP
     }
 
     // add CTID where the needed data for it exists; metadata from the ledger
@@ -4457,10 +4728,53 @@ NetworkOPsImp::pubProposedAccountTransaction(
 // Monitoring
 //
 
+namespace {
+
+/**
+ * Calls fn on each element of items, holding mutex for at most ChunkSize
+ * calls at a time.
+ *
+ * mutex is released after every ChunkSize elements and taken again for the
+ * next chunk, and the thread yields in between, so a thread waiting for mutex
+ * has a chance to take it first. This bounds how long a long list holds the
+ * lock.
+ *
+ * items is read with mutex released, so it must not be guarded by mutex. fn
+ * runs with mutex held, but must not keep iterators or references into the
+ * data mutex guards past the end of a call: another thread may change that
+ * data while mutex is released between chunks.
+ *
+ * @tparam ChunkSize The most calls to fn per hold of mutex. Must be positive.
+ * @param mutex The mutex to hold while calling fn.
+ * @param items The elements to visit, in iteration order.
+ * @param fn Called once with each element.
+ */
+template <std::size_t ChunkSize, class Mutex, class Range, class Fn>
+void
+forEachChunkLocked(Mutex& mutex, Range const& items, Fn&& fn)
+{
+    static_assert(ChunkSize > 0, "ChunkSize must be positive");
+
+    auto it = std::begin(items);
+    auto const end = std::end(items);
+    while (it != end)
+    {
+        {
+            std::scoped_lock const lock{mutex};
+            for (std::size_t n = 0; n < ChunkSize && it != end; ++n, ++it)
+                fn(*it);
+        }
+        if (it != end)
+            std::this_thread::yield();
+    }
+}
+
+}  // namespace
+
 void
 NetworkOPsImp::subAccount(
     InfoSub::Ref isrListener,
-    HashSet<AccountID> const& vnaAccountIDs,
+    HardenedHashSet<AccountID> const& vnaAccountIDs,
     bool rt)
 {
     SubInfoMapType& subMap = rt ? subRTAccount_ : subAccount_;
@@ -4472,31 +4786,31 @@ NetworkOPsImp::subAccount(
         isrListener->insertSubAccountInfo(naAccountID, rt);
     }
 
-    std::scoped_lock const sl(accountLock_);
-
-    for (auto const& naAccountID : vnaAccountIDs)
-    {
-        auto const simIterator = subMap.find(naAccountID);
-        if (simIterator == subMap.end())
-        {
-            // Not found, note that account has a new single listener.
-            SubMapType usisElement;
-            usisElement[isrListener->getSeq()] = isrListener;
-            // VFALCO NOTE This is making a needless copy of naAccountID
-            subMap.insert(simIterator, make_pair(naAccountID, usisElement));
-        }
-        else
-        {
-            // Found, note that the account has another listener.
-            simIterator->second[isrListener->getSeq()] = isrListener;
-        }
-    }
+    // Insert in chunks, releasing accountLock_ between them so a publish can
+    // run. See kSubscriptionLockChunk.
+    forEachChunkLocked<kSubscriptionLockChunk>(
+        accountLock_, vnaAccountIDs, [&](AccountID const& naAccountID) {
+            auto const simIterator = subMap.find(naAccountID);
+            if (simIterator == subMap.end())
+            {
+                // Not found, note that account has a new single listener.
+                SubMapType usisElement;
+                usisElement[isrListener->getSeq()] = isrListener;
+                // VFALCO NOTE This is making a needless copy of naAccountID
+                subMap.insert(simIterator, make_pair(naAccountID, usisElement));
+            }
+            else
+            {
+                // Found, note that the account has another listener.
+                simIterator->second[isrListener->getSeq()] = isrListener;
+            }
+        });
 }
 
 void
 NetworkOPsImp::unsubAccount(
     InfoSub::Ref isrListener,
-    HashSet<AccountID> const& vnaAccountIDs,
+    HardenedHashSet<AccountID> const& vnaAccountIDs,
     bool rt)
 {
     for (auto const& naAccountID : vnaAccountIDs)
@@ -4512,53 +4826,46 @@ NetworkOPsImp::unsubAccount(
 void
 NetworkOPsImp::unsubAccountInternal(
     std::uint64_t uSeq,
-    HashSet<AccountID> const& vnaAccountIDs,
+    HardenedHashSet<AccountID> const& vnaAccountIDs,
     bool rt)
 {
-    std::scoped_lock const sl(accountLock_);
-
     SubInfoMapType& subMap = rt ? subRTAccount_ : subAccount_;
 
-    for (auto const& naAccountID : vnaAccountIDs)
-    {
-        auto const simIterator = subMap.find(naAccountID);
+    // Erase in chunks, releasing accountLock_ between them so a publish can
+    // run. See kSubscriptionLockChunk.
+    forEachChunkLocked<kSubscriptionLockChunk>(
+        accountLock_, vnaAccountIDs, [&](AccountID const& naAccountID) {
+            auto const simIterator = subMap.find(naAccountID);
 
-        if (simIterator != subMap.end())
-        {
-            // Found
-            simIterator->second.erase(uSeq);
-
-            if (simIterator->second.empty())
+            if (simIterator != subMap.end())
             {
-                // Don't need hash entry.
-                subMap.erase(simIterator);
+                // Found
+                simIterator->second.erase(uSeq);
+
+                if (simIterator->second.empty())
+                {
+                    // Don't need hash entry.
+                    subMap.erase(simIterator);
+                }
             }
-        }
-    }
+        });
 }
 
 template <typename OuterMap, typename BeforeErase>
 void
 NetworkOPsImp::cleanupSubscriptionMap(
     std::uint64_t seq,
-    HashSet<AccountID> const& accounts,
+    HardenedHashSet<AccountID> const& accounts,
     OuterMap& outerMap,
     BeforeErase&& beforeErase)
 {
-    // Walk the disconnecting connection's accounts in chunks. Each chunk takes
-    // accountLock_, erases up to kAccountCleanupChunk entries, then releases
-    // the lock so a competing account-publish can run before the next chunk.
-    // No iterator into outerMap is held across the unlock: every chunk re-finds
-    // each account, so a concurrent mutation between chunks cannot dangle.
-    auto it = accounts.begin();
-    auto const end = accounts.end();
-    while (it != end)
-    {
-        std::scoped_lock const sl(accountLock_);
-
-        for (std::size_t n = 0; n < kAccountCleanupChunk && it != end; ++n, ++it)
-        {
-            auto const outerIter = outerMap.find(*it);
+    // Walk the disconnecting connection's accounts in chunks, releasing
+    // accountLock_ between them so a competing account-publish can run. Every
+    // call re-finds its account, so a concurrent mutation between chunks
+    // cannot dangle. See kSubscriptionLockChunk.
+    forEachChunkLocked<kSubscriptionLockChunk>(
+        accountLock_, accounts, [&](AccountID const& account) {
+            auto const outerIter = outerMap.find(account);
             if (outerIter != outerMap.end())
             {
                 // Give the caller a chance to tear down this connection's inner
@@ -4574,14 +4881,13 @@ NetworkOPsImp::cleanupSubscriptionMap(
                 if (outerIter->second.empty())
                     outerMap.erase(outerIter);
             }
-        }
-    }
+        });
 }
 
 void
 NetworkOPsImp::cleanupAccountSubscriptions(
     std::uint64_t seq,
-    HashSet<AccountID> const& accounts,
+    HardenedHashSet<AccountID> const& accounts,
     SubInfoMapType& subMap)
 {
     // Plain account maps need no per-entry teardown before erase.
@@ -4591,7 +4897,7 @@ NetworkOPsImp::cleanupAccountSubscriptions(
 void
 NetworkOPsImp::cleanupAccountHistorySubscriptions(
     std::uint64_t seq,
-    HashSet<AccountID> const& accounts)
+    HardenedHashSet<AccountID> const& accounts)
 {
     // Cancel any in-flight historical paging job for this connection before
     // dropping its record. The job holds its own shared_ptr to the index, so
@@ -4606,9 +4912,9 @@ NetworkOPsImp::cleanupAccountHistorySubscriptions(
 void
 NetworkOPsImp::scheduleAccountCleanup(
     std::uint64_t seq,
-    HashSet<AccountID> rtAccounts,
-    HashSet<AccountID> normalAccounts,
-    HashSet<AccountID> historyAccounts)
+    HardenedHashSet<AccountID> rtAccounts,
+    HardenedHashSet<AccountID> normalAccounts,
+    HardenedHashSet<AccountID> historyAccounts)
 {
     // Nothing to do for a connection that never subscribed to any account.
     if (rtAccounts.empty() && normalAccounts.empty() && historyAccounts.empty())
@@ -4713,40 +5019,38 @@ NetworkOPsImp::pubMPTTransaction(AcceptedLedgerTx const& alTx, LazyTxJson const&
 }
 
 void
-NetworkOPsImp::subMPT(InfoSub::Ref isrListener, HashSet<MPTID> const& mptIDs)
+NetworkOPsImp::subMPT(InfoSub::Ref isrListener, HardenedHashSet<MPTID> const& mptIDs)
 {
     // Insert into subMPT_ before the InfoSub (unsubMPT removes in reverse), as
     // subBook does, so a racing unsubMPT cannot leave a subMPT_ entry that the
     // InfoSub doesn't know about.
-    {
-        std::scoped_lock const sl(mptLock_);
+    //
+    // Insert in chunks, releasing mptLock_ between them so a publish can run.
+    // See kSubscriptionLockChunk.
+    forEachChunkLocked<kSubscriptionLockChunk>(mptLock_, mptIDs, [&](MPTID const& mptID) {
+        JLOG(journal_.trace()) << "subMPT: MPT: " << to_string(mptID);
 
-        for (auto const& mptID : mptIDs)
+        auto const simIterator = subMPT_.find(mptID);
+        if (simIterator == subMPT_.end())
         {
-            JLOG(journal_.trace()) << "subMPT: MPT: " << to_string(mptID);
-
-            auto const simIterator = subMPT_.find(mptID);
-            if (simIterator == subMPT_.end())
-            {
-                // Not found, note that the MPT issuance has a new single listener.
-                SubMapType usisElement;
-                usisElement[isrListener->getSeq()] = isrListener;
-                subMPT_.insert(simIterator, make_pair(mptID, usisElement));
-            }
-            else
-            {
-                // Found, note that the MPT issuance has another listener.
-                simIterator->second[isrListener->getSeq()] = isrListener;
-            }
+            // Not found, note that the MPT issuance has a new single listener.
+            SubMapType usisElement;
+            usisElement[isrListener->getSeq()] = isrListener;
+            subMPT_.insert(simIterator, make_pair(mptID, usisElement));
         }
-    }
+        else
+        {
+            // Found, note that the MPT issuance has another listener.
+            simIterator->second[isrListener->getSeq()] = isrListener;
+        }
+    });
 
     for (auto const& mptID : mptIDs)
         isrListener->insertSubMPTInfo(mptID);
 }
 
 void
-NetworkOPsImp::unsubMPT(InfoSub::Ref isrListener, HashSet<MPTID> const& mptIDs)
+NetworkOPsImp::unsubMPT(InfoSub::Ref isrListener, HardenedHashSet<MPTID> const& mptIDs)
 {
     for (auto const& mptID : mptIDs)
     {
@@ -4779,7 +5083,7 @@ NetworkOPsImp::unsubMPTInternal(std::uint64_t uSeq, MPTID const& mptID)
 void
 NetworkOPsImp::addAccountHistoryJob(SubAccountHistoryInfoWeak subInfo)
 {
-    registry_.get().getJobQueue().addJob(JtClientAcctHist, "HistTxStream", [this, subInfo] {
+    auto histTxStream = [this, subInfo] {
         auto const& accountId = subInfo.index->accountId;
         auto& lastLedgerSeq = subInfo.index->historyLastLedgerSeq;
         auto& txHistoryIndex = subInfo.index->historyTxIndex;
@@ -5001,7 +5305,46 @@ NetworkOPsImp::addAccountHistoryJob(SubAccountHistoryInfoWeak subInfo)
                 }
             }
         }
-    });
+    };
+
+    // If the job throws, unsubscribe and report the failure.
+    jobQueue_.addJob(
+        JtClientAcctHist,
+        "HistTxStream",
+        [this, subInfo, histTxStream = std::move(histTxStream)] noexcept {
+            auto const reportFailure = [this, &subInfo](char const* what) {
+                JLOG(journal_.error()) << "AccountHistory job for account "
+                                       << toBase58(subInfo.index->accountId) << " failed: " << what;
+                try
+                {
+                    if (auto const sptr = subInfo.sinkWptr.lock())
+                    {
+                        // Unsubscribe before send(), which may throw.
+                        unsubAccountHistory(sptr, subInfo.index->accountId, false);
+                        sptr->send(rpcError(RpcInternal), true);
+                    }
+                }
+                catch (...)
+                {
+                    JLOG(journal_.error())
+                        << "AccountHistory job for account " << toBase58(subInfo.index->accountId)
+                        << " failed to report the error to the subscriber";
+                }
+            };
+
+            try
+            {
+                histTxStream();
+            }
+            catch (std::exception const& e)
+            {
+                reportFailure(e.what());
+            }
+            catch (...)
+            {
+                reportFailure("unknown exception");
+            }
+        });
 }
 
 void

@@ -1,24 +1,26 @@
-#include <xrpld/rpc/handlers/orderbook/NFTBuyOffers.h>
-
 #include <xrpld/rpc/Context.h>
-#include <xrpld/rpc/handlers/orderbook/NFTOffersCommon.h>
+#include <xrpld/rpc/handlers/orderbook/NFTOffersHelpers.h>
 
+#include <xrpl/basics/base_uint.h>
+#include <xrpl/json/json_value.h>
+#include <xrpl/protocol/ErrorCodes.h>
 #include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/jss.h>
 
-#include <rpcspec/Errors.hpp>
+namespace xrpl {
 
-#include <expected>
-
-namespace xrpl::rpc {
-
-NFTBuyOffersHandler::NFTBuyOffersHandler(JsonContext& context) : NFTOffersHandlerBase(context)
+json::Value
+doNFTBuyOffers(rpc::JsonContext& context)
 {
+    if (!context.params.isMember(jss::nft_id))
+        return rpc::missingFieldError(jss::nft_id);
+
+    UInt256 nftId;
+
+    if (!nftId.parseHex(context.params[jss::nft_id].asString()))
+        return rpc::invalidFieldError(jss::nft_id);
+
+    return enumerateNFTOffers(context, nftId, keylet::nftBuys(nftId));
 }
 
-std::expected<NFTBuyOffersHandler::Output, ::rpc::Status>
-NFTBuyOffersHandler::process(Input const& input) const
-{
-    return enumerateOffers(input, keylet::nftBuys(input.nftID));
-}
-
-}  // namespace xrpl::rpc
+}  // namespace xrpl

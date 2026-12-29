@@ -59,9 +59,9 @@
 #include <xrpl/protocol/SecretKey.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/UintTypes.h>
-#include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/tokens.h>
 #include <xrpl/server/LoadFeeTrack.h>
+#include <xrpl/server/Manifest.h>
 #include <xrpl/server/NetworkOPs.h>
 #include <xrpl/shamap/SHAMapItem.h>
 #include <xrpl/shamap/SHAMapMissingNode.h>
@@ -700,7 +700,7 @@ RCLConsensus::Adaptor::doAccept(
     stepStart = SteadyClock::now();
     BuildLedgerTimes buildTimes;
     std::int64_t txqUs = 0;
-    auto const built = buildLCL(
+    auto const builtLedger = buildLCL(
         prevLedger,
         retriableTxs,
         parsed,
@@ -712,6 +712,16 @@ RCLConsensus::Adaptor::doAccept(
         buildTimes,
         txqUs);
     auto const buildUs = perf::elapsedUs(stepStart);
+
+    // buildLCL logged why the build failed. Clear the building marker here,
+    // as consensusBuilt would have. LedgerMaster::checkAccept reads it.
+    if (!builtLedger)
+    {
+        ledgerMaster_.setBuildingLedger(0);
+        return;
+    }
+
+    auto const& built = *builtLedger;
 
     // Batched transactions this ledger applied or failed for good leave later positions.
     if (auto& batches = app_.getOverlay().txBatches(); batches.enabled())
@@ -1011,7 +1021,7 @@ RCLConsensus::Adaptor::notify(
     JLOG(j_.trace()) << "send status change to peer";
 }
 
-RCLCxLedger
+std::optional<RCLCxLedger>
 RCLConsensus::Adaptor::buildLCL(
     RCLCxLedger const& previousLedger,
     CanonicalTXSet& retriableTxs,
@@ -1024,25 +1034,40 @@ RCLConsensus::Adaptor::buildLCL(
     BuildLedgerTimes& times,
     std::int64_t& txqUs)
 {
-    std::shared_ptr<Ledger> built = [&] {
-        if (auto const replayData = ledgerMaster_.releaseReplay())
-        {
-            XRPL_ASSERT(
-                replayData->parent()->header().hash == previousLedger.id(),
-                "xrpl::RCLConsensus::Adaptor::buildLCL : parent hash match");
-            return buildLedger(*replayData, TapNone, app_, j_, &times);
-        }
-        return buildLedger(
-            previousLedger.ledger,
-            closeTime,
-            closeTimeCorrect,
-            closeResolution,
-            app_,
-            retriableTxs,
-            failedTxs,
-            j_,
-            &times);
-    }();
+    std::shared_ptr<Ledger> built;
+    auto replayData = ledgerMaster_.releaseReplay();
+    try
+    {
+        built = [&] {
+            if (replayData)
+            {
+                XRPL_ASSERT(
+                    replayData->parent()->header().hash == previousLedger.id(),
+                    "xrpl::RCLConsensus::Adaptor::buildLCL : parent hash match");
+                return buildLedger(*replayData, TapNone, app_, j_, &times);
+            }
+            return buildLedger(
+                previousLedger.ledger,
+                closeTime,
+                closeTimeCorrect,
+                closeResolution,
+                app_,
+                retriableTxs,
+                failedTxs,
+                j_,
+                &times);
+        }();
+    }
+    catch (std::exception const& ex)
+    {
+        // The ledger has not been stored, validated or switched to yet. Log the
+        // failure and return no ledger. Put the replay data back so the next
+        // attempt replays instead of silently building a normal ledger.
+        if (replayData)
+            ledgerMaster_.takeReplay(std::move(replayData));
+        JLOG(j_.fatal()) << "Could not build the consensus ledger: " << ex.what();
+        return std::nullopt;
+    }
 
     // Update fee computations based on accepted txs
     using namespace std::chrono_literals;
@@ -1143,9 +1168,9 @@ RCLConsensus::Adaptor::validate(RCLCxLedger const& ledger, RCLTxSet const& txns,
     auto const serialized = v->getSerialized();
 
     // suppress it if we receive it
-    app_.getHashRouter().addSuppression(sha512Half(makeSlice(serialized)));
+    app_.getHashRouter().addSuppression(validationUniqueId(makeSlice(serialized)));
 
-    handleNewValidation(app_, v, "local");
+    handleNewValidation(app_, v, "local", j_);
 
     // Broadcast to all our peers:
     protocol::TMValidation val;
@@ -1262,6 +1287,27 @@ RCLConsensus::Adaptor::preStartRound(RCLCxLedger const& prevLgr, HashSet<NodeID>
         }
     }
 
+    // If this node's operator publishes a manifest revoking the validator master
+    // key, or naming a different signing key for it, stop publishing validations.
+    // They will not be valid. Peers that have processed the manifest will not
+    // trust this node's validations until the node's configuration is updated to
+    // use the new manifest.
+    if (validating_ && validatorKeys_.keys)
+    {
+        auto const& keys = *validatorKeys_.keys;
+        auto const& manifests = app_.getValidatorManifests();
+        if (manifests.revoked(keys.masterPublicKey) ||
+            manifests.getSigningKey(keys.masterPublicKey) != keys.publicKey)
+        {
+            JLOG(j_.error()) << "Voluntarily bowing out of consensus process "
+                                "because this node's validator signing key is not the "
+                                "current signing key for master key "
+                             << toBase58(TokenType::NodePublic, keys.masterPublicKey)
+                             << "; restart with a current [validator_token].";
+            validating_ = false;
+        }
+    }
+
     bool const synced = app_.getOPs().getOperatingMode() == OperatingMode::FULL;
 
     if (validating_)
@@ -1299,18 +1345,18 @@ RCLConsensus::Adaptor::getValidLedgerIndex() const
     return ledgerMaster_.getValidLedgerIndex();
 }
 
-std::pair<std::size_t, HashSet<RCLConsensus::Adaptor::NodeKeyT>>
+std::pair<std::size_t, HashSet<RCLConsensus::Adaptor::NodeIDT>>
 RCLConsensus::Adaptor::getQuorumKeys() const
 {
     return app_.getValidators().getQuorumKeys();
 }
 
 std::size_t
-RCLConsensus::Adaptor::laggards(
+RCLConsensus::Adaptor::getLaggards(
     LedgerT::Seq const seq,
-    HashSet<RCLConsensus::Adaptor::NodeKeyT>& trustedKeys) const
+    HashSet<RCLConsensus::Adaptor::NodeIDT>& trustedNodes) const
 {
-    return app_.getValidations().laggards(seq, trustedKeys);
+    return app_.getValidations().laggards(seq, trustedNodes);
 }
 
 bool

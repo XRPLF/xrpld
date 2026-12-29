@@ -1,6 +1,7 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 
 #include <xrpld/app/consensus/RCLValidations.h>
+#include <xrpld/app/ledger/HeldTransactions.h>
 #include <xrpld/app/ledger/InboundLedger.h>
 #include <xrpld/app/ledger/InboundLedgers.h>
 #include <xrpld/app/ledger/LedgerPersistence.h>
@@ -9,7 +10,6 @@
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/SHAMapStore.h>
-#include <xrpld/app/misc/Transaction.h>
 #include <xrpld/app/misc/TxQ.h>
 #include <xrpld/app/misc/ValidatorList.h>
 #include <xrpld/core/Config.h>
@@ -37,7 +37,9 @@
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/AmendmentTable.h>
+#include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
+#include <xrpl/ledger/LedgerTiming.h>
 #include <xrpl/ledger/OrderBookDB.h>
 #include <xrpl/ledger/PendingSaves.h>
 #include <xrpl/ledger/View.h>
@@ -154,6 +156,8 @@ LedgerMaster::LedgerMaster(
     , journal_(journal)
     , perfJournal_(app.getJournal("Perf"))
     , ledgerHistory_(collector, app)
+    // A queued transaction is also held, so allow as many as the queue takes from one account.
+    , heldTransactions_(setupTxQ(app_.config()).maximumTxnPerAccount)
     , standalone_(app_.config().standalone())
     , fetchDepth_(app_.getSHAMapStore().clampFetchDepth(app_.config().fetchDepth))
     , ledgerHistorySize_(app_.config().ledgerHistory)
@@ -367,11 +371,21 @@ LedgerMaster::setPubLedger(std::shared_ptr<Ledger const> const& l)
     pubLedgerSeq_ = l->header().seq;
 }
 
-void
-LedgerMaster::addHeldTransaction(std::shared_ptr<Transaction> const& transaction)
+bool
+LedgerMaster::addHeldTransaction(
+    SignerCheckedTx const& transaction,
+    bool const local,
+    ReadView const& openLedger)
 {
     std::scoped_lock const lock(heldMutex_);
-    heldTransactions_.insert(transaction->getSTransaction());
+    return heldTransactions_.tryInsert(transaction, local, openLedger);
+}
+
+std::size_t
+LedgerMaster::getHeldTransactionCount() const
+{
+    std::scoped_lock const lock(heldMutex_);
+    return heldTransactions_.size();
 }
 
 // Validate a ledger's close time and sequence number if we're considering
@@ -381,6 +395,13 @@ bool
 LedgerMaster::canBeCurrent(std::shared_ptr<Ledger const> const& ledger)
 {
     XRPL_ASSERT(ledger, "xrpl::LedgerMaster::canBeCurrent : non-null input");
+
+    if (auto const& header = ledger->header(); !isValidTimeResolution(header.closeTimeResolution))
+    {
+        JLOG(journal_.warn()) << "Candidate for current ledger has invalid close time resolution: "
+                              << header.closeTimeResolution.count() << ", seq: " << header.seq;
+        return false;
+    }
 
     // Never jump to a candidate ledger that precedes our
     // last validated ledger
@@ -492,10 +513,9 @@ LedgerMaster::applyHeldTransactions()
     CanonicalTXSet const set = [this] {
         // VFALCO NOTE The hash for an open ledger is undefined so we use
         // something that is a reasonable substitute.
-        CanonicalTXSet set(app_.getOpenLedger().current()->header().parentHash);
+        auto const salt = app_.getOpenLedger().current()->header().parentHash;
         std::scoped_lock const lock(heldMutex_);
-        std::swap(heldTransactions_, set);
-        return set;
+        return heldTransactions_.take(salt);
     }();
 
     if (!set.empty())
@@ -787,6 +807,7 @@ LedgerMaster::getFetchPack(LedgerIndex missing, InboundLedger::Reason reason)
         tmBH.set_ledgerhash(haveHash->begin(), 32);
         auto const packet = std::make_shared<Message>(tmBH, protocol::mtGET_OBJECTS);
 
+        target->addObjectRequest({protocol::TMGetObjectByHash::otFETCH_PACK, *haveHash});
         target->send(packet);
         JLOG(journal_.trace()) << "Requested fetch pack for " << missing;
     }
@@ -1566,6 +1587,10 @@ LedgerMaster::isNewPathRequest()
 bool
 LedgerMaster::newOrderBookDB()
 {
+    // The books were rebuilt, so requests already serviced at the current
+    // ledger must be recomputed.
+    app_.getPathRequestManager().forceUpdateAll();
+
     std::unique_lock ml(mutex_);
     pathLedger_.reset();
 
@@ -2089,9 +2114,55 @@ LedgerMaster::doAdvance(std::unique_lock<std::recursive_mutex>& sl)
 }
 
 void
-LedgerMaster::addFetchPack(UInt256 const& hash, std::shared_ptr<Blob> data)
+LedgerMaster::addFetchPack(UInt256 const& hash, Slice data)
 {
-    fetchPacks_.canonicalizeReplaceClient(hash, data);
+    auto const bytes{data.size()};
+    if (bytes > kFetchPackMaxNodeBytes)
+    {
+        JLOG(journal_.debug()) << "addFetchPack: node " << hash << " of " << bytes
+                               << " bytes is too large to cache";
+        return;
+    }
+
+    // A node already cached is kept, so a copy sent again is not reserved for or copied.
+    if (fetchPacks_.touchIfExists(hash))
+        return;
+
+    // Reserve atomically, so nodes added at once cannot take the cache past its budget. A node
+    // that does not fit is never copied.
+    auto reserved{fetchPackBytes_.load()};
+    do
+    {
+        if (reserved + bytes > kFetchPackCacheBytes)
+        {
+            JLOG(journal_.debug()) << "addFetchPack: cache full, node " << hash << " of " << bytes
+                                   << " bytes not cached";
+            return;
+        }
+    } while (!fetchPackBytes_.compare_exchange_weak(reserved, reserved + bytes));
+
+    auto owned = std::unique_ptr<Blob>{};
+    try
+    {
+        owned = std::make_unique<Blob>(data.begin(), data.end());
+    }
+    // Only an allocation failure lands here.
+    // LCOV_EXCL_START
+    catch (...)
+    {
+        fetchPackBytes_.fetch_sub(bytes);
+        throw;
+    }
+    // LCOV_EXCL_STOP
+
+    // The node's deleter returns its bytes, however the cache drops it. It frees the node first, so
+    // the bytes reserved never fall below the node data held.
+    auto const release = [counter = &fetchPackBytes_, bytes](Blob* blob) {
+        std::default_delete<Blob>{}(blob);
+        counter->fetch_sub(bytes);
+    };
+    auto node{std::shared_ptr<Blob>(owned.release(), release)};
+    fetchPacks_.canonicalizeReplaceClient(hash, node);
 }
 
 std::optional<Blob>
@@ -2103,6 +2174,9 @@ LedgerMaster::getFetchPack(UInt256 const& hash)
         fetchPacks_.del(hash, false);
         if (hash == sha512Half(makeSlice(data)))
             return data;
+
+        JLOG(journal_.debug()) << "getFetchPack: cached node " << hash
+                               << " does not match its hash";
     }
     return std::nullopt;
 }
@@ -2249,7 +2323,8 @@ LedgerMaster::makeFetchPack(
         //  2. Add the nodes for the AccountStateMap of that ledger.
         //  3. If there are transactions, add the nodes for the
         //     transactions of the ledger.
-        //  4. If the FetchPack now contains at least 512 entries then stop.
+        //  4. If the FetchPack now contains at least kFetchPackTargetObjects
+        //     entries then stop.
         //  5. If not very much time has elapsed, then loop back and repeat
         //     the same process adding the previous ledger to the FetchPack.
         do
@@ -2270,14 +2345,15 @@ LedgerMaster::makeFetchPack(
                 obj->set_ledgerseq(lSeq);
             }
 
-            populateFetchPack(want->stateMap(), &have->stateMap(), 16384, &reply, lSeq);
+            populateFetchPack(
+                want->stateMap(), &have->stateMap(), kFetchPackStateNodes, &reply, lSeq);
 
             // We use nullptr here because transaction maps are per ledger
             // and so the requestor is unlikely to already have it.
             if (want->header().txHash.isNonZero())
-                populateFetchPack(want->txMap(), nullptr, 512, &reply, lSeq);
+                populateFetchPack(want->txMap(), nullptr, kFetchPackTxNodes, &reply, lSeq);
 
-            if (reply.objects().size() >= 512)
+            if (reply.objects().size() >= kFetchPackTargetObjects)
                 break;
 
             have = std::move(want);
@@ -2301,6 +2377,12 @@ std::size_t
 LedgerMaster::getFetchPackCacheSize() const
 {
     return fetchPacks_.getCacheSize();
+}
+
+std::size_t
+LedgerMaster::getFetchPackCacheBytes() const
+{
+    return fetchPackBytes_.load();
 }
 
 // Returns the minimum ledger sequence in SQL database, if any.

@@ -379,7 +379,8 @@ public:
      * @return A pair with the `TER` and a `bool` indicating
      *         whether or not the transaction was applied to
      *         the open ledger. If the transaction is queued,
-     *         will return `{ terQUEUED, false }`.
+     *         will return `{ terQUEUED, false }`. If an exception
+     *         is thrown, returns `{ tefEXCEPTION, false }`.
      */
     ApplyResult
     apply(
@@ -1124,7 +1125,8 @@ private:
 
 /**
  * Compute the fee level that a transaction pays.
- * @return The fee level paid, or the error reported by `calculateBaseFee`.
+ * @return The fee level paid, or `temBAD_FEE` if `tx`'s `Fee` is not a native (XRP) amount, or the
+ * error reported by `calculateBaseFee`.
  */
 std::expected<FeeLevel64, TER>
 getFeeLevelPaid(ReadView const& view, STTx const& tx);

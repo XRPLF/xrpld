@@ -287,7 +287,9 @@ TxBatchStore::selectionLocked(LedgerIndex closingSeq) const
     std::ranges::sort(candidates);
 
     // A prefix of one total order, so validators holding the same batches cut at the same one.
-    Selection out{.closingSeq = closingSeq, .generation = generation_};
+    Selection out;
+    out.closingSeq = closingSeq;
+    out.generation = generation_;
     HashSet<uint256> counted;
     for (auto const& [_, digest] : candidates)
     {

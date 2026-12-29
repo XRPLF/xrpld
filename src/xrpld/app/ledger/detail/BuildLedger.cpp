@@ -14,6 +14,8 @@
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/ApplyView.h>
+#include <xrpl/ledger/BuildReadView.h>
+#include <xrpl/ledger/CachedView.h>
 #include <xrpl/ledger/CanonicalTXSet.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/OpenView.h>
@@ -91,13 +93,24 @@ buildLedgerImpl(
 
     std::chrono::steady_clock::time_point stepStart;
     {
-        // Reads go through CachedSLEs by digest; built is unchanged until accum.apply.
-        CachedLedger const base(built, app.getCachedSLEs());
-        // Freed on a job once applied; destroying a view does not read its base, so it may
-        // outlive `base`.
-        auto accum = std::make_shared<OpenView>(&base);
+        // Parallel apply reads base from several threads, so it reads through the shared
+        // CachedSLEs; a serial build reads through a BuildReadView. built is unchanged until
+        // accum.apply.
+        auto const base = [&]() -> std::shared_ptr<ReadView const> {
+            if (app.config().parallelApplyEnabled)
+                return std::make_shared<CachedLedger const>(built, app.getCachedSLEs());
+
+            auto const maxEntries = app.config().ledgerBuildEntryCacheMaxEntries.value_or(
+                BuildReadView::kDefaultMaxEntries);
+            if (maxEntries == 0)
+                return built;
+
+            return std::make_shared<BuildReadView const>(*built, maxEntries);
+        }();
+        // Freed on a job once applied; it holds base until then.
+        auto accum = std::make_shared<OpenView>(base.get(), base);
         XRPL_ASSERT(!accum->open(), "xrpl::buildLedgerImpl : valid ledger state");
-        applyTxs(*accum, base);
+        applyTxs(*accum, *base);
         stepStart = std::chrono::steady_clock::now();
         accum->apply(*built, workers);
         if (times)

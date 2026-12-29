@@ -80,6 +80,7 @@ words:
   - clawbacks
   - clippy
   - cmaketoolchain
+  - cofactor
   - coeffs
   - coldwallet
   - compr
@@ -198,6 +199,7 @@ words:
   - mptokens
   - mpts
   - mtgox
+  - mudhra
   - multisig
   - multisign
   - multisigned
@@ -230,6 +232,7 @@ words:
   - ostr
   - otool
   - oxalica
+  - packable
   - pargs
   - partitioner
   - paychan
@@ -320,6 +323,7 @@ words:
   - sttx
   - stvar
   - stvector
+  - stxchainattestations
   - summands
   - superpeer
   - superpeers
@@ -381,6 +385,7 @@ words:
   - writeme
   - wsrch
   - wthread
+  - xbridge
   - xchain
   - xcrun
   - ximinez

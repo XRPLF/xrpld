@@ -1296,7 +1296,11 @@ SHAMap::flushRootParallel(
             continue;
         auto child = root->getChild(branch);
         if (child && (child->cowid() != 0))
-            subtrees.push_back({.branch = branch, .child = std::move(child)});
+        {
+            auto& sub = subtrees.emplace_back();
+            sub.branch = branch;
+            sub.child = std::move(child);
+        }
     }
     if (subtrees.size() < 2)
         return {};

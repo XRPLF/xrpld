@@ -288,8 +288,20 @@ class WriteBatch_test : public beast::unit_test::Suite
             return std::numeric_limits<std::size_t>::max();
         }
 
+        [[nodiscard]] static bool
+        cluster()
+        {
+            return false;
+        }
+
         void
-        onMessageUnknown(std::uint16_t)
+        onMessageUnknown(std::uint16_t, std::size_t)
+        {
+            ++unexpected;
+        }
+
+        void
+        onMessageRejected(std::uint16_t, RejectedSize const&, MessageRejection)
         {
             ++unexpected;
         }
@@ -398,18 +410,15 @@ class WriteBatch_test : public beast::unit_test::Suite
     {
         Received received;
         boost::beast::multi_buffer readBuffer;
-        auto hint = tuning::kReadBufferBytes;
         std::function<void(boost::system::error_code const&, std::size_t)> onRead;
         onRead = [&](boost::system::error_code const& ec, std::size_t n) {
             if (ec)
                 return;
             received.largestRead = std::max(received.largestRead, n);
             readBuffer.commit(n);
-            hint = tuning::kReadBufferBytes;
             while (readBuffer.size() > 0)
             {
-                auto const [consumed, invokeEc] =
-                    invokeProtocolMessage(readBuffer.data(), handler, hint);
+                auto const [consumed, invokeEc] = invokeProtocolMessage(readBuffer.data(), handler);
                 if (invokeEc)
                 {
                     received.parseEc = invokeEc;
@@ -421,8 +430,7 @@ class WriteBatch_test : public beast::unit_test::Suite
             }
             if (handler.indexes.size() < count)
             {
-                receiver.async_read_some(
-                    readBuffer.prepare(std::max(tuning::kReadBufferBytes, hint)), onRead);
+                receiver.async_read_some(readBuffer.prepare(tuning::kReadBufferBytes), onRead);
             }
         };
         receiver.async_read_some(readBuffer.prepare(tuning::kReadBufferBytes), onRead);
@@ -504,7 +512,8 @@ class WriteBatch_test : public beast::unit_test::Suite
             work.reset();
         }
 
-        IndexReceiver handler{.compression = d.compression};
+        IndexReceiver handler;
+        handler.compression = d.compression;
         auto const received = receive(receiver, receiverContext, handler, kMessages);
 
         // Closing the far end fails any write still waiting, so the sender's context stops.

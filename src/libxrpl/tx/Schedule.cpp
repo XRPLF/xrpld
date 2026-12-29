@@ -148,7 +148,8 @@ scheduleApply(
                 return a.txns.front()->getTransactionID() < b.txns.front()->getTransactionID();
             });
         sched.waves.push_back(std::move(wave));
-        wave = ScheduleWave{.firstPosition = end};
+        wave = ScheduleWave{};
+        wave.firstPosition = end;
         firstDeclarer.clear();
     };
 

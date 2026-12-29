@@ -13,9 +13,6 @@
 #include <xrpld/rpc/handlers/account/AccountOffers.h>
 #include <xrpld/rpc/handlers/ledger/Ledger.h>
 #include <xrpld/rpc/handlers/orderbook/BookChanges.h>
-#include <xrpld/rpc/handlers/orderbook/DepositAuthorized.h>
-#include <xrpld/rpc/handlers/orderbook/NFTBuyOffers.h>
-#include <xrpld/rpc/handlers/orderbook/NFTSellOffers.h>
 #include <xrpld/rpc/handlers/server_info/Version.h>
 #include <xrpld/rpc/handlers/transaction/TransactionEntry.h>
 
@@ -227,7 +224,7 @@ constexpr auto kHandlerArray = std::to_array<Handler>({
     },
     {
         .name = method::kDepositAuthorized,
-        .valueMethod = Method::of<&handle<DepositAuthorizedHandler>>(),
+        .valueMethod = Method::of<&byRef<&doDepositAuthorized>>(),
         .role = Role::USER,
         .condition = Condition::NoCondition,
     },
@@ -347,14 +344,14 @@ constexpr auto kHandlerArray = std::to_array<Handler>({
     },
     {
         .name = method::kNftBuyOffers,
-        .valueMethod = Method::of<&handle<NFTBuyOffersHandler>>(),
+        .valueMethod = Method::of<&byRef<&doNFTBuyOffers>>(),
         .role = Role::USER,
         .condition = Condition::NoCondition,
         .hasCommandLineForm = false,
     },
     {
         .name = method::kNftSellOffers,
-        .valueMethod = Method::of<&handle<NFTSellOffersHandler>>(),
+        .valueMethod = Method::of<&byRef<&doNFTSellOffers>>(),
         .role = Role::USER,
         .condition = Condition::NoCondition,
         .hasCommandLineForm = false,
@@ -369,7 +366,7 @@ constexpr auto kHandlerArray = std::to_array<Handler>({
     {
         .name = method::kOwnerInfo,
         .valueMethod = Method::of<&byRef<&doOwnerInfo>>(),
-        .role = Role::USER,
+        .role = Role::ADMIN,
         .condition = Condition::NeedsCurrentLedger,
     },
     {

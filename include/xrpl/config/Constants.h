@@ -13,6 +13,7 @@ struct Sections
     static constexpr auto kCrawl = "crawl";
     static constexpr auto kDatabasePath = "database_path";
     static constexpr auto kDebugLogfile = "debug_logfile";
+    static constexpr auto kDisabledPublicRpcs = "disabled_public_rpcs";
     static constexpr auto kElbSupport = "elb_support";
     static constexpr auto kFeatures = "features";
     static constexpr auto kFeeDefault = "fee_default";
@@ -23,9 +24,11 @@ struct Sections
     static constexpr auto kIoWorkers = "io_workers";
     static constexpr auto kIps = "ips";
     static constexpr auto kIpsFixed = "ips_fixed";
+    static constexpr auto kLedgerBuild = "ledger_build";
     static constexpr auto kLedgerHistory = "ledger_history";
     static constexpr auto kLedgerReplay = "ledger_replay";
     static constexpr auto kLedgerTxTables = "ledger_tx_tables";
+    static constexpr auto kLocalLoadFeeUpdates = "local_load_fee_updates";
     static constexpr auto kMaxSubscriptionsPerConnection = "max_subscriptions_per_connection";
     static constexpr auto kMaxTransactions = "max_transactions";
     static constexpr auto kNetworkId = "network_id";
@@ -130,6 +133,7 @@ struct Keys
     static constexpr auto kLimit = "limit";
     static constexpr auto kLinearAccept = "linear_accept";
     static constexpr auto kLogInterval = "log_interval";
+    static constexpr auto kMaxCachedItems = "max_cached_items";
     static constexpr auto kMaxDeferredObjects = "max_deferred_objects";
     static constexpr auto kMaxDivergedTime = "max_diverged_time";
     static constexpr auto kMaxLedgerCountsToStore = "max_ledger_counts_to_store";

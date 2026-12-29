@@ -237,7 +237,9 @@ TEST(Schedule, groups_are_pairwise_independent)
         for (std::size_t i = 1; i < g.txns.size(); ++i)
         {
             if (g.txns[i]->getAccountID(sfAccount) == g.txns[i - 1]->getAccountID(sfAccount))
+            {
                 EXPECT_LT(g.txns[i - 1]->getSeqProxy().value(), g.txns[i]->getSeqProxy().value());
+            }
         }
     }
 

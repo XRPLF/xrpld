@@ -10,6 +10,7 @@
 #include <xrpl/server/NetworkOPs.h>
 
 #include <chrono>
+#include <expected>
 #include <functional>
 #include <memory>
 
@@ -91,6 +92,15 @@ using ProcessTransactionFn = std::function<void(
  */
 ProcessTransactionFn
 getProcessTxnFn(Application& app, resource::Consumer const& client);
+
+/**
+ * Read the optional `fail_hard` request field.
+ *
+ * @return The requested FailHard mode, or an invalidParams error if
+ *         `fail_hard` is present but not a boolean.
+ */
+std::expected<NetworkOPs::FailHard, json::Value>
+getFailHard(json::Value const& params);
 
 /**
  * Returns a json::ValueType::Object.

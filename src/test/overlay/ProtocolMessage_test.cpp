@@ -1,11 +1,15 @@
 #include <xrpld/overlay/Compression.h>
 #include <xrpld/overlay/Message.h>
+#include <xrpld/overlay/detail/MessageLimits.h>
+#include <xrpld/overlay/detail/MessageRejection.h>
 #include <xrpld/overlay/detail/ProtocolMessage.h>
 
 #include <xrpl/beast/unit_test/suite.h>
 
 #include <boost/asio/buffer.hpp>
 #include <boost/system/errc.hpp>
+
+#include <google/protobuf/message.h>
 
 #include <xrpl.pb.h>
 
@@ -29,6 +33,8 @@ class ProtocolMessage_test : public beast::unit_test::Suite
         int beginCount = 0;
         int messageCount = 0;
         int endCount = 0;
+        int rejectedCount = 0;
+        std::optional<MessageRejection> lastRejection;
         int unknownCount = 0;
         std::uint16_t lastType = 0;
         std::string lastRawTransaction;
@@ -40,9 +46,17 @@ class ProtocolMessage_test : public beast::unit_test::Suite
         }
 
         void
-        onMessageUnknown(std::uint16_t type)
+        onMessageUnknown(std::uint16_t type, std::size_t)
         {
             ++unknownCount;
+            lastType = type;
+        }
+
+        void
+        onMessageRejected(std::uint16_t type, RejectedSize const&, MessageRejection rejection)
+        {
+            ++rejectedCount;
+            lastRejection = rejection;
             lastType = type;
         }
 
@@ -82,6 +96,12 @@ class ProtocolMessage_test : public beast::unit_test::Suite
         maxManifestsMessageSize()
         {
             return std::numeric_limits<std::size_t>::max();
+        }
+
+        [[nodiscard]] static bool
+        cluster()
+        {
+            return false;
         }
     };
 
@@ -163,8 +183,7 @@ class ProtocolMessage_test : public beast::unit_test::Suite
     invoke(std::vector<std::uint8_t> const& buffer, TestHandler& handler)
     {
         auto const seq = std::array<boost::asio::const_buffer, 1>{boost::asio::buffer(buffer)};
-        auto hint = 0uz;
-        return invokeProtocolMessage(seq, handler, hint);
+        return invokeProtocolMessage(seq, handler);
     }
 
     void
@@ -229,6 +248,88 @@ class ProtocolMessage_test : public beast::unit_test::Suite
             kMaximumPingMessageSize + 1 - kMinimumPingSizeCompressedWithEmptyUnknownField, true);
         runLocalTest(
             (2 * kMaximumPingMessageSize) - kMinimumPingSizeCompressedWithEmptyUnknownField, true);
+    }
+
+    static protocol::TMGetTxBatches
+    makeGetTxBatches(std::size_t digests)
+    {
+        protocol::TMGetTxBatches get;
+        for (std::size_t i = 0; i < digests; ++i)
+            get.add_digests(std::string(32, 'd'));
+        return get;
+    }
+
+    // A framed message of a type withMessageType names reaches the handler's onMessage.
+    void
+    expectDispatched(::google::protobuf::Message const& message, protocol::MessageType type)
+    {
+        auto const buffer = Message{message, type}.getBuffer(compression::Compressed::Off);
+        auto handler = TestHandler{};
+        auto const [bytes, ec] = invoke(buffer, handler);
+
+        BEAST_EXPECTS(!ec, ec.message());
+        BEAST_EXPECTS(bytes == buffer.size(), std::to_string(bytes));
+        BEAST_EXPECTS(handler.messageCount == 1, std::to_string(handler.messageCount));
+        BEAST_EXPECTS(handler.unknownCount == 0, std::to_string(handler.unknownCount));
+        BEAST_EXPECTS(handler.rejectedCount == 0, std::to_string(handler.rejectedCount));
+        BEAST_EXPECTS(
+            handler.lastType == static_cast<std::uint16_t>(type), std::to_string(handler.lastType));
+    }
+
+    void
+    testTxBatchDispatched()
+    {
+        testcase("TMTxBatch dispatched");
+
+        protocol::TMTxBatch batch;
+        batch.set_authorkey(std::string(33, 'k'));
+        batch.set_sequence(1);
+        batch.set_ledgerseq(2);
+        batch.add_transactions(std::string(200, 't'));
+        batch.set_signature(std::string(70, 's'));
+        expectDispatched(batch, protocol::mtTX_BATCH);
+    }
+
+    void
+    testBatchAckDispatched()
+    {
+        testcase("TMBatchAck dispatched");
+
+        protocol::TMBatchAck ack;
+        ack.set_digest(std::string(32, 'd'));
+        ack.set_validatorkey(std::string(33, 'k'));
+        ack.set_signature(std::string(70, 's'));
+        ack.set_ledgerseq(2);
+        expectDispatched(ack, protocol::mtBATCH_ACK);
+    }
+
+    void
+    testGetTxBatchesDispatched()
+    {
+        testcase("TMGetTxBatches of the most digests dispatched");
+
+        expectDispatched(
+            makeGetTxBatches(MessageLimitsBase::kMaxGetTxBatchDigests), protocol::mtGET_TX_BATCHES);
+    }
+
+    void
+    testGetTxBatchesOverDigestLimitRejected()
+    {
+        testcase("TMGetTxBatches of one digest too many rejected");
+
+        auto const buffer =
+            Message{
+                makeGetTxBatches(MessageLimitsBase::kMaxGetTxBatchDigests + 1),
+                protocol::mtGET_TX_BATCHES}
+                .getBuffer(compression::Compressed::Off);
+        auto handler = TestHandler{};
+        auto const [bytes, ec] = invoke(buffer, handler);
+
+        BEAST_EXPECTS(!ec, ec.message());
+        BEAST_EXPECTS(handler.messageCount == 0, std::to_string(handler.messageCount));
+        BEAST_EXPECTS(handler.unknownCount == 0, std::to_string(handler.unknownCount));
+        BEAST_EXPECTS(handler.rejectedCount == 1, std::to_string(handler.rejectedCount));
+        BEAST_EXPECT(handler.lastRejection == MessageRejection::TooManyEntries);
     }
 
     void
@@ -318,8 +419,7 @@ class ProtocolMessage_test : public beast::unit_test::Suite
             seq.emplace_back(wire.data() + from, wire.size() - from);
 
             auto handler = TestHandler{};
-            auto hint = 0uz;
-            auto const [bytes, ec] = invokeProtocolMessage(seq, handler, hint);
+            auto const [bytes, ec] = invokeProtocolMessage(seq, handler);
             BEAST_EXPECT(!ec);
             BEAST_EXPECT(bytes == first.size());
             BEAST_EXPECT(handler.messageCount == 1);
@@ -327,7 +427,7 @@ class ProtocolMessage_test : public beast::unit_test::Suite
 
             auto const rest = std::array<boost::asio::const_buffer, 1>{
                 boost::asio::buffer(wire.data() + first.size(), second.size())};
-            auto const [restBytes, restEc] = invokeProtocolMessage(rest, handler, hint);
+            auto const [restBytes, restEc] = invokeProtocolMessage(rest, handler);
             BEAST_EXPECT(!restEc);
             BEAST_EXPECT(restBytes == second.size());
             BEAST_EXPECT(handler.messageCount == 2);
@@ -342,6 +442,10 @@ class ProtocolMessage_test : public beast::unit_test::Suite
     {
         testOversizedPingRejected();
         testOversizedPingRejectedFromHeaderAlone();
+        testTxBatchDispatched();
+        testBatchAckDispatched();
+        testGetTxBatchesDispatched();
+        testGetTxBatchesOverDigestLimitRejected();
         testNormalPingDispatched();
         testPingWithSmallUnknownFieldDispatched();
         testBackToBackMessages();

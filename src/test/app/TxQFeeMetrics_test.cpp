@@ -233,6 +233,48 @@ class TxQFeeMetrics_test : public beast::unit_test::Suite
     }
 
     void
+    testUnparsableLeaf()
+    {
+        testcase("a transaction leaf that fails to parse is left out of the median");
+        using namespace jtx;
+        Env env(*this);
+        Account const alice{"alice"}, bob{"bob"};
+        env.fund(XRP(100'000), alice, bob);
+        env.close();
+
+        // A closed ledger of three payments, each with metadata of no fields, and one leaf whose
+        // transaction is a single zero byte.
+        auto const closed = env.app().getLedgerMaster().getClosedLedger();
+        auto ledger = std::make_shared<Ledger>(
+            *closed, closed->header().closeTime + closed->header().closeTimeResolution);
+        auto const aliceSeq = env.seq(alice);
+        std::vector<std::uint64_t> const fees{40'000, 50'000, 60'000};
+        for (std::size_t i = 0; i < fees.size(); ++i)
+        {
+            auto const jt = env.jt(pay(alice, bob, XRP(1)), Fee(fees[i]), Seq(aliceSeq + i));
+            auto const txn = std::make_shared<Serializer const>(jt.stx->getSerializer());
+            ledger->rawTxInsert(
+                jt.stx->getTransactionID(), txn, std::make_shared<Serializer const>());
+        }
+        auto garbage = std::make_shared<Serializer>();
+        garbage->add8(0);
+        ledger->rawTxInsert(TxID{1}, garbage, std::make_shared<Serializer const>());
+
+        auto& txq = env.app().getTxQ();
+        try
+        {
+            txq.processClosedLedger(env.app(), *ledger, false);
+            // Levels 1,024,000, 1,280,000 and 1,536,000; the median is the second.
+            auto const median = txq.getMetrics(*env.current()).medFeeLevel;
+            BEAST_EXPECTS(median == FeeLevel64{1'280'000}, to_string(median));
+        }
+        catch (std::exception const& e)
+        {
+            fail(std::string{"processClosedLedger threw on an unparsable leaf: "} + e.what());
+        }
+    }
+
+    void
     testMetadataNotRead()
     {
         testcase("fee metrics read no transaction metadata");
@@ -359,6 +401,7 @@ public:
     run() override
     {
         testKnownAnswer();
+        testUnparsableLeaf();
         testMetadataNotRead();
         testCountingView();
         testParsedTxs();

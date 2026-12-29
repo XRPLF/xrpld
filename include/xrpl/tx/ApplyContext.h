@@ -13,7 +13,6 @@
 #include <xrpl/protocol/STAmount.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
-#include <xrpl/protocol/TxMeta.h>
 #include <xrpl/protocol/XRPAmount.h>
 
 #include <cstddef>
@@ -105,8 +104,11 @@ public:
 
     /**
      * Apply the transaction result to the base.
+     *
+     * If the outcome says the metadata is too large to record, nothing was
+     * written. Call discard() before touching the view again.
      */
-    std::optional<TxMeta> apply(TER);
+    [[nodiscard]] ApplyOutcome apply(TER);
 
     /**
      * Get the number of unapplied changes.
@@ -146,6 +148,7 @@ public:
         XRPL_ASSERT(
             view_.has_value(),
             "xrpl::ApplyContext::getApplyViewContext : view_ emplaced in constructor");
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access) view_ emplaced in constructor
         return {.view = *view_, .tx = tx};
     }
 

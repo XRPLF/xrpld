@@ -53,7 +53,7 @@
 #include <xrpl/resource/Charge.h>
 #include <xrpl/resource/Fees.h>
 #include <xrpl/resource/ResourceManager.h>
-#include <xrpl/resource/detail/Tuning.h>
+#include <xrpl/resource/Tuning.h>
 #include <xrpl/server/NetworkOPs.h>
 #include <xrpl/shamap/SHAMap.h>
 #include <xrpl/shamap/SHAMapMissingNode.h>

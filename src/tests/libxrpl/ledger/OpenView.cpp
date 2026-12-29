@@ -329,7 +329,9 @@ TEST(OpenView, random_raw_writes_match_a_model)
         auto const it = model.state.find(probe);
         ASSERT_EQ(sle != nullptr, it != model.state.end());
         if (sle)
+        {
             EXPECT_EQ(bytes(*sle), it->second);
+        }
         EXPECT_EQ(view.exists(Keylet(ltACCOUNT_ROOT, probe)), it != model.state.end());
         EXPECT_EQ(view.succ(probe), modelSucc(model, probe, std::nullopt));
         auto const last = randomKey(rng);
@@ -340,7 +342,9 @@ TEST(OpenView, random_raw_writes_match_a_model)
         auto const modelUpper = model.state.upper_bound(probe);
         ASSERT_EQ(upper == view.sles.end(), modelUpper == model.state.end());
         if (modelUpper != model.state.end())
+        {
             EXPECT_EQ((*upper)->key(), modelUpper->first);
+        }
 
         if (step % 2000 == 0)
             expectMatches(view, model);

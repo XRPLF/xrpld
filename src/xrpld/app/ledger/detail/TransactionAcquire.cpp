@@ -9,6 +9,7 @@
 
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/core/Job.h>
 #include <xrpl/server/NetworkOPs.h>
@@ -24,6 +25,7 @@
 #include <cstddef>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -91,7 +93,7 @@ TransactionAcquire::done()
 }
 
 void
-TransactionAcquire::onTimer(bool progress, ScopedLockType&)
+TransactionAcquire::onTimer(bool const progress, ScopedLockType&)
 {
     if (timeouts_ > kMaxTimeouts)
     {
@@ -100,10 +102,18 @@ TransactionAcquire::onTimer(bool progress, ScopedLockType&)
         return;
     }
 
-    if (timeouts_ >= kNormTimeouts)
+    bool const askAgain{std::exchange(askOnTimer_, false)};
+    // A reply that added nothing asks every peer only once a tick passes without progress, so the
+    // peer being asked is not hedged against while it delivers.
+    bool const afterDuplicate{!progress && std::exchange(askAfterDuplicate_, false)};
+    if (askAgain || afterDuplicate || timeouts_ >= kNormTimeouts)
         trigger(nullptr);
 
-    addPeers(1);
+    // A tick without progress also asks peers that did not announce the set. A hub that relays a
+    // proposal it does not trust never announces the set, and an announcer may never send it.
+    addPeers(
+        peerSet_->getPeerIds().empty() ? startPeers_ : 1,
+        progress ? PeerSet::Candidates::WithItem : PeerSet::Candidates::Any);
 }
 
 std::weak_ptr<TimeoutCounter>
@@ -113,7 +123,7 @@ TransactionAcquire::pmDowncast()
 }
 
 void
-TransactionAcquire::trigger(std::shared_ptr<Peer> const& peer)
+TransactionAcquire::trigger(std::shared_ptr<Peer> const& peer, bool const ask)
 {
     if (complete_)
     {
@@ -128,6 +138,9 @@ TransactionAcquire::trigger(std::shared_ptr<Peer> const& peer)
 
     if (!haveRoot_)
     {
+        if (!ask)
+            return;
+
         JLOG(journal_.trace()) << "TransactionAcquire::trigger " << (peer ? "havePeer" : "noPeer")
                                << " no root";
         protocol::TMGetLedger tmGL;
@@ -139,7 +152,7 @@ TransactionAcquire::trigger(std::shared_ptr<Peer> const& peer)
             tmGL.set_querytype(protocol::qtINDIRECT);
 
         *tmGL.add_nodeids() = SHAMapNodeID().getRawString();
-        peerSet_->sendRequest(tmGL, peer);
+        sendLedgerDataRequest(app_, *peerSet_, hash_, tmGL, peer);
     }
     else if (!map_->isValid())
     {
@@ -149,9 +162,10 @@ TransactionAcquire::trigger(std::shared_ptr<Peer> const& peer)
     else
     {
         ConsensusTransSetSF sf(app_, app_.getTempNodeCache());
-        // [overlay] txset_request_nodes per request; a peer answers up to 8192 in one reply.
-        auto const nodes =
-            map_->getMissingNodes(static_cast<int>(app_.config().overlayTxSetRequestNodes), &sf);
+        // Without asking, only whether any node is missing matters. Asking, [overlay]
+        // txset_request_nodes per request; a peer answers up to 8192 in one reply.
+        auto const nodes = map_->getMissingNodes(
+            ask ? static_cast<int>(app_.config().overlayTxSetRequestNodes) : 1, &sf);
 
         if (nodes.empty())
         {
@@ -168,6 +182,9 @@ TransactionAcquire::trigger(std::shared_ptr<Peer> const& peer)
             return;
         }
 
+        if (!ask)
+            return;
+
         protocol::TMGetLedger tmGL;
         tmGL.set_ledgerhash(hash_.begin(), hash_.size());
         tmGL.set_itype(protocol::liTS_CANDIDATE);
@@ -179,14 +196,15 @@ TransactionAcquire::trigger(std::shared_ptr<Peer> const& peer)
         {
             *tmGL.add_nodeids() = node.first.getRawString();
         }
-        peerSet_->sendRequest(tmGL, peer);
+        sendLedgerDataRequest(app_, *peerSet_, hash_, tmGL, peer);
     }
 }
 
 SHAMapAddNode
 TransactionAcquire::takeNodes(
     std::vector<std::pair<SHAMapNodeID, SHAMapTreeNodePtr>> data,
-    std::shared_ptr<Peer> const& peer)
+    std::shared_ptr<Peer> const& peer,
+    bool const requested)
 {
     ScopedLockType const sl(mtx_);
 
@@ -209,6 +227,7 @@ TransactionAcquire::takeNodes(
 
         ConsensusTransSetSF sf(app_, app_.getTempNodeCache());
 
+        SHAMapAddNode san;
         for (auto& d : data)
         {
             if (d.first.isRoot())
@@ -216,45 +235,73 @@ TransactionAcquire::takeNodes(
                 if (haveRoot_)
                 {
                     JLOG(journal_.debug()) << "Got root TXS node, already have it";
+                    san.incDuplicate();
                 }
-                else if (!map_->addRootNode(SHAMapHash{hash_}, std::move(d.second), nullptr)
-                              .isGood())
+                else if (
+                    auto const result =
+                        map_->addRootNode(SHAMapHash{hash_}, std::move(d.second), nullptr);
+                    !result.isGood())
                 {
-                    JLOG(journal_.warn()) << "TX acquire got bad root node for TX set " << hash_
-                                          << " from peer " << peer->id();
+                    JLOG(ledgerDataStream(journal_, requested))
+                        << "TX acquire got bad root node for TX set " << hash_ << " from peer "
+                        << peer->id();
                     return SHAMapAddNode::invalid();
                 }
                 else
                 {
                     haveRoot_ = true;
+                    san += result;
                 }
             }
-            else if (!map_->addKnownNode(d.first, std::move(d.second), &sf).isGood())
+            else if (
+                auto const result = map_->addKnownNode(d.first, std::move(d.second), &sf);
+                !result.isGood())
             {
-                JLOG(journal_.warn()) << "TX acquire got bad non-root node " << d.first
-                                      << " for TX set " << hash_ << " from peer " << peer->id();
+                JLOG(ledgerDataStream(journal_, requested))
+                    << "TX acquire got bad non-root node " << d.first << " for TX set " << hash_
+                    << " from peer " << peer->id();
                 return SHAMapAddNode::invalid();
+            }
+            else
+            {
+                san += result;
             }
         }
 
-        trigger(peer);
+        // Nodes already held are not progress. Another peer may have sent them first, so a reply
+        // has the next tick without progress ask every peer once, however many copies arrive.
+        // Hooking them can still attach missing nodes from the cache, so whether the set is now
+        // complete is checked, without asking anyone.
+        if (!san.isUseful())
+        {
+            if (requested)
+                askAfterDuplicate_ = true;
+            trigger(peer, false);
+            return SHAMapAddNode::duplicate();
+        }
+
         progress_ = true;
+        // Only a peer whose data answers a request is asked for the rest; otherwise the next tick
+        // asks every peer.
+        askOnTimer_ = !requested;
+        trigger(peer, requested);
         return SHAMapAddNode::useful();
     }
     catch (std::exception const& ex)
     {
-        JLOG(journal_.error()) << "Peer " << peer->id()
-                               << " sent us junky transaction node data: " << ex.what();
+        JLOG(ledgerDataStream(journal_, requested, beast::Severity::Error))
+            << "Peer " << peer->id() << " sent us junky transaction node data: " << ex.what();
         return SHAMapAddNode::invalid();
     }
 }
 
 void
-TransactionAcquire::addPeers(std::size_t limit)
+TransactionAcquire::addPeers(std::size_t limit, PeerSet::Candidates const candidates)
 {
     peerSet_->addPeers(
         limit,
         [this](auto peer) { return peer->hasTxSet(hash_); },
+        candidates,
         [this](auto peer) { trigger(peer); });
 }
 
@@ -263,18 +310,40 @@ TransactionAcquire::init(int numPeers)
 {
     ScopedLockType sl(mtx_);
 
-    addPeers(numPeers);
+    startPeers_ = static_cast<std::size_t>(numPeers);
+    addPeers(startPeers_, PeerSet::Candidates::WithItem);
 
     setTimer(sl);
+}
+
+bool
+TransactionAcquire::wantsNodes() const
+{
+    // A held lock means a job is taking nodes or the timer is running, so the set is almost
+    // certainly still being acquired; takeNodes() checks again under the lock.
+    ScopedLockType const sl{mtx_, std::try_to_lock};
+    if (!sl.owns_lock())
+        return true;
+    return !isDone();
 }
 
 void
 TransactionAcquire::stillNeed()
 {
-    ScopedLockType const sl(mtx_);
+    ScopedLockType sl(mtx_);
 
     timeouts_ = std::min<int>(timeouts_, kNormTimeouts);
+
+    // A running acquisition keeps the wait it has, rather than restarting it for every consensus
+    // round that asks for the set again.
+    if (!failed_)
+        return;
+
     failed_ = false;
+
+    // setTimer() replaces any pending wait; a timer job already queued re-arms this same timer, so
+    // one chain remains.
+    setTimer(sl);
 }
 
 }  // namespace xrpl

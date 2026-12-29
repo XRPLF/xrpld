@@ -946,7 +946,8 @@ class OpenLedger_test : public beast::unit_test::Suite
         BEAST_EXPECT(field(f, "parallel") == "0");
         BEAST_EXPECT(field(f, "groups") == "0");
         auto const open = fx.ol->current();
-        BEAST_EXPECT(open->txCount() == 3);
+        // The Batch, its two inner transactions, t2 and t3.
+        BEAST_EXPECTS(open->txCount() == 5, std::to_string(open->txCount()));
         BEAST_EXPECT(open->txExists(batchTx->getTransactionID()));
         BEAST_EXPECT(keysOf(*open) == keysOf(*reference));
     }

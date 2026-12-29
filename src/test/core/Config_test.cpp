@@ -612,6 +612,21 @@ port_wss_admin
     }
 
     void
+    testDisabledPublicRpcs()
+    {
+        testcase("disabled_public_rpcs");
+
+        Config c;
+        c.loadFromString("");
+        BEAST_EXPECT(c.disabledPublicRpcs().empty());
+
+        c.loadFromString("[disabled_public_rpcs]\ngateway_balances\nsimulate\n");
+        BEAST_EXPECT(c.disabledPublicRpcs().contains("gateway_balances"));
+        BEAST_EXPECT(c.disabledPublicRpcs().contains("simulate"));
+        BEAST_EXPECT(!c.disabledPublicRpcs().contains("account_info"));
+    }
+
+    void
     testNetworkID()
     {
         testcase("network id");
@@ -2082,6 +2097,7 @@ r.ripple.com:51235
         testAmendment();
         testOverlay();
         testNetworkID();
+        testDisabledPublicRpcs();
         testToFees();
         testParallelApply();
         testConsensusFastRounds();

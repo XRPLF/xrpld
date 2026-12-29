@@ -90,6 +90,9 @@ class BuildLedger_test : public beast::unit_test::Suite
         testcase("a build reads the entries the open ledger read from CachedSLEs");
         using namespace jtx;
         Env env{*this};
+        // Only a parallel build reads through CachedSLEs; a serial one reads through a
+        // BuildReadView.
+        env.app().config().parallelApplyEnabled = true;
         std::vector<Account> accounts;
         accounts.reserve(kAccounts);
         for (int i = 0; i < kAccounts; ++i)

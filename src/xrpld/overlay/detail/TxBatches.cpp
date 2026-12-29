@@ -15,6 +15,7 @@
 #include <xrpld/overlay/Peer.h>
 #include <xrpld/overlay/SeqRelayTracker.h>
 #include <xrpld/overlay/TxBatchStore.h>
+#include <xrpld/overlay/detail/MessageLimits.h>
 
 #include <xrpl/basics/Buffer.h>
 #include <xrpl/basics/ByteUtilities.h>
@@ -75,6 +76,9 @@ constexpr std::chrono::milliseconds kFetchRetry{250};
 
 // The most digests one TMGetTxBatches may ask for.
 constexpr int kMaxGetDigests = 64;
+static_assert(
+    std::cmp_equal(kMaxGetDigests, MessageLimitsBase::kMaxGetTxBatchDigests),
+    "MessageLimits must drop a TMGetTxBatches that onGetBatches would refuse");
 
 // The most transaction bytes one TMGetTxBatches reply serves.
 constexpr std::size_t kMaxReplyBytes = megabytes(4);
@@ -565,7 +569,7 @@ TxBatches::acceptRelayed(std::shared_ptr<STTx const> const& tx, Peer::ID from)
         tx->add(s);
         relayToLegacy(*tx, s.slice());
     }
-    return {.queued = queued};
+    return {.queued = queued, .charge = std::nullopt};
 }
 
 TER

@@ -13,6 +13,7 @@
 #include <test/jtx/ter.h>
 #include <test/jtx/ticket.h>
 
+#include <xrpld/app/ledger/HeldTransactions.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/main/Application.h>
@@ -198,15 +199,14 @@ public:
             using namespace jtx;
             auto const alice = Account{"alice"};
             Env env{*this, envconfig(), std::make_unique<CaptureLogs>(&logs), beast::Severity::All};
-            env.memoize(env.master);
-            env.memoize(alice);
+            env.fund(XRP(1000), alice);
+            env.close();
 
-            auto const jtx = env.jt(ticket::create(alice, 1), Seq(1), Fee(10));
-
+            // Held, so the next close replays a set containing only this transaction.
+            auto const jtx = env.jt(ticket::create(alice, 1), Seq(env.seq(alice) + 1), Fee(10));
             auto const transactionId = jtx.stx->getTransactionID();
-            env.app().getHashRouter().setFlags(transactionId, HashRouterFlags::HELD);
 
-            env(jtx, Json(jss::Sequence, 1), Ter(terNO_ACCOUNT));
+            env(jtx, Ter(terPRE_SEQ));
 
             env.app().getHashRouter().setFlags(transactionId, HashRouterFlags::BAD);
 
@@ -300,40 +300,42 @@ public:
     void
     testHeldTransactionReachesLedger()
     {
-        // A network transaction held as terNO_ACCOUNT is retried after its
-        // account is funded and lands in exactly one of the next two ledgers.
+        // A network transaction held as terPRE_SEQ is retried after the gap in its
+        // account's sequence is filled and lands in exactly one of the next two ledgers.
+        // An unfunded account's transaction is not held: its signer cannot be checked.
         testcase("Held transaction reaches a later ledger");
 
         using namespace jtx;
         Env env{*this};
         Account const alice{"alice"};
         Account const bob{"bob"};
-        env.fund(XRP(10'000), bob);
+        env.fund(XRP(10'000), alice, bob);
         env.close();
-        env.memoize(alice);
 
-        auto const seq = env.current()->seq();
-        auto const jt = env.jt(pay(alice, bob, XRP(10)), Seq(seq), Fee(10));
+        auto const ledgerSeq = env.current()->seq();
+        auto const aliceSeq = env.seq(alice);
+        auto const jt = env.jt(pay(alice, bob, XRP(10)), Seq(aliceSeq + 1), Fee(10));
         std::string reason;
         auto transaction = std::make_shared<Transaction>(jt.stx, reason, env.app());
         env.app().getOPs().processTransaction(transaction, false, false, NetworkOPs::FailHard::No);
         env.app().getJobQueue().rendezvous();
-        BEAST_EXPECT(transaction->getResult() == terNO_ACCOUNT);
+        BEAST_EXPECTS(
+            transaction->getResult() == terPRE_SEQ, transToken(transaction->getResult()));
         BEAST_EXPECT(transaction->getStatus() == TransStatus::HELD);
 
-        env(pay(env.master, alice, XRP(1'000)));
+        env(noop(alice), Seq(aliceSeq));
         env.close();
         env.close();
 
         auto& ledgerMaster = env.app().getLedgerMaster();
-        auto const first = ledgerMaster.getLedgerBySeq(seq);
-        auto const second = ledgerMaster.getLedgerBySeq(seq + 1);
+        auto const first = ledgerMaster.getLedgerBySeq(ledgerSeq);
+        auto const second = ledgerMaster.getLedgerBySeq(ledgerSeq + 1);
         if (!BEAST_EXPECT(first && second))
             return;
         auto const id = jt.stx->getTransactionID();
         BEAST_EXPECT(first->txExists(id) != second->txExists(id));
         env.require(Balance(bob, XRP(10'010)));
-        BEAST_EXPECT(env.seq(alice) == seq + 1);
+        BEAST_EXPECT(env.seq(alice) == aliceSeq + 2);
     }
 
     void
@@ -354,13 +356,14 @@ public:
         auto const seq = env.seq(alice);
         auto const applied = env.jt(pay(alice, bob, XRP(1)), Seq(seq));
         auto const next = env.jt(pay(alice, bob, XRP(1)), Seq(seq + 1));
-        std::string reason;
-        auto const held = std::make_shared<Transaction>(next.stx, reason, env.app());
+        auto const openLedger = env.app().getOpenLedger().current();
+        auto const held = SignerCheckedTx::check(*openLedger, next.stx, env.journal);
+        BEAST_EXPECT(held.has_value());
         auto& ledgerMaster = env.app().getLedgerMaster();
 
         std::unique_lock locked{ledgerMaster.peekMutex()};
         auto pop = std::async(std::launch::async, [&] {
-            ledgerMaster.addHeldTransaction(held);
+            BEAST_EXPECT(ledgerMaster.addHeldTransaction(*held, false, *openLedger));
             return ledgerMaster.popAcctTransaction(applied.stx);
         });
         bool const answered = pop.wait_for(2s) == std::future_status::ready;

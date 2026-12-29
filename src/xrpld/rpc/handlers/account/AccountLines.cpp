@@ -23,7 +23,6 @@
 #include <xrpl/protocol/jss.h>
 #include <xrpl/resource/Fees.h>
 
-#include <rpcspec/AccountTypes.hpp>
 #include <rpcspec/Errors.hpp>
 #include <rpcspec/handlers/account_lines/Types.hpp>
 
@@ -108,11 +107,15 @@ AccountLinesHandler::process(Input const& input) const
     if (!ledger.exists(keylet::account(accountID)))
         return std::unexpected{RpcActNotFound};
 
-    auto const& peer = input.peer;
-    if (!peer.has_value() && peer.error() == ::rpc::spec::AccountError::Malformed)
+    std::optional<AccountID> peer;
+    if (input.peer.has_value())
     {
-        output.error = RpcActMalformed;
-        return output;
+        if (!input.peer->has_value())
+        {
+            output.error = RpcActMalformed;
+            return output;
+        }
+        peer = **input.peer;
     }
 
     auto const limit = clampLimit(input.limit, tuning::kAccountLines, context.role);
