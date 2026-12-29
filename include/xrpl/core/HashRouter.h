@@ -242,17 +242,17 @@ public:
     struct SuppressionStatus
     {
         /**
-         * True if the key was not in the table before
+         * This is true if the key was not in the table before.
          */
         bool added;
 
         /**
-         * When the item was last relayed, unseated if it has not been
+         * This is when the item was last relayed. It is unseated if the item has not been relayed.
          */
         std::optional<Stopwatch::TimePoint> relayed;
 
         /**
-         * Flags set on the item
+         * These are the flags set on the item.
          */
         HashRouterFlags flags;
     };
