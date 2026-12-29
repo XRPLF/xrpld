@@ -389,8 +389,8 @@ public:
         auto const sk = randomSecretKey();
         auto const pk = derivePublicKey(KeyType::Ed25519, sk);
 
-        // getSigningKey should return same key if there is no manifest
-        BEAST_EXPECT(cache.getSigningKey(pk) == pk);
+        // getSigningKey should return nothing if there is no manifest
+        BEAST_EXPECT(!cache.getSigningKey(pk));
 
         // getSigningKey should return the ephemeral public key
         // for the listed validator master public key
@@ -417,7 +417,7 @@ public:
                 ManifestRateLimitCapPolicy::Uncapped));
         BEAST_EXPECT(cache.getSigningKey(pk) == kp1.first);
         BEAST_EXPECT(cache.getMasterKey(kp1.first) == pk);
-        BEAST_EXPECT(cache.getMasterKey(kp0.first) == kp0.first);
+        BEAST_EXPECT(!cache.getMasterKey(kp0.first));
 
         // getSigningKey and getMasterKey should fail if a new manifest is
         // applied with the same signing key but a higher sequence
@@ -428,19 +428,19 @@ public:
                 ManifestRateLimitCapPolicy::Uncapped));
         BEAST_EXPECT(cache.getSigningKey(pk) == kp1.first);
         BEAST_EXPECT(cache.getMasterKey(kp1.first) == pk);
-        BEAST_EXPECT(cache.getMasterKey(kp0.first) == kp0.first);
+        BEAST_EXPECT(!cache.getMasterKey(kp0.first));
 
         // getSigningKey should return std::nullopt for a revoked master public
-        // key getMasterKey should return std::nullopt for an ephemeral public
+        // key. getMasterKey should return std::nullopt for an ephemeral public
         // key from a revoked master public key
         BEAST_EXPECT(
             ManifestDisposition::Accepted ==
             cache.applyManifest(
                 makeRevocation(sk, KeyType::Ed25519), ManifestRateLimitCapPolicy::Uncapped));
         BEAST_EXPECT(cache.revoked(pk));
-        BEAST_EXPECT(cache.getSigningKey(pk) == pk);
-        BEAST_EXPECT(cache.getMasterKey(kp0.first) == kp0.first);
-        BEAST_EXPECT(cache.getMasterKey(kp1.first) == kp1.first);
+        BEAST_EXPECT(!cache.getSigningKey(pk));
+        BEAST_EXPECT(!cache.getMasterKey(kp0.first));
+        BEAST_EXPECT(!cache.getMasterKey(kp1.first));
     }
 
     void

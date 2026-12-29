@@ -5,6 +5,7 @@
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
+#include <xrpl/basics/contract.h>
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/KeyType.h>  // IWYU pragma: keep
@@ -14,9 +15,11 @@
 #include <xrpl/protocol/STBase.h>
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/Serializer.h>
+#include <xrpl/protocol/UintTypes.h>
 
 #include <cstddef>
 #include <exception>
+#include <stdexcept>
 #include <utility>
 
 namespace xrpl {
@@ -41,6 +44,27 @@ STValidation::deserializeInCanonicalOrder(SerialIter& sit)
     obj.set(sit, 0, /* requireCanonicalOrder */ true);
     obj.applyTemplate(validationFormat());  // May throw
     return obj;
+}
+
+PublicKey
+STValidation::signingKeyOf(STObject const& obj)
+{
+    auto const spk = obj.getFieldVL(sfSigningPubKey);
+
+    if (publicKeyType(makeSlice(spk)) != KeyType::Secp256k1)
+        Throw<std::runtime_error>("Invalid public key in validation");
+
+    return PublicKey{makeSlice(spk)};
+}
+
+STValidation::STValidation(
+    STObject&& obj,
+    PublicKey const& signingKey,
+    ManifestID const& manifestID)
+    : STObject(std::move(obj)), signingPubKey_(signingKey), manifestID_(manifestID)
+{
+    XRPL_ASSERT(
+        manifestID_.isNonZero(), "xrpl::STValidation::STValidation(STObject) : nonzero node");
 }
 
 SOTemplate const&

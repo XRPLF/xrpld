@@ -2626,6 +2626,18 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMProposeSet> const& m)
             return;
     }
 
+    // A signer that no manifest names cannot be identified. Its proposal is
+    // dropped before it is suppressed, so that a copy that arrives once the
+    // manifest is known is still processed.
+    auto const manifestID = signerManifestID(publicKey, trustedMaster, [this](PublicKey const& pk) {
+        return app_.getValidatorManifests().getMasterKey(pk);
+    });
+    if (!manifestID)
+    {
+        JLOG(pJournal_.trace()) << "Proposal: no manifest names the signer";
+        return;
+    }
+
     UInt256 const proposeHash = *parsedProposeHash;
     UInt256 const prevLedger = *parsedPrevLedger;
 
@@ -2678,9 +2690,7 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMProposeSet> const& m)
             proposeHash,
             closeTime,
             app_.getTimeKeeper().closeTime(),
-            signerManifestID(publicKey, trustedMaster, [this](PublicKey const& pk) {
-                return app_.getValidatorManifests().getMasterKey(pk);
-            })});
+            *manifestID});
 
     std::weak_ptr<PeerImp> const weak = shared_from_this();
     app_.getJobQueue().addJob(
@@ -3202,7 +3212,8 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMValidation> const& packet)
         auto const closeTime = app_.getTimeKeeper().closeTime();
         auto const parsed = deserializeValidation(*packet, key);
 
-        // deserializeValidation already flagged the key and charged this peer.
+        // deserializeValidation already dealt with bytes that do not parse and
+        // with a signer that no manifest identifies.
         if (!parsed)
             return;
 
@@ -3259,18 +3270,31 @@ PeerImp::deserializeValidation(protocol::TMValidation const& packet, UInt256 con
 
     try
     {
-        ParsedValidation parsed;
+        std::optional<PublicKey> trustedMaster;
         SerialIter sit(makeSlice(packet.validation()));
-        parsed.validation = std::make_shared<STValidation>(
-            std::ref(sit),
-            [this, &parsed](PublicKey const& pk) {
-                parsed.trustedMaster = app_.getValidators().getTrustedKey(pk);
-                return signerManifestID(pk, parsed.trustedMaster, [this](PublicKey const& signer) {
+        auto validation =
+            STValidation::deserialize(sit, [this, &trustedMaster](PublicKey const& pk) {
+                trustedMaster = app_.getValidators().getTrustedKey(pk);
+                return signerManifestID(pk, trustedMaster, [this](PublicKey const& signer) {
                     return app_.getValidatorManifests().getMasterKey(signer);
                 });
-            },
-            STValidation::DeserializeOptions{.checkSignature = false});
-        return parsed;
+            });
+
+        if (!validation)
+        {
+            // The validation cannot be attributed to a validator, so there is
+            // nothing to do with it. The peer is not at fault: the signer's
+            // manifest may simply not have reached this node yet.
+            overlay_.reportInboundTraffic(
+                TrafficCount::Category::ValidationUntrusted, Message::messageSize(packet));
+            JLOG(pJournal_.trace()) << "Validation: no manifest names the signer";
+            return std::nullopt;
+        }
+
+        return ParsedValidation{
+            .validation = std::make_shared<STValidation>(std::move(*validation)),
+            .trustedMaster = trustedMaster,
+        };
     }
     catch (std::exception const& ex)
     {

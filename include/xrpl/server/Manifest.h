@@ -703,7 +703,8 @@ public:
      *
      * @param pk Master public key
      *
-     * @return pk if no known signing key from a manifest
+     * @return The signing key, or nothing if no manifest is known for the
+     *         master key or its manifest revokes it
      *
      * @par Thread Safety
      *
@@ -717,13 +718,14 @@ public:
      *
      * @param pk Ephemeral signing public key
      *
-     * @return pk if signing key is not in a valid manifest
+     * @return The master key, or nothing if no current manifest names pk as
+     *         its signing key
      *
      * @par Thread Safety
      *
      * May be called concurrently
      */
-    PublicKey
+    std::optional<PublicKey>
     getMasterKey(PublicKey const& pk) const;
 
     /**

@@ -224,7 +224,14 @@ ValidatorList::load(
     JLOG(j_.debug()) << "Loaded " << count << " keys";
 
     if (localSigningKey)
+    {
         localPubKey_ = validatorManifests_.getMasterKey(*localSigningKey);
+        if (!localPubKey_)
+        {
+            JLOG(j_.warn()) << "No current manifest names the local signing key "
+                            << toBase58(TokenType::NodePublic, *localSigningKey);
+        }
+    }
 
     // Treat local validator key as though it was listed in the config
     if (localPubKey_)
@@ -263,7 +270,7 @@ ValidatorList::load(
         }
 
         // Skip local key which was already added
-        if (*id == localPubKey_ || *id == localSigningKey)
+        if (*id == localPubKey_)
             continue;
 
         auto const ret = keyListings_.insert({*id, listThreshold_});
@@ -1384,14 +1391,14 @@ ValidatorList::listed(PublicKey const& identity) const
 {
     std::shared_lock const readLock{mutex_};
 
-    auto const pubKey = validatorManifests_.getMasterKey(identity);
+    auto const pubKey = validatorManifests_.getMasterKey(identity).value_or(identity);
     return keyListings_.contains(pubKey);
 }
 
 bool
 ValidatorList::trusted(ValidatorList::SharedLock const&, PublicKey const& identity) const
 {
-    auto const pubKey = validatorManifests_.getMasterKey(identity);
+    auto const pubKey = validatorManifests_.getMasterKey(identity).value_or(identity);
     return trustedMasterKeys_.contains(pubKey);
 }
 
@@ -1403,31 +1410,37 @@ ValidatorList::trusted(PublicKey const& identity) const
 }
 
 std::optional<PublicKey>
-ValidatorList::getListedKey(PublicKey const& identity) const
+ValidatorList::getListedKey(PublicKey const& signingKey) const
 {
     std::shared_lock const readLock{mutex_};
 
-    auto pubKey = validatorManifests_.getMasterKey(identity);
-    if (keyListings_.contains(pubKey))
+    if (auto pubKey = validatorManifests_.getMasterKey(signingKey);
+        pubKey && keyListings_.contains(*pubKey))
+    {
         return pubKey;
+    }
+
     return std::nullopt;
 }
 
 std::optional<PublicKey>
-ValidatorList::getTrustedKey(ValidatorList::SharedLock const&, PublicKey const& identity) const
+ValidatorList::getTrustedKey(ValidatorList::SharedLock const&, PublicKey const& signingKey) const
 {
-    auto pubKey = validatorManifests_.getMasterKey(identity);
-    if (trustedMasterKeys_.contains(pubKey))
+    if (auto const pubKey = validatorManifests_.getMasterKey(signingKey);
+        pubKey && trustedMasterKeys_.contains(*pubKey))
+    {
         return pubKey;
+    }
+
     return std::nullopt;
 }
 
 std::optional<PublicKey>
-ValidatorList::getTrustedKey(PublicKey const& identity) const
+ValidatorList::getTrustedKey(PublicKey const& signingKey) const
 {
     std::shared_lock const readLock{mutex_};
 
-    return getTrustedKey(readLock, identity);
+    return getTrustedKey(readLock, signingKey);
 }
 
 bool

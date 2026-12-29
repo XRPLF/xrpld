@@ -1122,7 +1122,9 @@ private:
      * @param packet The message received
      * @param key Key of the message's bytes, from validationUniqueId
      * @return The validation and its signer's trust status, or nothing if the
-     *         bytes do not parse.
+     *         bytes do not parse or no manifest identifies the signer. In the
+     *         second case the validation is counted as untrusted and dropped,
+     *         and this peer is not charged.
      */
     std::optional<ParsedValidation>
     deserializeValidation(protocol::TMValidation const& packet, UInt256 const& key);

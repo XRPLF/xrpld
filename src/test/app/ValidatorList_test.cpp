@@ -287,10 +287,11 @@ private:
             // Correct (empty) configuration
             BEAST_EXPECT(trustedKeys->load({}, emptyCfgKeys, emptyCfgPublishers));
 
-            // load local validator key with or without manifest
+            // A local validator key is only listed once a manifest names it
             BEAST_EXPECT(
                 trustedKeys->load(localSigningPublicOuter, emptyCfgKeys, emptyCfgPublishers));
-            BEAST_EXPECT(trustedKeys->listed(localSigningPublicOuter));
+            BEAST_EXPECT(!trustedKeys->localPublicKey());
+            BEAST_EXPECT(!trustedKeys->listed(localSigningPublicOuter));
 
             // NOLINTBEGIN(bugprone-unchecked-optional-access)
             manifests.applyManifest(
@@ -338,7 +339,8 @@ private:
             BEAST_EXPECT(!trustedKeys->listed(goodKey));
         }
         {
-            // local validator key on config list
+            // local validator key without a manifest, on config list: it is
+            // listed like any other configured key, but is not the local key
             ManifestCache manifests;
             auto trustedKeys = std::make_unique<ValidatorList>(
                 manifests,
@@ -351,14 +353,14 @@ private:
                 parseBase58<PublicKey>(TokenType::NodePublic, cfgKeys.front());
 
             BEAST_EXPECT(trustedKeys->load(localSigningPublic, cfgKeys, emptyCfgPublishers));
-            BEAST_EXPECT(trustedKeys->localPublicKey() == localSigningPublic);
+            BEAST_EXPECT(!trustedKeys->localPublicKey());
             // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
             BEAST_EXPECT(trustedKeys->listed(*localSigningPublic));
             for (auto const& n : configList)
                 BEAST_EXPECT(trustedKeys->listed(n));
         }
         {
-            // local validator key not on config list
+            // local validator key without a manifest, not on config list
             ManifestCache manifests;
             auto trustedKeys = std::make_unique<ValidatorList>(
                 manifests,
@@ -370,8 +372,8 @@ private:
             auto const localSigningPublic = randomNode();
             BEAST_EXPECT(trustedKeys->load(localSigningPublic, cfgKeys, emptyCfgPublishers));
 
-            BEAST_EXPECT(trustedKeys->localPublicKey() == localSigningPublic);
-            BEAST_EXPECT(trustedKeys->listed(localSigningPublic));
+            BEAST_EXPECT(!trustedKeys->localPublicKey());
+            BEAST_EXPECT(!trustedKeys->listed(localSigningPublic));
             for (auto const& n : configList)
                 BEAST_EXPECT(trustedKeys->listed(n));
         }
@@ -1327,7 +1329,7 @@ private:
                 ManifestDisposition::Accepted);
             // NOLINTEND(bugprone-unchecked-optional-access)
 
-            BEAST_EXPECT(manifestsOuter.getSigningKey(masterPublic) == masterPublic);
+            BEAST_EXPECT(!manifestsOuter.getSigningKey(masterPublic));
             BEAST_EXPECT(manifestsOuter.revoked(masterPublic));
 
             // Revoked key remains trusted until list is updated

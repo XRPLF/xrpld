@@ -3,7 +3,6 @@
 #include <xrpl/basics/Blob.h>
 #include <xrpl/basics/CountedObject.h>
 #include <xrpl/basics/Log.h>
-#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
 #include <xrpl/basics/contract.h>
@@ -25,6 +24,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace xrpl {
 
@@ -51,8 +51,7 @@ class STValidation final : public STObject, public CountedObject<STValidation>
      */
     PublicKey const signingPubKey_;
 
-    ManifestID manifestID_;  ///< The ID of the validator that issued this validation; setManifestID
-                             ///< updates it.
+    ManifestID const manifestID_;  ///< The ID of the validator that issued this validation.
 
     NetClock::TimePoint seenTime_;
 
@@ -75,10 +74,9 @@ public:
      * @param sit Iterator over serialized data
      * @param lookupManifestID Invocable with signature
      *                        ManifestID(PublicKey const&)
-     *                     used to find the Node ID based on the public key
-     *                     that signed the validation. For manifest based
-     *                     validators, this should be the ManifestID of the master
-     *                     public key.
+     *                     used to find the ManifestID of the validator whose
+     *                     manifest names the public key that signed the
+     *                     validation.
      * @param options Options controlling deserialization
      *
      * @note Throws if the object is not valid. This includes fields that are
@@ -89,6 +87,29 @@ public:
      */
     template <class LookupManifestID>
     STValidation(SerialIter& sit, LookupManifestID&& lookupManifestID, DeserializeOptions options);
+
+    /**
+     * Deserialize a validation from a peer, if a manifest identifies its signer.
+     *
+     * The signature is not checked.
+     *
+     * @param sit Iterator over serialized data
+     * @param lookupManifestID Invocable with signature
+     *                        std::optional<ManifestID>(PublicKey const&)
+     *                     used to find the ManifestID of the validator whose
+     *                     manifest names the public key that signed the
+     *                     validation. It returns nothing if there is no such
+     *                     manifest.
+     * @return The validation, or nothing if the lookup finds no ManifestID for
+     *         its signer. Such a validation cannot be attributed to a
+     *         validator, so it never becomes a STValidation.
+     *
+     * @note Throws if the object is not valid, as the deserializing
+     *       constructor does.
+     */
+    template <class LookupManifestID>
+    [[nodiscard]] static std::optional<STValidation>
+    deserialize(SerialIter& sit, LookupManifestID&& lookupManifestID);
 
     /**
      * Construct, sign and trust a new STValidation issued by this node.
@@ -155,14 +176,6 @@ public:
     void
     setSeen(NetClock::TimePoint s);
 
-    /**
-     * Set the ManifestID the validation is stored under once its trust is decided.
-     *
-     * @param manifestID ManifestID derived from the master public key a manifest maps the signer to
-     */
-    void
-    setManifestID(ManifestID const& manifestID);
-
     [[nodiscard]] Blob
     getSerialized() const;
 
@@ -200,6 +213,19 @@ private:
     static STObject
     deserializeInCanonicalOrder(SerialIter& sit);
 
+    /**
+     * The public key a deserialized validation names as its signer.
+     *
+     * @note Throws if it is not a secp256k1 public key
+     */
+    static PublicKey
+    signingKeyOf(STObject const& obj);
+
+    /**
+     * Adopts a validation that deserializeInCanonicalOrder returned.
+     */
+    STValidation(STObject&& obj, PublicKey const& signingKey, ManifestID const& manifestID);
+
     STBase*
     copy(std::size_t n, void* buf) const override;
     STBase*
@@ -214,15 +240,8 @@ STValidation::STValidation(
     LookupManifestID&& lookupManifestID,
     DeserializeOptions options)
     : STObject(deserializeInCanonicalOrder(sit))
-    , signingPubKey_([this] {
-        auto const spk = getFieldVL(sfSigningPubKey);
-
-        if (publicKeyType(makeSlice(spk)) != KeyType::Secp256k1)
-            Throw<std::runtime_error>("Invalid public key in validation");
-
-        return PublicKey{makeSlice(spk)};
-    }())
-    , manifestID_(lookupManifestID(signingPubKey_))
+    , signingPubKey_(signingKeyOf(*this))
+    , manifestID_(std::forward<LookupManifestID>(lookupManifestID)(signingPubKey_))
 {
     if (options.checkSignature && !isValid())
     {
@@ -233,6 +252,22 @@ STValidation::STValidation(
 
     XRPL_ASSERT(
         manifestID_.isNonZero(), "xrpl::STValidation::STValidation(SerialIter) : nonzero node");
+}
+
+template <class LookupManifestID>
+std::optional<STValidation>
+STValidation::deserialize(SerialIter& sit, LookupManifestID&& lookupManifestID)
+{
+    STObject obj = deserializeInCanonicalOrder(sit);
+    PublicKey const signingKey = signingKeyOf(obj);
+
+    std::optional<ManifestID> const manifestID =
+        std::forward<LookupManifestID>(lookupManifestID)(signingKey);
+
+    if (!manifestID)
+        return std::nullopt;
+
+    return STValidation{std::move(obj), signingKey, *manifestID};
 }
 
 /**
@@ -321,13 +356,6 @@ inline void
 STValidation::setSeen(NetClock::TimePoint s)
 {
     seenTime_ = s;
-}
-
-inline void
-STValidation::setManifestID(ManifestID const& manifestID)
-{
-    XRPL_ASSERT(manifestID.isNonZero(), "xrpl::STValidation::setManifestID : nonzero node");
-    manifestID_ = manifestID;
 }
 
 }  // namespace xrpl
