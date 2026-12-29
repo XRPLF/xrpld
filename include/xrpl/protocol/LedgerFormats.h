@@ -85,6 +85,23 @@ enum LedgerEntryType : std::uint16_t {
 
     //---------------------------------------------------------------------------
     /**
+     * Reserved for use by On-Ledger Manifest functionality.
+     *
+     * No format is registered for this type, so objects of this type cannot be created or stored
+     * on the ledger. The value matches the corresponding ledger namespace.
+     */
+    ltMANIFEST [[maybe_unused]] = 0x0092,
+
+    /**
+     * Reserved for use by On-Ledger Manifest functionality.
+     *
+     * No format is registered for this type, so objects of this type cannot be created or stored
+     * on the ledger. The value matches the corresponding ledger namespace.
+     */
+    ltUNL [[maybe_unused]] = 0x0093,
+
+    //---------------------------------------------------------------------------
+    /**
      * A legacy, deprecated type.
      *
      * @deprecated **This object type is not supported and should not be used.**

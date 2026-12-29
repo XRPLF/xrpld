@@ -116,6 +116,11 @@ enum class LedgerNameSpace : std::uint16_t {
     Sponsorship = '>',
     TransactionProposal = 'y',
 
+    // Reserved for use by On-Ledger Manifest functionality. Each value matches the LedgerEntryType
+    // of the corresponding ledger entry.
+    Manifest [[maybe_unused]] = 0x0092,
+    Unl [[maybe_unused]] = 0x0093,
+
     // No longer used or supported. Left here to reserve the space to avoid accidental reuse.
     Contract [[deprecated]] = 'c',
     Generator [[deprecated]] = 'g',
