@@ -136,15 +136,16 @@ class QuantumRecover_test : public beast::unit_test::Suite
         return jtx::Fee(jtx::drops(env.current()->fees().increment));
     }
 
-    // The accounts of the SignerList of `owner`, in the order of the ledger entry.
-    static std::vector<AccountID>
+    // The accounts of the SignerList of `owner`, in the order of the ledger entry, as one text:
+    // a failed comparison then prints the order that the ledger has.
+    static std::string
     signerAccounts(jtx::Env const& env, jtx::Account const& owner)
     {
-        std::vector<AccountID> accounts;
+        std::string accounts;
         if (auto const sle = env.le(keylet::signerList(owner.id())))
         {
             for (auto const& entry : sle->getFieldArray(sfSignerEntries))
-                accounts.push_back(entry.at(sfAccount));
+                accounts += toBase58(entry.at(sfAccount)) + " ";
         }
         return accounts;
     }
@@ -435,9 +436,10 @@ class QuantumRecover_test : public beast::unit_test::Suite
         UInt256 const locator{7};
         env(signers(a.bob, 2, {{a.edMaster, 1, locator}, {a.kate, 1}, {a.erin, 1}}));
         env.close();
-        BEAST_EXPECT(
+        BEAST_EXPECTS(
             signerAccounts(env, a.bob) ==
-            (std::vector<AccountID>{a.erin.id(), a.edMaster.id(), a.kate.id()}));
+                a.erin.human() + " " + a.edMaster.human() + " " + a.kate.human() + " ",
+            signerAccounts(env, a.bob));
 
         enableSunset(env);
         if (!advanceTo(env, a.nova, kProofSeq))
@@ -458,9 +460,10 @@ class QuantumRecover_test : public beast::unit_test::Suite
         env.require(Balance(a.nova, before - drops(env.current()->fees().increment)));
 
         // nova is before erin, and edMaster was after erin: the entry moves to the first place.
-        BEAST_EXPECT(
+        BEAST_EXPECTS(
             signerAccounts(env, a.bob) ==
-            (std::vector<AccountID>{a.nova.id(), a.erin.id(), a.kate.id()}));
+                a.nova.human() + " " + a.erin.human() + " " + a.kate.human() + " ",
+            signerAccounts(env, a.bob));
         auto const signerListAfter = env.le(keylet::signerList(a.bob.id()));
         if (!BEAST_EXPECT(signerListAfter))
             return;
@@ -472,15 +475,21 @@ class QuantumRecover_test : public beast::unit_test::Suite
         BEAST_EXPECTS(
             entriesAfter[0].at(sfSignerWeight) == 1,
             std::to_string(entriesAfter[0].at(sfSignerWeight)));
-        BEAST_EXPECT(entriesAfter[0].at(~sfWalletLocator) == locator);
+        BEAST_EXPECTS(
+            entriesAfter[0].at(~sfWalletLocator) == locator,
+            to_string(entriesAfter[0].at(~sfWalletLocator).value_or(UInt256{})));
         // Each other entry and each other field of the SignerList stay.
         BEAST_EXPECT(entriesAfter[1] == entries[0]);
         BEAST_EXPECT(entriesAfter[2] == entries[2]);
         BEAST_EXPECTS(
             signerListAfter->at(sfSignerQuorum) == 2,
             std::to_string(signerListAfter->at(sfSignerQuorum)));
-        BEAST_EXPECT(signerListAfter->at(sfSignerListID) == signerList->at(sfSignerListID));
-        BEAST_EXPECT(signerListAfter->at(sfOwnerNode) == signerList->at(sfOwnerNode));
+        BEAST_EXPECTS(
+            signerListAfter->at(sfSignerListID) == signerList->at(sfSignerListID),
+            std::to_string(signerListAfter->at(sfSignerListID)));
+        BEAST_EXPECTS(
+            signerListAfter->at(sfOwnerNode) == signerList->at(sfOwnerNode),
+            std::to_string(signerListAfter->at(sfOwnerNode)));
         BEAST_EXPECT(signerListAfter->isFlag(lsfOneOwnerCount));
 
         // One signer does not control Owner: its AccountRoot does not change.
@@ -756,9 +765,10 @@ class QuantumRecover_test : public beast::unit_test::Suite
         BEAST_EXPECTS(env.seq(a.nova) == kProofSeq + 1, std::to_string(env.seq(a.nova)));
         env(recover(a.nova, a.bob, readProof(kEd25519SeedNext)), recoverFee(env));
         env.close();
-        BEAST_EXPECT(
+        BEAST_EXPECTS(
             signerAccounts(env, a.bob) ==
-            (std::vector<AccountID>{a.nova.id(), a.erin.id(), a.kate.id()}));
+                a.nova.human() + " " + a.erin.human() + " " + a.kate.human() + " ",
+            signerAccounts(env, a.bob));
         auto const sleAfter = env.le(a.bob);
         if (!BEAST_EXPECT(sleAfter))
             return;
