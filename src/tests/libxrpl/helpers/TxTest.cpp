@@ -49,9 +49,14 @@ allFeatures()
         feats.reserve(sa.size());
         for ([[maybe_unused]] auto const& [name, _] : sa)
         {
-            // featureQuantumSunset retires the keys that each test account signs with.
-            if (auto const f = getRegisteredFeature(name);
-                f.has_value() && *f != featureQuantumSunset)
+            // featureQuantumSunset and featureQuantumSunsetV2 retire the keys that each test
+            // account signs with. Each Off amendment takes the effect of an amendment away. With
+            // featureConfidentialTransferLatticeV2, a test that removes
+            // featureConfidentialTransferLattice still gets the lattice form.
+            if (auto const f = getRegisteredFeature(name); f.has_value() &&
+                *f != featureQuantumSunset && *f != featureQuantumSunsetV2 &&
+                *f != featureQuantumSunsetOff && *f != featureConfidentialTransferLatticeV2 &&
+                *f != featureConfidentialTransferLatticeOff)
                 feats.push_back(*f);
         }
         return FeatureBitset(feats);

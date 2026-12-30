@@ -50,7 +50,7 @@ ConfidentialMPTSend::preflight(PreflightContext const& ctx)
     if (ctx.tx[sfDestination] == issuer)
         return temMALFORMED;
 
-    if (ctx.rules.enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(ctx.rules))
     {
         if (auto const ter = refuseFields(
                 ctx.tx, {&sfAuditorEncryptedAmount, &sfAmountCommitment, &sfBalanceCommitment});
@@ -124,8 +124,8 @@ ConfidentialMPTSend::calculateBaseFee(ReadView const& view, STTx const& tx)
     return Transactor::calculateBaseFee(
         view,
         tx,
-        view.rules().enabled(featureConfidentialTransferLattice) ? kLatticeFeeMultiplier
-                                                                 : kConfidentialFeeMultiplier);
+        confidentialLatticeActive(view.rules()) ? kLatticeFeeMultiplier
+                                                : kConfidentialFeeMultiplier);
 }
 
 namespace detail {
@@ -384,7 +384,7 @@ ConfidentialMPTSend::preclaim(PreclaimContext const& ctx)
     if (!isTesSuccess(preauthErr))
         return preauthErr;
 
-    if (ctx.view.rules().enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(ctx.view.rules()))
     {
         return detail::verifyLatticeSend(
             ctx, *sleDst, *sleSenderMPToken, *sleDestinationMPToken, *sleIssuance);
@@ -421,7 +421,7 @@ ConfidentialMPTSend::doApply()
         !isTesSuccess(err))
         return err;
 
-    if (view().rules().enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(view().rules()))
     {
         auto const send = readLatticeEncryption(
             ctx_.tx,

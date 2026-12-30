@@ -171,8 +171,20 @@ sphincsGatesSignature(STTx const& tx, Rules const& rules);
 mldsa65GatesSignature(STTx const& tx, Rules const& rules);
 
 /**
- * Whether featureQuantumSunset refuses a transaction under a set of rules: the amendment is
- * enabled in the rules and a signing key of the transaction, as pq::signsWithClassical walks
+ * Whether the retirement of the secp256k1 and ed25519 keys is in effect under a set of rules:
+ * featureQuantumSunset is enabled and featureQuantumSunsetOff is not, or featureQuantumSunsetV2
+ * is enabled. Each read of the gate goes through this function, so each server changes at the
+ * ledger that enables an amendment of the three.
+ *
+ * @param rules The rules to read.
+ * @return true when a secp256k1 or an ed25519 key signs no transaction.
+ */
+[[nodiscard]] bool
+quantumSunsetActive(Rules const& rules);
+
+/**
+ * Whether the sunset refuses a transaction under a set of rules: quantumSunsetActive holds for
+ * the rules and a signing key of the transaction, as pq::signsWithClassical walks
  * them, is a secp256k1 or an ed25519 key. No verdict for such a transaction is cached, so a good
  * verdict reached before the amendment is not read once it is enabled.
  *

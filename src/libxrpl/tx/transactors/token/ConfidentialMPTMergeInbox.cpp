@@ -7,7 +7,6 @@
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/helpers/TokenHelpers.h>
 #include <xrpl/protocol/ConfidentialTransfer.h>
-#include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/LatticeConfidential.h>
 #include <xrpl/protocol/LedgerFormats.h>
@@ -70,7 +69,7 @@ ConfidentialMPTMergeInbox::preflight(PreflightContext const& ctx)
     if (MPTIssue(ctx.tx[sfMPTokenIssuanceID]).getIssuer() == ctx.tx[sfAccount])
         return temMALFORMED;
 
-    if (!ctx.rules.enabled(featureConfidentialTransferLattice))
+    if (!confidentialLatticeActive(ctx.rules))
     {
         return refuseFields(
             ctx.tx, {&sfHolderEncryptedAmount, &sfIssuerEncryptedAmount, &sfZKProof});
@@ -102,7 +101,7 @@ ConfidentialMPTMergeInbox::calculateBaseFee(ReadView const& view, STTx const& tx
     return Transactor::calculateBaseFee(
         view,
         tx,
-        view.rules().enabled(featureConfidentialTransferLattice) && tx.isFieldPresent(sfZKProof)
+        confidentialLatticeActive(view.rules()) && tx.isFieldPresent(sfZKProof)
             ? kLatticeFeeMultiplier
             : kConfidentialFeeMultiplier);
 }
@@ -151,7 +150,7 @@ ConfidentialMPTMergeInbox::preclaim(PreclaimContext const& ctx)
     if (auto const ter = requireAuth(ctx.view, mptIssue, account); !isTesSuccess(ter))
         return ter;
 
-    if (ctx.view.rules().enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(ctx.view.rules()))
     {
         if (ctx.tx.isFieldPresent(sfZKProof))
             return latticeRefreshPreclaim(ctx, *sleIssuance, *sleMptoken);
@@ -192,7 +191,7 @@ ConfidentialMPTMergeInbox::doApply()
         // LCOV_EXCL_STOP
     }
 
-    if (view().rules().enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(view().rules()))
     {
         auto const spending = readLatticeCiphertext(*sleMptoken, sfConfidentialBalanceSpending);
         auto const inbox = readLatticeCiphertext(*sleMptoken, sfConfidentialBalanceInbox);

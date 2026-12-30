@@ -91,8 +91,12 @@ noripple(Account const& account, Args const&... args)
 /**
  * Every amendment a suite runs with unless it names its own set.
  *
- * featureQuantumSunset is left out: it retires the secp256k1 and ed25519 keys that the master
- * account and each default Account sign with. A suite that tests it adds it.
+ * featureQuantumSunset and featureQuantumSunsetV2 are left out: each retires the secp256k1 and
+ * ed25519 keys that the master account and each default Account sign with.
+ * featureQuantumSunsetOff and featureConfidentialTransferLatticeOff are left out: each takes
+ * the effect of an amendment away. featureConfidentialTransferLatticeV2 is left out: with it, a
+ * suite that removes featureConfidentialTransferLattice still gets the lattice form. A suite
+ * that tests one of the five adds it.
  */
 inline FeatureBitset
 testableAmendments()
@@ -106,7 +110,9 @@ testableAmendments()
             (void)vote;
             if (auto const f = getRegisteredFeature(s))
             {
-                if (*f != featureQuantumSunset)
+                if (*f != featureQuantumSunset && *f != featureQuantumSunsetV2 &&
+                    *f != featureQuantumSunsetOff && *f != featureConfidentialTransferLatticeV2 &&
+                    *f != featureConfidentialTransferLatticeOff)
                     feats.push_back(*f);
             }
             else

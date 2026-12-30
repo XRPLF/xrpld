@@ -25,6 +25,7 @@
 #include <xrpl/protocol/digest.h>
 #include <xrpl/tx/ApplyContext.h>
 #include <xrpl/tx/Transactor.h>
+#include <xrpl/tx/apply.h>
 
 #include <boost/thread/thread.hpp>
 
@@ -125,6 +126,14 @@ authorityOf(ReadView const& view, SLE const& owner, AccountID const& proven)
 }
 
 }  // namespace
+
+bool
+QuantumRecover::checkExtraFeatures(PreflightContext const& ctx)
+{
+    // transactions.macro names featureQuantumSunset. The transaction is for a ledger where the
+    // sunset is in effect, so featureQuantumSunsetOff disables it.
+    return quantumSunsetActive(ctx.rules);
+}
 
 NotTEC
 QuantumRecover::preflight(PreflightContext const& ctx)

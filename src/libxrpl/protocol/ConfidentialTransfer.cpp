@@ -7,9 +7,11 @@
 #include <xrpl/basics/safe_cast.h>
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/LatticeConfidential.h>
 #include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STBlob.h>
 #include <xrpl/protocol/STLedgerEntry.h>
@@ -73,6 +75,14 @@ toParticipant(ConfidentialRecipient const& r)
 }
 
 }  // namespace
+
+bool
+confidentialLatticeActive(Rules const& rules)
+{
+    return (rules.enabled(featureConfidentialTransferLattice) &&
+            !rules.enabled(featureConfidentialTransferLatticeOff)) ||
+        rules.enabled(featureConfidentialTransferLatticeV2);
+}
 
 UInt256
 getSendContextHash(

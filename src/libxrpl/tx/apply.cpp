@@ -377,9 +377,16 @@ mldsa65GatesSignature(STTx const& tx, Rules const& rules)
 }
 
 bool
+quantumSunsetActive(Rules const& rules)
+{
+    return (rules.enabled(featureQuantumSunset) && !rules.enabled(featureQuantumSunsetOff)) ||
+        rules.enabled(featureQuantumSunsetV2);
+}
+
+bool
 sunsetGatesSignature(STTx const& tx, Rules const& rules)
 {
-    return rules.enabled(featureQuantumSunset) && pq::signsWithClassical(tx);
+    return quantumSunsetActive(rules) && pq::signsWithClassical(tx);
 }
 
 void

@@ -5,6 +5,7 @@
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/LatticeConfidential.h>
+#include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STInteger.h>  // IWYU pragma: keep
 #include <xrpl/protocol/STLedgerEntry.h>
@@ -62,6 +63,21 @@ struct EcPair
      */
     secp256k1_pubkey c2;
 };
+
+/**
+ * @brief Whether the lattice (Lether) form of confidential transfers is in effect.
+ *
+ * It is in effect while featureConfidentialTransferLattice is enabled and
+ * featureConfidentialTransferLatticeOff is not, or once
+ * featureConfidentialTransferLatticeV2 is enabled. Each read of the gate goes
+ * through this function, so each server changes at the ledger that enables an
+ * amendment of the three.
+ *
+ * @param rules The rules of the ledger that the transaction applies to.
+ * @return true when confidential transfers use the lattice form.
+ */
+[[nodiscard]] bool
+confidentialLatticeActive(Rules const& rules);
 
 /**
  * @brief Increments the confidential balance version counter on an MPToken.

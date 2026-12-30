@@ -125,7 +125,7 @@ ConfidentialMPTConvert::preflight(PreflightContext const& ctx)
     if (ctx.tx[sfMPTAmount] > kMaxMpTokenAmount)
         return temBAD_AMOUNT;
 
-    if (ctx.rules.enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(ctx.rules))
     {
         if (ctx.tx[sfMPTAmount] > kLatticeMaxAmount)
             return temBAD_AMOUNT;
@@ -285,7 +285,7 @@ ConfidentialMPTConvert::preclaim(PreclaimContext const& ctx)
     if (hasHolderKeyOnLedger && hasHolderKeyInTx)
         return tecDUPLICATE;
 
-    if (ctx.view.rules().enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(ctx.view.rules()))
         return latticePreclaim(ctx, *sleIssuance, *sleMptoken);
 
     // Run all verifications before returning any error to prevent timing attacks
@@ -390,7 +390,7 @@ ConfidentialMPTConvert::doApply()
     (*sleMptoken)[sfMPTAmount] = amt - amtToConvert;
     (*sleIssuance)[sfConfidentialOutstandingAmount] = currentCOA + amtToConvert;
 
-    if (view().rules().enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(view().rules()))
     {
         if (auto const ter = latticeApply(view().rules(), *sleIssuance, *sleMptoken, amtToConvert);
             !isTesSuccess(ter))

@@ -13,6 +13,7 @@
 #include <test/jtx/rpc.h>
 #include <test/jtx/sig.h>
 #include <test/jtx/sponsor.h>
+#include <test/jtx/ter.h>
 #include <test/jtx/ticket.h>
 
 #include <xrpld/app/main/Application.h>
@@ -398,6 +399,78 @@ class QuantumSunset_test : public beast::unit_test::Suite
         BEAST_EXPECTS((*sle)[sfBalance] == XRP(20), (*sle)[sfBalance].getFullText());
     }
 
+    void
+    testSunsetOffAndV2()
+    {
+        using namespace jtx;
+        testcase("QuantumSunsetOff takes the sunset away and QuantumSunsetV2 brings it back");
+
+        Env env{*this, testableAmendments()};
+        auto const a = fund(env);
+
+        enableSunset(env);
+        BEAST_EXPECT(quantumSunsetActive(env.current()->rules()));
+        env(pay(a.alice, a.bob, XRP(10)), Rpc("invalidTransaction", kRetired));
+
+        env.enableFeature(featureQuantumSunsetOff);
+        env.close();
+        BEAST_EXPECT(env.enabled(featureQuantumSunset));
+        BEAST_EXPECT(!quantumSunsetActive(env.current()->rules()));
+
+        // With featureQuantumSunset and featureQuantumSunsetOff, each classical key signs again.
+        env(pay(a.alice, a.bob, XRP(10)));
+        env(pay(a.ed, a.bob, XRP(10)));
+        env.close();
+        env.require(Balance(a.bob, XRP(10'020)));
+
+        // QuantumRecover is for a ledger where the sunset is in effect. A post-quantum key
+        // signs it, and preflight refuses it before it reads ZKProof.
+        json::Value recover;
+        recover[jss::TransactionType] = jss::QuantumRecover;
+        recover[jss::Account] = a.bob.human();
+        recover[sfOwner.jsonName] = a.alice.human();
+        recover[sfZKProof.jsonName] = "00";
+        env(recover, Fee(drops(env.current()->fees().increment)), Ter(temDISABLED));
+        env.close();
+        auto const sle = env.le(a.alice);
+        if (!BEAST_EXPECT(sle))
+            return;
+        BEAST_EXPECT(!sle->isFieldPresent(sfRegularKey));
+
+        // featureQuantumSunsetV2 brings the sunset back while featureQuantumSunsetOff stays.
+        env.enableFeature(featureQuantumSunsetV2);
+        env.close();
+        BEAST_EXPECT(env.enabled(featureQuantumSunsetOff));
+        BEAST_EXPECT(quantumSunsetActive(env.current()->rules()));
+        env(pay(a.alice, a.bob, XRP(10)), Rpc("invalidTransaction", kRetired));
+        env(pay(a.ed, a.bob, XRP(10)), Rpc("invalidTransaction", kRetired));
+        env.close();
+        env.require(Balance(a.bob, XRP(10'020) - drops(env.current()->fees().increment)));
+    }
+
+    void
+    testSunsetV2Alone()
+    {
+        using namespace jtx;
+        testcase("QuantumSunsetV2 without QuantumSunset");
+
+        Env env{*this, testableAmendments()};
+        auto const a = fund(env);
+
+        env.enableFeature(featureQuantumSunsetV2);
+        env.close();
+        BEAST_EXPECT(!env.enabled(featureQuantumSunset));
+        BEAST_EXPECT(quantumSunsetActive(env.current()->rules()));
+
+        env(pay(a.alice, a.bob, XRP(10)), Rpc("invalidTransaction", kRetired));
+        env.close();
+        env.require(Balance(a.bob, XRP(10'000)));
+        // A post-quantum key signs as before.
+        env(pay(a.bob, a.carol, XRP(10)));
+        env.close();
+        env.require(Balance(a.carol, XRP(10'010)));
+    }
+
 public:
     void
     run() override
@@ -408,6 +481,8 @@ public:
         testUnsignedTransactions();
         testStoredManifest();
         testPayChanClaim();
+        testSunsetOffAndV2();
+        testSunsetV2Alone();
     }
 };
 

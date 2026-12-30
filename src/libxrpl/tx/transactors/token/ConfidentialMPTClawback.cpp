@@ -59,7 +59,7 @@ ConfidentialMPTClawback::preflight(PreflightContext const& ctx)
     if (clawAmount == 0 || clawAmount > kMaxMpTokenAmount)
         return temBAD_AMOUNT;
 
-    if (ctx.rules.enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(ctx.rules))
     {
         if (clawAmount > kLatticeMaxAmount)
             return temBAD_AMOUNT;
@@ -93,8 +93,8 @@ ConfidentialMPTClawback::calculateBaseFee(ReadView const& view, STTx const& tx)
     return Transactor::calculateBaseFee(
         view,
         tx,
-        view.rules().enabled(featureConfidentialTransferLattice) ? kLatticeFeeMultiplier
-                                                                 : kConfidentialFeeMultiplier);
+        confidentialLatticeActive(view.rules()) ? kLatticeFeeMultiplier
+                                                : kConfidentialFeeMultiplier);
 }
 
 TER
@@ -162,7 +162,7 @@ ConfidentialMPTClawback::preclaim(PreclaimContext const& ctx)
     auto const contextHash =
         getClawbackContextHash(account, mptIssuanceID, ctx.tx.getSeqProxy().value(), holder);
 
-    if (ctx.view.rules().enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(ctx.view.rules()))
     {
         auto const issuerKey = readLatticeKey(*sleIssuance, sfIssuerEncryptionKey);
         auto const mirror = readLatticeCiphertext(*sleHolderMPToken, sfIssuerEncryptedBalance);
@@ -212,7 +212,7 @@ ConfidentialMPTClawback::doApply()
 
     auto const clawAmount = ctx_.tx[sfMPTAmount];
 
-    if (view().rules().enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(view().rules()))
     {
         writeLatticeCiphertext(
             *sleHolderMPToken, sfConfidentialBalanceSpending, lattice::zeroBalance());

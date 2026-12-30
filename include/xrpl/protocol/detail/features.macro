@@ -15,6 +15,16 @@
 // Add new amendments to the top of this list.
 // Keep it sorted in reverse chronological order.
 
+// Once enabled, QuantumSunset is in effect again, with or without QuantumSunsetOff.
+XRPL_FEATURE(QuantumSunsetV2,             Supported::Yes, VoteBehavior::DefaultNo)
+// Once enabled, QuantumSunset is not in effect until QuantumSunsetV2 is enabled.
+XRPL_FEATURE(QuantumSunsetOff,            Supported::Yes, VoteBehavior::DefaultNo)
+// Once enabled, ConfidentialTransferLattice is in effect again, with or without
+// ConfidentialTransferLatticeOff.
+XRPL_FEATURE(ConfidentialTransferLatticeV2, Supported::Yes, VoteBehavior::DefaultNo)
+// Once enabled, ConfidentialTransferLattice is not in effect until ConfidentialTransferLatticeV2
+// is enabled.
+XRPL_FEATURE(ConfidentialTransferLatticeOff, Supported::Yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (Cleanup3_6_0,                Supported::Yes, VoteBehavior::DefaultNo)
 XRPL_FEATURE(Cosign,                      Supported::No,  VoteBehavior::DefaultNo)
 XRPL_FEATURE(SmartEscrow,                 Supported::Yes, VoteBehavior::DefaultNo)

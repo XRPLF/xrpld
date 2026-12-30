@@ -1141,10 +1141,73 @@ class ConfidentialTransferLattice_test : public beast::unit_test::Suite
         }
     }
 
+    // featureConfidentialTransferLatticeOff takes the lattice form away while
+    // featureConfidentialTransferLattice stays enabled.
+    void
+    testConvertWithLatticeOff()
+    {
+        testcase("ConfidentialTransferLatticeOff: Convert takes the EC-ElGamal form");
+        using namespace test::jtx;
+        Env env{*this, all_ | featureConfidentialTransferLatticeOff};
+        BEAST_EXPECT(env.enabled(featureConfidentialTransferLattice));
+        BEAST_EXPECT(!confidentialLatticeActive(env.current()->rules()));
+        Lattice s{env, false};
+
+        auto const ec = filled(kEcGamalEncryptedTotalLength);
+        auto const blinding = filled(kEcBlindingFactorLength);
+
+        // Each EC field is required, as without featureConfidentialTransferLattice.
+        for (auto const* field :
+             Fields{&sfHolderEncryptedAmount, &sfIssuerEncryptedAmount, &sfBlindingFactor})
+        {
+            auto jv = s.base(jss::ConfidentialMPTConvert, s.bob);
+            jv[sfMPTAmount.jsonName] = "10";
+            jv[sfHolderEncryptedAmount.jsonName] = ec;
+            jv[sfIssuerEncryptedAmount.jsonName] = ec;
+            jv[sfBlindingFactor.jsonName] = blinding;
+            jv.removeMember(field->jsonName.cStr());
+            env(jv, Ter(temMALFORMED));
+        }
+
+        // A Convert of the lattice form has no EC field. The lattice form passes its preflight;
+        // the EC-ElGamal form refuses it there.
+        env(s.convert(s.bob, 10), Ter(temMALFORMED));
+        env(s.convert(s.bob, 10, &s.bobKey), Ter(temMALFORMED));
+    }
+
+    // featureConfidentialTransferLatticeV2 brings the lattice form back while
+    // featureConfidentialTransferLatticeOff stays enabled.
+    void
+    testConvertWithLatticeV2()
+    {
+        testcase("ConfidentialTransferLatticeV2 with Off: Convert takes the lattice form");
+        using namespace test::jtx;
+        Env env{
+            *this,
+            all_ | featureConfidentialTransferLatticeOff | featureConfidentialTransferLatticeV2};
+        BEAST_EXPECT(confidentialLatticeActive(env.current()->rules()));
+        Lattice s{env};
+
+        env(s.convert(s.bob, 100, &s.bobKey));
+        env.close();
+        auto const m = lattice::trivial(lattice::amountMessage(100));
+        BEAST_EXPECT(same(s.spending(s.bob), lattice::zeroBalance()));
+        BEAST_EXPECT(same(s.inbox(s.bob), m));
+        BEAST_EXPECT(s.value(s.bob, s.bobKey) == 100);
+        BEAST_EXPECT(s.outstanding() == 100);
+
+        // An EC-only field is refused, as with featureConfidentialTransferLattice alone.
+        auto jv = s.convert(s.bob, 10);
+        jv[sfHolderEncryptedAmount.jsonName] = filled(kEcGamalEncryptedTotalLength);
+        env(jv, Ter(temMALFORMED));
+    }
+
 public:
     void
     run() override
     {
+        testConvertWithLatticeOff();
+        testConvertWithLatticeV2();
         testEcFieldsRequiredWithoutLattice();
         testMergeFieldsRefusedWithoutLattice();
         testEcFieldsRefused();

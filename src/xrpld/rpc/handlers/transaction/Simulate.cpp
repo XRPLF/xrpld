@@ -19,8 +19,8 @@
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/ConfidentialTransfer.h>
 #include <xrpl/protocol/ErrorCodes.h>
-#include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/RPCErr.h>
 #include <xrpl/protocol/SField.h>
@@ -387,7 +387,7 @@ doSimulate(rpc::JsonContext& context)
     // The sfZKProof of a ConfidentialMPTMigrate holds a receipt before its
     // lattice proof, and the two verifies take about 35 ms.
     if (context.role != Role::ADMIN && stTx->isFieldPresent(sfZKProof) &&
-        context.app.getOpenLedger().current()->rules().enabled(featureConfidentialTransferLattice))
+        confidentialLatticeActive(context.app.getOpenLedger().current()->rules()))
     {
         return rpc::makeError(RpcNoPermission, "Lattice proofs are only supported in admin mode.");
     }

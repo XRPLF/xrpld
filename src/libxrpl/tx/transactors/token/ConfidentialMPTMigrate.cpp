@@ -6,7 +6,6 @@
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/helpers/TokenHelpers.h>
 #include <xrpl/protocol/ConfidentialTransfer.h>
-#include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/LatticeConfidential.h>
 #include <xrpl/protocol/LedgerFormats.h>
@@ -49,7 +48,7 @@ holdsEcBalance(SLE const& mptoken)
 bool
 ConfidentialMPTMigrate::checkExtraFeatures(PreflightContext const& ctx)
 {
-    return ctx.rules.enabled(featureConfidentialTransferLattice);
+    return confidentialLatticeActive(ctx.rules);
 }
 
 NotTEC

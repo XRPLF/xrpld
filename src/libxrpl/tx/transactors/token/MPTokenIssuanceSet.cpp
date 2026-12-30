@@ -36,8 +36,7 @@ bool
 isIssuerKeyMigration(ReadView const& view, SLE const& issuance)
 {
     return view.rules().enabled(featureConfidentialMPTMigration) &&
-        view.rules().enabled(featureConfidentialTransferLattice) &&
-        issuance.isFieldPresent(sfIssuerEncryptionKey) &&
+        confidentialLatticeActive(view.rules()) && issuance.isFieldPresent(sfIssuerEncryptionKey) &&
         !readLatticeKey(issuance, sfIssuerEncryptionKey);
 }
 
@@ -169,7 +168,7 @@ MPTokenIssuanceSet::preflight(PreflightContext const& ctx)
         !ctx.rules.enabled(featureConfidentialMPTKeyRotation))
         return temMALFORMED;
 
-    if (ctx.rules.enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(ctx.rules))
     {
         // A lattice issuer key comes with its register proof; there is no
         // lattice auditor.
@@ -201,7 +200,7 @@ MPTokenIssuanceSet::calculateBaseFee(ReadView const& view, STTx const& tx)
 {
     // A lattice issuer key carries a register proof, which costs what the
     // register proof of a first ConfidentialMPTConvert costs.
-    if (view.rules().enabled(featureConfidentialTransferLattice) && tx.isFieldPresent(sfZKProof))
+    if (confidentialLatticeActive(view.rules()) && tx.isFieldPresent(sfZKProof))
         return Transactor::calculateBaseFee(view, tx, kConfidentialFeeMultiplier);
     return Transactor::calculateBaseFee(view, tx);
 }
@@ -316,7 +315,7 @@ MPTokenIssuanceSet::preclaim(PreclaimContext const& ctx)
     // ConfidentialMPTKeyRotation amendment. A lattice key is never replaced:
     // no lattice transaction moves the mirrors to a new key.
     bool const canRotateKey = ctx.view.rules().enabled(featureConfidentialMPTKeyRotation) &&
-        !ctx.view.rules().enabled(featureConfidentialTransferLattice);
+        !confidentialLatticeActive(ctx.view.rules());
 
     bool const txHasIssuerKey = ctx.tx.isFieldPresent(sfIssuerEncryptionKey);
     bool const txHasAuditorKey = ctx.tx.isFieldPresent(sfAuditorEncryptionKey);
@@ -419,7 +418,7 @@ MPTokenIssuanceSet::preclaim(PreclaimContext const& ctx)
     if (enablesConfidentialBalance && hasConfidentialOA)
         return tecNO_PERMISSION;
 
-    if (txHasIssuerKey && ctx.view.rules().enabled(featureConfidentialTransferLattice))
+    if (txHasIssuerKey && confidentialLatticeActive(ctx.view.rules()))
     {
         auto const key = readLatticeKey(ctx.tx, sfIssuerEncryptionKey);
         auto const context = getRegisterContextHash(
@@ -565,7 +564,7 @@ MPTokenIssuanceSet::doApply()
     // whose keys were registered before the ConfidentialMPTKeyRotation
     // amendment.
     bool const canRotateKey = view().rules().enabled(featureConfidentialMPTKeyRotation) &&
-        !view().rules().enabled(featureConfidentialTransferLattice);
+        !confidentialLatticeActive(view().rules());
     auto const setEncryptionKey = [&](SF_VL const& keyField, SF_UINT32 const& epochField) -> TER {
         auto const pubKey = ctx_.tx[~keyField];
         if (!pubKey)

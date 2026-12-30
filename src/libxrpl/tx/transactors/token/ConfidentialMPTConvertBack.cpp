@@ -36,7 +36,7 @@ ConfidentialMPTConvertBack::preflight(PreflightContext const& ctx)
     if (ctx.tx[sfMPTAmount] == 0 || ctx.tx[sfMPTAmount] > kMaxMpTokenAmount)
         return temBAD_AMOUNT;
 
-    if (ctx.rules.enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(ctx.rules))
     {
         if (ctx.tx[sfMPTAmount] > kLatticeMaxAmount)
             return temBAD_AMOUNT;
@@ -87,8 +87,8 @@ ConfidentialMPTConvertBack::calculateBaseFee(ReadView const& view, STTx const& t
     return Transactor::calculateBaseFee(
         view,
         tx,
-        view.rules().enabled(featureConfidentialTransferLattice) ? kLatticeFeeMultiplier
-                                                                 : kConfidentialFeeMultiplier);
+        confidentialLatticeActive(view.rules()) ? kLatticeFeeMultiplier
+                                                : kConfidentialFeeMultiplier);
 }
 
 namespace {
@@ -303,7 +303,7 @@ ConfidentialMPTConvertBack::preclaim(PreclaimContext const& ctx)
     if (auto const ter = requireAuth(ctx.view, mptIssue, account); !isTesSuccess(ter))
         return ter;
 
-    if (ctx.view.rules().enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(ctx.view.rules()))
         return latticePreclaim(ctx, *sleMptoken);
 
     if (auto const res = verifyProofs(ctx.tx, sleIssuance, sleMptoken); !isTesSuccess(res))
@@ -356,7 +356,7 @@ ConfidentialMPTConvertBack::doApply()
         return tecINTERNAL;  // LCOV_EXCL_LINE
     (*sleIssuance)[sfConfidentialOutstandingAmount] = coa - amtToConvertBack;
 
-    if (view().rules().enabled(featureConfidentialTransferLattice))
+    if (confidentialLatticeActive(view().rules()))
     {
         auto const spending = readLatticeCiphertext(*sleMptoken, sfConfidentialBalanceSpending);
         auto const mirror = readLatticeCiphertext(*sleMptoken, sfIssuerEncryptedBalance);
