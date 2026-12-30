@@ -109,6 +109,8 @@ words:
   - dcmake
   - DDILITHIUM
   - dearmor
+  - decapsulate
+  - decapsulation
   - decryptor
   - dedented
   - dedup
@@ -133,6 +135,7 @@ words:
   - EXPECT_STREQ
   - Falco
   - fcontext
+  - ffdhe
   - finalizers
   - firewalled
   - fmtdur
@@ -198,6 +201,7 @@ words:
   - mispricing
   - missingok
   - mldsa
+  - mlkem
   - MPTAMM
   - mptbalance
   - MPTDEX
@@ -262,6 +266,7 @@ words:
   - PQCLEAN
   - pqcrystals
   - pqkey
+  - pqratchet
   - preauth
   - preauthorization
   - preauthorize

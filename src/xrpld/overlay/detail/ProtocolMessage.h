@@ -91,6 +91,8 @@ protocolMessageName(int type)
             return "replay_delta_request";
         case protocol::mtREPLAY_DELTA_RESPONSE:
             return "replay_delta_response";
+        case protocol::mtPQ_RATCHET:
+            return "pq_ratchet";
         default:
             break;
     }
@@ -366,6 +368,13 @@ invokeProtocolMessage(Buffers const& buffers, Handler& handler, std::size_t& hin
         return result;
     }
 
+    if (header->messageType == protocol::mtPQ_RATCHET &&
+        header->uncompressedSize + header->headerSize > kMaximumPQRatchetMessageSize)
+    {
+        result.second = make_error_code(boost::system::errc::message_size);
+        return result;
+    }
+
     // We don't have the whole message yet. This isn't an error but we have
     // nothing to do.
     if (header->totalWireSize > size)
@@ -451,6 +460,9 @@ invokeProtocolMessage(Buffers const& buffers, Handler& handler, std::size_t& hin
             break;
         case protocol::mtREPLAY_DELTA_RESPONSE:
             success = detail::invoke<protocol::TMReplayDeltaResponse>(*header, buffers, handler);
+            break;
+        case protocol::mtPQ_RATCHET:
+            success = detail::invoke<protocol::TMPQRatchet>(*header, buffers, handler);
             break;
         default:
             handler.onMessageUnknown(header->messageType);
