@@ -1406,13 +1406,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rs-hello_world"
-version = "0.1.0"
-dependencies = [
- "cxx",
-]
-
-[[package]]
 name = "rs-migrate"
 version = "0.1.0"
 dependencies = [
@@ -1443,7 +1436,6 @@ dependencies = [
 name = "rs-xrpl"
 version = "0.1.0"
 dependencies = [
- "rs-hello_world",
  "rs-migrate",
  "rs-recover",
  "rs-shrincs",

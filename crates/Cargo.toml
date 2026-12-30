@@ -1,6 +1,5 @@
 [workspace]
 members = [
-    "hello_world",
     "migrate",
     "recover",
     "shrincs",
@@ -12,9 +11,8 @@ members = [
     "xrpl-host-functions-macros",
 ]
 # The derivation program and the prover of crates/recover need the RISC Zero
-# toolchain, and the program of the ConfidentialMPTMigrate receipt builds for
-# the zkVM, not for the host. Each is a workspace of its own, so the xrpld
-# build does not.
+# toolchain. Each is a workspace of its own, so the xrpld build does not.
+# The program of the ConfidentialMPTMigrate receipt builds for the zkVM, not for the host.
 exclude = ["migrate/guest", "recover/guest", "recover/prover"]
 resolver = "3"
 
