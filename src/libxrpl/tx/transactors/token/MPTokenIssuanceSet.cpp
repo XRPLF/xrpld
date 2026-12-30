@@ -40,6 +40,17 @@ isIssuerKeyMigration(ReadView const& view, SLE const& issuance)
         !readLatticeKey(issuance, sfIssuerEncryptionKey);
 }
 
+// The issuance holds an issuer key or an auditor key that is not an EC key.
+bool
+holdsLatticeKey(SLE const& issuance)
+{
+    auto const isNotEcKey = [&](SF_VL const& field) {
+        auto const key = issuance[~field];
+        return key && key->length() != kEcPubKeyLength;
+    };
+    return isNotEcKey(sfIssuerEncryptionKey) || isNotEcKey(sfAuditorEncryptionKey);
+}
+
 }  // namespace
 
 bool
@@ -328,6 +339,12 @@ MPTokenIssuanceSet::preclaim(PreclaimContext const& ctx)
     // ConfidentialMPTMigrate.
     bool const migratesIssuerKey =
         txHasIssuerKey && isIssuerKeyMigration(ctx.view, *sleMptIssuance);
+
+    // With the EC form back in effect, a stored lattice key is still never replaced, and no EC
+    // key is set beside it.
+    if ((txHasIssuerKey || txHasAuditorKey) && !confidentialLatticeActive(ctx.view.rules()) &&
+        holdsLatticeKey(*sleMptIssuance))
+        return tecNO_PERMISSION;
 
     if (canRotateKey)
     {

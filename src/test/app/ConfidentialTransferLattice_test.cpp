@@ -1270,8 +1270,6 @@ class ConfidentialTransferLattice_test : public beast::unit_test::Suite
             {&sfHolderEncryptionKey, &sfConfidentialBalanceSpending, &sfConfidentialBalanceInbox});
     }
 
-    // Red: drop the length check of the stored sfHolderEncryptionKey in
-    // ConfidentialMPTMirrorUpdate::preclaim.
     void
     testMirrorUpdateWithLatticeOff()
     {
@@ -1281,16 +1279,11 @@ class ConfidentialTransferLattice_test : public beast::unit_test::Suite
         Lattice s{env};
         switchOffWithLatticeBalance(s);
 
-        // An EC issuer key replaces the lattice issuer key, so the issuer mirror of bob is not
-        // current. MirrorUpdate refuses a current mirror with the same result.
+        // No transaction makes the issuer mirror of a lattice MPToken not current, and
+        // MirrorUpdate refuses a current mirror with the same result. So these two cases do not
+        // tell the length check from the mirror check.
         Account const ecIssuer{"ecIssuer"};
         s.mpt.generateKeyPair(ecIssuer);
-        s.mpt.set({.account = s.alice, .issuerPubKey = s.mpt.getPubKey(ecIssuer)});
-        auto const issuance = env.le(keylet::mptokenIssuance(s.id()));
-        if (!BEAST_EXPECT(issuance))
-            return;
-        BEAST_EXPECT(!isIssuerMirrorCurrent(*issuance, *s.token(s.bob)));
-
         auto const before = s.token(s.bob);
         auto const amount = s.mpt.encryptAmount(ecIssuer, 100, generateBlindingFactor());
 
@@ -1310,14 +1303,52 @@ class ConfidentialTransferLattice_test : public beast::unit_test::Suite
             .err = tecNO_PERMISSION,
         });
         expectSameBytes(*before, *s.token(s.bob), {&sfIssuerEncryptedBalance});
-        BEAST_EXPECT(!isIssuerMirrorCurrent(*issuance, *s.token(s.bob)));
     }
 
-    // The control of the two tests above: an MPToken with EC values still takes the update.
+    // Red: drop the holdsLatticeKey check in MPTokenIssuanceSet::preclaim.
     void
-    testHolderKeyUpdateOfEcTokenWithLatticeOff()
+    testIssuerKeyWithLatticeOff()
     {
-        testcase("ConfidentialTransferLatticeOff: HolderKeyUpdate rotates an EC MPToken");
+        testcase("ConfidentialTransferLatticeOff: a lattice issuer key is not replaced");
+        using namespace test::jtx;
+        Env env{*this, all_ | featureConfidentialMPTKeyRotation};
+        Lattice s{env};
+        switchOffWithLatticeBalance(s);
+
+        Account const ecKey{"ecKey"};
+        s.mpt.generateKeyPair(ecKey);
+        auto const before = env.le(keylet::mptokenIssuance(s.id()));
+        if (!BEAST_EXPECT(before))
+            return;
+
+        // An EC issuer key, then an EC auditor key.
+        s.mpt.set({
+            .account = s.alice,
+            .issuerPubKey = s.mpt.getPubKey(ecKey),
+            .err = tecNO_PERMISSION,
+        });
+        s.mpt.set({
+            .account = s.alice,
+            .auditorPubKey = s.mpt.getPubKey(ecKey),
+            .err = tecNO_PERMISSION,
+        });
+
+        auto const after = env.le(keylet::mptokenIssuance(s.id()));
+        if (!BEAST_EXPECT(after))
+            return;
+        expectSameBytes(*before, *after, {&sfIssuerEncryptionKey});
+        BEAST_EXPECT(!after->isFieldPresent(sfInitialIssuerEncryptionKey));
+        BEAST_EXPECT(!after->isFieldPresent(sfAuditorEncryptionKey));
+        BEAST_EXPECT(!before->isFieldPresent(sfIssuerKeyEpoch));
+        BEAST_EXPECT(!after->isFieldPresent(sfIssuerKeyEpoch));
+    }
+
+    // The control of the three tests above: an issuance and an MPToken with EC values still take
+    // the updates.
+    void
+    testKeyUpdatesOfEcTokenWithLatticeOff()
+    {
+        testcase("ConfidentialTransferLatticeOff: the keys of an EC MPToken rotate");
         using namespace test::jtx;
         Env env{*this, all_ | featureConfidentialMPTKeyRotation};
         env.enableFeature(featureConfidentialTransferLatticeOff);
@@ -1356,6 +1387,11 @@ class ConfidentialTransferLattice_test : public beast::unit_test::Suite
         BEAST_EXPECTS(
             strHex(sle->getFieldVL(sfHolderEncryptionKey)) == hex(*newKey),
             strHex(sle->getFieldVL(sfHolderEncryptionKey)));
+
+        // The issuer key of an EC issuance still rotates.
+        mpt.set({.account = alice, .issuerPubKey = mpt.getPubKey(bob)});
+        BEAST_EXPECT(mpt.checkEncryptionKeys(bob, std::nullopt));
+        BEAST_EXPECT(mpt.checkKeyEpochs(1U, std::nullopt));
     }
 
 public:
@@ -1366,7 +1402,8 @@ public:
         testConvertWithLatticeV2();
         testHolderKeyUpdateWithLatticeOff();
         testMirrorUpdateWithLatticeOff();
-        testHolderKeyUpdateOfEcTokenWithLatticeOff();
+        testIssuerKeyWithLatticeOff();
+        testKeyUpdatesOfEcTokenWithLatticeOff();
         testEcFieldsRequiredWithoutLattice();
         testMergeFieldsRefusedWithoutLattice();
         testEcFieldsRefused();
