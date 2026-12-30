@@ -420,6 +420,8 @@ enum TECcodes : TERUnderlyingType {
     tecINVALID_PARAMETERS = 203,
     tecTRANCHE_COVERAGE = 229,
     tecTRANCHE_IMPAIRED = 230,
+    tecINSUFFICIENT_COLLATERAL = 243,
+    tecSTALE_PRICE = 244,
 };
 
 //------------------------------------------------------------------------------
