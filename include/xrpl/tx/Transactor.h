@@ -373,6 +373,21 @@ public:
     static NotTEC
     checkSponsor(ReadView const& view, STTx const& tx);
 
+    /**
+     * Applies the account's firewall, if it has one, to this transaction.
+     *
+     * Returns tefFIREWALL_BLOCK when the firewall rejects it, so a blocked
+     * transaction is not applied and claims no fee.
+     */
+    static NotTEC
+    checkFirewall(PreclaimContext const& ctx);
+
+    /**
+     * One base fee for each signer of the transaction's counterparty signature.
+     */
+    static XRPAmount
+    calculateCounterpartyFee(ReadView const& view, STTx const& tx);
+
     /////////////////////////////////////////////////////
 
     // Interface used by AccountDelete
@@ -670,6 +685,34 @@ preflightCheckSigningKey(STObject const& sigObject, Rules const& rules, beast::J
  */
 NotTEC
 preflightCheckPasskey(STObject const& sigObject, Rules const& rules, beast::Journal j);
+
+/**
+ * Checks that a firewall counterparty signature is not made by the account
+ * that sends the transaction.
+ *
+ * The counterparty's approval is worth something only when a key other than
+ * the account's own makes it. A counterparty can name the account as a signer
+ * or as its regular key, and can share a regular key with it; the ledger
+ * would then accept the account's key as the counterparty's. A signer
+ * account on both sides can also sign one side with its master key and the
+ * other with its regular key.
+ *
+ * @param tx The transaction that carries the counterparty signature.
+ * @param counterSig The transaction's sfCounterpartySignature object.
+ * @param j The journal for debug messages.
+ * @return temMALFORMED when an account signs both the transaction and
+ *         counterSig, or when a key signs both; tesSUCCESS otherwise. The
+ *         transaction's Account counts as a signer of the transaction, and a
+ *         signer counts as both the account it signs for and the account of
+ *         its key.
+ *
+ * @note Every transaction type whose preflight calls this is listed in
+ *       firewallCounterpartyType in Transactor.cpp, which exempts it from the
+ *       firewall's MaxFee once its counterparty signature verifies. Keep the
+ *       two in step.
+ */
+[[nodiscard]] NotTEC
+preflightCheckCounterpartySigners(STTx const& tx, STObject const& counterSig, beast::Journal j);
 
 /**
  * Checks the special signing key state needed for simulation
