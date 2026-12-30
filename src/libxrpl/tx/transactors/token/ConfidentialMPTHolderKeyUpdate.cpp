@@ -134,6 +134,10 @@ ConfidentialMPTHolderKeyUpdate::preclaim(PreclaimContext const& ctx)
         return tecNO_PERMISSION;
     }
 
+    // The MPToken holds lattice values, which this EC transaction must not replace.
+    if ((*sleMptoken)[sfHolderEncryptionKey].length() != kEcPubKeyLength)
+        return tecNO_PERMISSION;
+
     if (ctx.tx.isFlag(tfCancelRecovery))
     {
         // Nothing to cancel if no recovery is pending.

@@ -143,6 +143,11 @@ ConfidentialMPTMirrorUpdate::preclaim(PreclaimContext const& ctx)
     if (!sleMptoken->isFieldPresent(sfIssuerEncryptedBalance))
         return tecNO_PERMISSION;
 
+    // The MPToken holds lattice values, which this EC transaction must not replace.
+    if (auto const holderKey = (*sleMptoken)[~sfHolderEncryptionKey];
+        holderKey && holderKey->length() != kEcPubKeyLength)
+        return tecNO_PERMISSION;
+
     bool const hasIssuerAmount = ctx.tx.isFieldPresent(sfIssuerEncryptedAmount);
     bool const hasAuditorAmount = ctx.tx.isFieldPresent(sfAuditorEncryptedAmount);
 

@@ -1202,12 +1202,171 @@ class ConfidentialTransferLattice_test : public beast::unit_test::Suite
         env(jv, Ter(temMALFORMED));
     }
 
+    // Bob gets a lattice balance of 100, then featureConfidentialTransferLatticeOff is enabled.
+    void
+    switchOffWithLatticeBalance(Lattice& s)
+    {
+        s.fund(s.bob, s.bobKey, 100);
+        s.env.enableFeature(featureConfidentialTransferLatticeOff);
+        s.env.close();
+        BEAST_EXPECT(!confidentialLatticeActive(s.env.current()->rules()));
+        auto const keySize = s.token(s.bob)->getFieldVL(sfHolderEncryptionKey).size();
+        BEAST_EXPECTS(keySize == lattice::kPublicKeyBytes, std::to_string(keySize));
+    }
+
+    // Each field is in both entries with the same bytes.
+    void
+    expectSameBytes(SLE const& before, SLE const& after, Fields fields)
+    {
+        for (auto const* field : fields)
+        {
+            BEAST_EXPECTS(
+                before.isFieldPresent(*field) && after.isFieldPresent(*field) &&
+                    before.getFieldVL(*field) == after.getFieldVL(*field),
+                field->getName());
+        }
+    }
+
+    // Red: drop the length check of the stored sfHolderEncryptionKey in
+    // ConfidentialMPTHolderKeyUpdate::preclaim.
+    void
+    testHolderKeyUpdateWithLatticeOff()
+    {
+        testcase("ConfidentialTransferLatticeOff: HolderKeyUpdate refuses a lattice MPToken");
+        using namespace test::jtx;
+        Env env{*this, all_ | featureConfidentialMPTKeyRotation};
+        Lattice s{env};
+        switchOffWithLatticeBalance(s);
+
+        Account const ecKey{"ecKey"};
+        s.mpt.generateKeyPair(ecKey);
+        auto const before = s.token(s.bob);
+
+        s.mpt.holderKeyUpdate({
+            .account = s.bob,
+            .holderPubKey = s.mpt.getPubKey(ecKey),
+            .spendingCiphertext = s.mpt.encryptAmount(ecKey, 100, generateBlindingFactor()),
+            .inboxCiphertext = s.mpt.encryptAmount(ecKey, 0, generateBlindingFactor()),
+            .proof = gMakeZeroBuffer(1),
+            .flags = tfHolderKeyRotation,
+            .err = tecNO_PERMISSION,
+        });
+        expectSameBytes(
+            *before,
+            *s.token(s.bob),
+            {&sfHolderEncryptionKey, &sfConfidentialBalanceSpending, &sfConfidentialBalanceInbox});
+
+        s.mpt.holderKeyUpdate({
+            .account = s.bob,
+            .holderPubKey = s.mpt.getPubKey(ecKey),
+            .proof = gMakeZeroBuffer(1),
+            .flags = tfHolderKeyRecovery,
+            .err = tecNO_PERMISSION,
+        });
+        BEAST_EXPECT(!s.token(s.bob)->isFieldPresent(sfRecoveryKey));
+        expectSameBytes(
+            *before,
+            *s.token(s.bob),
+            {&sfHolderEncryptionKey, &sfConfidentialBalanceSpending, &sfConfidentialBalanceInbox});
+    }
+
+    // Red: drop the length check of the stored sfHolderEncryptionKey in
+    // ConfidentialMPTMirrorUpdate::preclaim.
+    void
+    testMirrorUpdateWithLatticeOff()
+    {
+        testcase("ConfidentialTransferLatticeOff: MirrorUpdate refuses a lattice MPToken");
+        using namespace test::jtx;
+        Env env{*this, all_ | featureConfidentialMPTKeyRotation};
+        Lattice s{env};
+        switchOffWithLatticeBalance(s);
+
+        // An EC issuer key replaces the lattice issuer key, so the issuer mirror of bob is not
+        // current. MirrorUpdate refuses a current mirror with the same result.
+        Account const ecIssuer{"ecIssuer"};
+        s.mpt.generateKeyPair(ecIssuer);
+        s.mpt.set({.account = s.alice, .issuerPubKey = s.mpt.getPubKey(ecIssuer)});
+        auto const issuance = env.le(keylet::mptokenIssuance(s.id()));
+        if (!BEAST_EXPECT(issuance))
+            return;
+        BEAST_EXPECT(!isIssuerMirrorCurrent(*issuance, *s.token(s.bob)));
+
+        auto const before = s.token(s.bob);
+        auto const amount = s.mpt.encryptAmount(ecIssuer, 100, generateBlindingFactor());
+
+        // Issuer mode.
+        s.mpt.mirrorUpdate({
+            .account = s.alice,
+            .holder = s.bob,
+            .issuerEncryptedAmount = amount,
+            .err = tecNO_PERMISSION,
+        });
+        expectSameBytes(*before, *s.token(s.bob), {&sfIssuerEncryptedBalance});
+
+        // Holder mode.
+        s.mpt.mirrorUpdate({
+            .account = s.bob,
+            .issuerEncryptedAmount = amount,
+            .err = tecNO_PERMISSION,
+        });
+        expectSameBytes(*before, *s.token(s.bob), {&sfIssuerEncryptedBalance});
+        BEAST_EXPECT(!isIssuerMirrorCurrent(*issuance, *s.token(s.bob)));
+    }
+
+    // The control of the two tests above: an MPToken with EC values still takes the update.
+    void
+    testHolderKeyUpdateOfEcTokenWithLatticeOff()
+    {
+        testcase("ConfidentialTransferLatticeOff: HolderKeyUpdate rotates an EC MPToken");
+        using namespace test::jtx;
+        Env env{*this, all_ | featureConfidentialMPTKeyRotation};
+        env.enableFeature(featureConfidentialTransferLatticeOff);
+        env.close();
+        BEAST_EXPECT(!confidentialLatticeActive(env.current()->rules()));
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const bobNewKey{"bobNewKey"};
+        MPTTester mpt{env, alice, {.holders = {bob}}};
+        mpt.create({.flags = tfMPTCanLock | tfMPTCanHoldConfidentialBalance | tfMPTCanTransfer});
+        mpt.authorize({.account = bob});
+        mpt.pay(alice, bob, 100);
+        mpt.generateKeyPair(alice);
+        mpt.generateKeyPair(bob);
+        mpt.generateKeyPair(bobNewKey);
+        mpt.set({.account = alice, .issuerPubKey = mpt.getPubKey(alice)});
+        mpt.convert({.account = bob, .amt = 40, .holderPubKey = mpt.getPubKey(bob)});
+        mpt.mergeInbox({.account = bob});
+
+        auto const newKey = mpt.getPubKey(bobNewKey);
+        if (!BEAST_EXPECT(newKey))
+            return;
+        mpt.holderKeyUpdate({
+            .account = bob,
+            .holderPubKey = newKey,
+            .spendingCiphertext = mpt.encryptAmount(bobNewKey, 40, generateBlindingFactor()),
+            .inboxCiphertext = mpt.encryptAmount(bobNewKey, 0, generateBlindingFactor()),
+            .proof = gMakeZeroBuffer(1),
+            .flags = tfHolderKeyRotation,
+        });
+
+        auto const sle = env.le(keylet::mptoken(mpt.issuanceID(), bob.id()));
+        if (!BEAST_EXPECT(sle))
+            return;
+        BEAST_EXPECTS(
+            strHex(sle->getFieldVL(sfHolderEncryptionKey)) == hex(*newKey),
+            strHex(sle->getFieldVL(sfHolderEncryptionKey)));
+    }
+
 public:
     void
     run() override
     {
         testConvertWithLatticeOff();
         testConvertWithLatticeV2();
+        testHolderKeyUpdateWithLatticeOff();
+        testMirrorUpdateWithLatticeOff();
+        testHolderKeyUpdateOfEcTokenWithLatticeOff();
         testEcFieldsRequiredWithoutLattice();
         testMergeFieldsRefusedWithoutLattice();
         testEcFieldsRefused();
