@@ -78,6 +78,7 @@ words:
   - cctools
   - certifi
   - changespq
+  - charconv
   - checkme
   - choco
   - chrono
@@ -173,6 +174,7 @@ words:
   - ifndef
   - ignorelist
   - inequation
+  - iniconfig
   - Injectivity
   - installlogrotate
   - installsystemd
@@ -277,6 +279,7 @@ words:
   - noripple
   - nostdinc
   - notifempty
+  - nowide
   - nudb
   - nullopt
   - nullptr
@@ -302,6 +305,7 @@ words:
   - perminute
   - permissioned
   - pipefail
+  - pluggy
   - pointee
   - populator
   - postun
@@ -323,7 +327,9 @@ words:
   - puboldledger
   - pushd
   - pyenv
+  - pygments
   - pyparsing
+  - pytest
   - qalloc
   - qbsprofile
   - queuable
