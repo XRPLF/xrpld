@@ -112,6 +112,11 @@ enum class HashPrefix : std::uint32_t {
      * inner transaction to multi-sign as the sponsor
      */
     SponsorTxMultiSign = detail::makeHashPrefix('S', 'P', 'M'),
+
+    /**
+     * canonical transaction set account sort key
+     */
+    CanonicalAccount = detail::makeHashPrefix('C', 'A', 'N'),
 };
 
 template <class Hasher>

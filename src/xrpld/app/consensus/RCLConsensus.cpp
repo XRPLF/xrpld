@@ -45,6 +45,7 @@
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/View.h>
 #include <xrpl/protocol/BuildInfo.h>
+#include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/RippleLedgerHash.h>
@@ -504,7 +505,10 @@ RCLConsensus::Adaptor::doAccept(
     // we use the hash of the set.
     //
     // FIXME: Use a std::vector and a custom sorter instead of CanonicalTXSet?
-    CanonicalTXSet retriableTxs{result.txns.map->getHash().asUInt256()};
+    auto const keyMode = prevLedger.ledger->rules().enabled(fixCanonicalAccountSort)
+        ? CanonicalTXSet::AccountKeyMode::Hash
+        : CanonicalTXSet::AccountKeyMode::Xor;
+    CanonicalTXSet retriableTxs{result.txns.map->getHash().asUInt256(), keyMode};
 
     JLOG(j_.debug()) << "Building canonical tx set: " << retriableTxs.key();
 

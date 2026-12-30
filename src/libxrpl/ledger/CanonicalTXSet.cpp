@@ -3,9 +3,11 @@
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/utility/Zero.h>
 #include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/SeqProxy.h>
+#include <xrpl/protocol/digest.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +41,9 @@ operator<(CanonicalTXSet::Key const& lhs, CanonicalTXSet::Key const& rhs)
 UInt256
 CanonicalTXSet::accountKey(AccountID const& account) const
 {
+    if (keyMode_ == AccountKeyMode::Hash)
+        return sha512Half(HashPrefix::CanonicalAccount, salt_, account);
+
     UInt256 ret = beast::kZero;
     memcpy(ret.begin(), account.begin(), account.size());
     ret ^= salt_;

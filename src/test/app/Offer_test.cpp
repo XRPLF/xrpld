@@ -5217,7 +5217,9 @@ public:
     {
         using namespace jtx;
         env(trust(owner, eur(100)));
+        env.close();
         env(pay(gw, owner, eur(10)));
+        env.close();
         auto const k = keylet::offer(owner, SeqProxy::rawSequence(env.seq(owner)));
         env(offer(owner, usd(10), eur(10)));
         env(pay(owner, gw, eur(10)));
@@ -5240,7 +5242,9 @@ public:
         auto const usd = gw["USD"];
         auto const eur = gw["EUR"];
         env.fund(XRP(10000), gw, alice, bob);
+        env.close();
         env(trust(alice, usd(100)));
+        env.close();
         env(pay(gw, alice, usd(100)));
         env.close();
         auto const bobOffer = createUnfundedOffer(env, gw, bob, usd, eur);
@@ -5288,7 +5292,9 @@ public:
         auto const usd = gw["USD"];
         auto const eur = gw["EUR"];
         env.fund(XRP(10000), gw, alice, bob);
+        env.close();
         env(trust(alice, usd(100)));
+        env.close();
         env(pay(gw, alice, usd(100)));
         env.close();
 
@@ -5331,7 +5337,9 @@ public:
         auto const usd = gw["USD"];
         auto const eur = gw["EUR"];
         env.fund(XRP(10000), gw, alice, bob);
+        env.close();
         env(trust(alice, usd(100)));
+        env.close();
         env(pay(gw, alice, usd(100)));
         env.close();
 

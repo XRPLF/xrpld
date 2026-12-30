@@ -88,8 +88,25 @@ private:
 public:
     using ConstIterator = std::map<Key, std::shared_ptr<STTx const>>::const_iterator;
 
+    /**
+     * Selects how account sort keys are derived from the per-set salt and AccountID.
+     */
+    enum class AccountKeyMode : bool {
+        Xor = false,  ///< Bitwise XOR of AccountID and salt.
+        Hash = true,  ///< Domain-separated SHA-512Half of salt and AccountID.
+    };
+
 public:
-    explicit CanonicalTXSet(LedgerHash const& saltHash) : salt_(saltHash)
+    /**
+     * Construct an empty canonical transaction set.
+     *
+     * @param saltHash Per-set salt mixed into each account sort key.
+     * @param keyMode How @p saltHash and AccountID are combined into the sort key.
+     */
+    explicit CanonicalTXSet(
+        LedgerHash const& saltHash,
+        AccountKeyMode keyMode = AccountKeyMode::Xor)
+        : salt_(saltHash), keyMode_(keyMode)
     {
     }
 
@@ -173,8 +190,10 @@ private:
 
     std::map<Key, std::shared_ptr<STTx const>> map_;
 
-    // Used to salt the accounts so people can't mine for low account numbers
+    // Per-set salt mixed with each AccountID to randomize inter-account order.
     UInt256 salt_;
+
+    AccountKeyMode keyMode_{AccountKeyMode::Xor};
 };
 
 }  // namespace xrpl

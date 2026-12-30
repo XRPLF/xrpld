@@ -15,6 +15,7 @@
 #include <xrpl/json/to_string.h>
 #include <xrpl/protocol/ApiVersion.h>
 #include <xrpl/protocol/ErrorCodes.h>
+#include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/jss.h>
 
 #include <memory>
@@ -184,14 +185,28 @@ class TransactionEntry_test : public beast::unit_test::Suite
     }
 
     void
-    testRequest(unsigned apiVersion)
+    testRequest(unsigned apiVersion, FeatureBitset features)
     {
         testcase("Basic request API version " + std::to_string(apiVersion));
         using namespace test::jtx;
-        Env env{*this, envconfig([](std::unique_ptr<Config> cfg) {
-                    cfg->fees.referenceFee = 10;
-                    return cfg;
-                })};
+        Env env{
+            *this,
+            envconfig([](std::unique_ptr<Config> cfg) {
+                cfg->fees.referenceFee = 10;
+                return cfg;
+            }),
+            features};
+
+        bool const hashedSort = features[fixCanonicalAccountSort];
+        std::string const ledger3Hash = hashedSort
+            ? "EDA292A89BEAAA9918812C153684FAD1AC0B383787CA9D62B3B2296E525A72B5"
+            : "A1E8FDA5E13F61FBD4F965214654522C0423432565CEF9E38CE233AA776CA250";
+        std::string const ledger4Hash = hashedSort
+            ? "46E6D0C3C054428E4636AE0818678E8BEB65CB6AAFB90660C5E591E9C1223C2F"
+            : "1508BD19CCB23735A614431CA6E8FE9507A5B7FFF1274C651A0801EF02D0521B";
+        std::string const ledger5Hash = hashedSort
+            ? "C7901496E332233E7B652E564CCDF9887863696D3B5CE87E38ABA6A1C74F3BE0"
+            : "38FB25254CAB30480E3AC819A456CBA1F3B9C0ACEF51B7320CDD3FFD3ECF61BA";
 
         auto const checkTx = [this, &env, apiVersion](
                                  int index,
@@ -308,7 +323,7 @@ class TransactionEntry_test : public beast::unit_test::Suite
             "TransactionType" : "AccountSet",
             "TxnSignature" : "3044022007B35E3B99460534FF6BC3A66FBBA03591C355CC38E38588968E87CCD01BE229022071A443026DE45041B55ABB1CC76812A87EA701E475BBB7E165513B4B242D3474",
 })",
-            "A1E8FDA5E13F61FBD4F965214654522C0423432565CEF9E38CE233AA776CA250",
+            ledger3Hash,
             "2000-01-01T00:00:10Z");
         checkTx(
             env.closed()->seq(),
@@ -322,7 +337,7 @@ class TransactionEntry_test : public beast::unit_test::Suite
             "TransactionType" : "AccountSet",
             "TxnSignature" : "3045022100C8857FC0759A2AC0D2F320684691A66EAD252EAED9EF88C79791BC58BFCC9D860220421722286487DD0ED6BBA626CE6FCBDD14289F7F4726870C3465A4054C2702D7",
 })",
-            "A1E8FDA5E13F61FBD4F965214654522C0423432565CEF9E38CE233AA776CA250",
+            ledger3Hash,
             "2000-01-01T00:00:10Z");
 
         env.trust(a2["USD"](1000), a1);
@@ -351,7 +366,7 @@ class TransactionEntry_test : public beast::unit_test::Suite
             "TransactionType" : "Payment",
             "TxnSignature" : "3044022033D9EBF7F02950AF2F6B13C07AEE641C8FEBDD540A338FCB9027A965A4AED35B02206E4E227DCC226A3456C0FEF953449D21645A24EB63CA0BB7C5B62470147FD1D1",
 })",
-            "1508BD19CCB23735A614431CA6E8FE9507A5B7FFF1274C651A0801EF02D0521B",
+            ledger4Hash,
             "2000-01-01T00:00:20Z");
 
         checkTx(
@@ -373,7 +388,7 @@ class TransactionEntry_test : public beast::unit_test::Suite
             "TransactionType" : "Payment",
             "TxnSignature" : "30450221008A722B7F16EDB2348886E88ED4EC682AE9973CC1EE0FF37C93BB2CEC821D3EDF022059E464472031BA5E0D88A93E944B6A8B8DB3E1D5E5D1399A805F615789DB0BED",
 })",
-            "1508BD19CCB23735A614431CA6E8FE9507A5B7FFF1274C651A0801EF02D0521B",
+            ledger4Hash,
             "2000-01-01T00:00:20Z");
 
         env(offer(a2, XRP(100), a2["USD"](1)));
@@ -399,7 +414,7 @@ class TransactionEntry_test : public beast::unit_test::Suite
             "TransactionType" : "OfferCreate",
             "TxnSignature" : "304502210093FC93ACB77B4E3DE3315441BD010096734859080C1797AB735EB47EBD541BD102205020BB1A7C3B4141279EE4C287C13671E2450EA78914EFD0C6DB2A18344CD4F2",
 })",
-            "38FB25254CAB30480E3AC819A456CBA1F3B9C0ACEF51B7320CDD3FFD3ECF61BA",
+            ledger5Hash,
             "2000-01-01T00:00:30Z");
     }
 
@@ -408,7 +423,13 @@ public:
     run() override
     {
         testBadInput();
-        forAllApiVersions([this](unsigned apiVersion) { testRequest(apiVersion); });
+        using namespace test::jtx;
+        auto const all = testableAmendments();
+        for (auto const& features : {all - fixCanonicalAccountSort, all})
+        {
+            forAllApiVersions(
+                [this, features](unsigned apiVersion) { testRequest(apiVersion, features); });
+        }
     }
 };
 
