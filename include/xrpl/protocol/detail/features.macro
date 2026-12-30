@@ -178,3 +178,5 @@ XRPL_FEATURE(Quantum,                     Supported::Yes, VoteBehavior::DefaultN
 XRPL_FEATURE(QuantumSunset,               Supported::Yes, VoteBehavior::DefaultNo)
 XRPL_FEATURE(PaymentChannelRotate,        Supported::Yes, VoteBehavior::DefaultNo)
 XRPL_FEATURE(PerpetualFutures,            Supported::Yes, VoteBehavior::DefaultNo)
+// Requires Sponsor, LendingProtocol and SingleAssetVault.
+XRPL_FEATURE(AccountLeasing,              Supported::No,  VoteBehavior::DefaultNo)
