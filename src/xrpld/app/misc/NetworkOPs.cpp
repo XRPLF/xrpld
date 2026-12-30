@@ -77,6 +77,7 @@
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/OrderBookDB.h>
 #include <xrpl/ledger/ReadView.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/helpers/DirectoryHelpers.h>
 #include <xrpl/ledger/helpers/MPTokenHelpers.h>
 #include <xrpl/ledger/helpers/TokenHelpers.h>
@@ -4046,7 +4047,7 @@ NetworkOPsImp::pubAccountTransaction(
     AcceptedLedgerTx const& transaction,
     bool last)
 {
-    HashSet<InfoSub::Pointer> notify;
+    HashMap<std::uint64_t, InfoSub::Pointer> notify;
     int iProposed = 0;
     int iAccepted = 0;
 
@@ -4070,7 +4071,7 @@ NetworkOPsImp::pubAccountTransaction(
 
                         if (p)
                         {
-                            notify.insert(p);
+                            notify.emplace(p->getSeq(), p);
                             ++it;
                             ++iProposed;
                         }
@@ -4091,7 +4092,7 @@ NetworkOPsImp::pubAccountTransaction(
 
                         if (p)
                         {
-                            notify.insert(p);
+                            notify.emplace(p->getSeq(), p);
                             ++it;
                             ++iAccepted;
                         }
@@ -4146,7 +4147,7 @@ NetworkOPsImp::pubAccountTransaction(
         auto const trResult = transaction.getResult();
         MultiApiJson jvObj = transJson(stTxn, trResult, true, ledger, metaRef);
 
-        for (InfoSub::Ref isrListener : notify)
+        for (auto const& [seq, isrListener] : notify)
         {
             jvObj.visit(
                 isrListener->getApiVersion(),  //
@@ -4181,7 +4182,7 @@ NetworkOPsImp::pubProposedAccountTransaction(
     std::shared_ptr<STTx const> const& tx,
     TER result)
 {
-    HashSet<InfoSub::Pointer> notify;
+    HashMap<std::uint64_t, InfoSub::Pointer> notify;
     int iProposed = 0;
 
     {
@@ -4203,7 +4204,7 @@ NetworkOPsImp::pubProposedAccountTransaction(
 
                     if (p)
                     {
-                        notify.insert(p);
+                        notify.emplace(p->getSeq(), p);
                         ++it;
                         ++iProposed;
                     }
@@ -4223,7 +4224,7 @@ NetworkOPsImp::pubProposedAccountTransaction(
         // Create two different Json objects, for different API versions
         MultiApiJson const jvObj = transJson(tx, result, false, ledger, std::nullopt);
 
-        for (InfoSub::Ref isrListener : notify)
+        for (auto const& [seq, isrListener] : notify)
         {
             jvObj.visit(
                 isrListener->getApiVersion(),  //
@@ -4486,7 +4487,7 @@ NetworkOPsImp::pubMPTTransaction(AcceptedLedgerTx const& alTx, MultiApiJson cons
 
     // Declared before the lock so a last-reference ~InfoSub runs after
     // mptLock_ is released (see the deferred-destruction rule).
-    HashSet<InfoSub::Pointer> notify;
+    HashMap<std::uint64_t, InfoSub::Pointer> notify;
 
     {
         std::scoped_lock const sl(mptLock_);
@@ -4502,7 +4503,7 @@ NetworkOPsImp::pubMPTTransaction(AcceptedLedgerTx const& alTx, MultiApiJson cons
 
                     if (p)
                     {
-                        notify.insert(p);
+                        notify.emplace(p->getSeq(), p);
                         ++it;
                     }
                     else
@@ -4517,7 +4518,7 @@ NetworkOPsImp::pubMPTTransaction(AcceptedLedgerTx const& alTx, MultiApiJson cons
     if (notify.empty())
         return;
 
-    for (InfoSub::Ref isrListener : notify)
+    for (auto const& [seq, isrListener] : notify)
     {
         jvObj.visit(isrListener->getApiVersion(), [&](json::Value const& jv) {
             isrListener->send(jv, true);
@@ -4867,7 +4868,7 @@ NetworkOPsImp::subAccountHistoryStart(
     }
     if (accountId == kGenesisAccountId)
     {
-        if (auto const sleAcct = ledger->read(accountKeylet); sleAcct)
+        if (auto const sleAcct = AccountRootEntryR(accountKeylet, *ledger))
         {
             if (sleAcct->getFieldU32(sfSequence) == 1)
             {
