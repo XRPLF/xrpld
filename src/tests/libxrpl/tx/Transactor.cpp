@@ -1,5 +1,8 @@
 #include <xrpl/tx/Transactor.h>
 
+#include <tests/libxrpl/helpers/Account.h>
+#include <tests/libxrpl/helpers/TxTest.h>
+
 #include <xrpl/basics/Blob.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STObject.h>
@@ -9,8 +12,6 @@
 #include <xrpl/protocol_autogen/transactions/AccountSet.h>
 
 #include <gtest/gtest.h>
-#include <helpers/Account.h>
-#include <helpers/TxTest.h>
 
 #include <utility>
 
