@@ -32,7 +32,8 @@
           "schedule",
           "workflow_dispatch"
         ],
-        "benchmark": true
+        "benchmark": true,
+        "build_analyzer": true
       },
 
       {
@@ -57,7 +58,8 @@
           "push",
           "schedule",
           "workflow_dispatch"
-        ]
+        ],
+        "extra_cmake_args": "-Dpch=OFF"
       },
 
       {
