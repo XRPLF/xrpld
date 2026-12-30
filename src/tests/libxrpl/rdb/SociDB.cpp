@@ -1,5 +1,8 @@
 #include <xrpl/rdb/SociDB.h>
 
+#include <tests/libxrpl/helpers/CaptureSink.h>
+#include <tests/libxrpl/helpers/TestServiceRegistry.h>
+
 #include <xrpl/basics/FileUtilities.h>
 #include <xrpl/beast/core/LexicalCast.h>
 #include <xrpl/beast/insight/NullCollector.h>
@@ -7,9 +10,6 @@
 #include <xrpl/core/JobQueue.h>
 
 #include <gtest/gtest.h>
-#include <helpers/CaptureSink.h>
-#include <helpers/PerfLogStub.h>
-#include <helpers/TestServiceRegistry.h>
 #include <soci/blob.h>
 #include <soci/into.h>
 #include <soci/session.h>
@@ -178,14 +178,13 @@ struct SociDbWal : ::testing::Test
     TempDir tempDir;
     std::filesystem::path const dbPath{tempDir.file("wal.db")};
     CaptureServiceRegistry registry;
-    PerfLogStub perfLog;
     // The queue has no threads, because the tests call `checkpoint()` directly.
     JobQueue jobQueue{
         0,
         beast::insight::NullCollector::make(),
         registry.getJournal("JobQueue"),
         registry.getLogs(),
-        perfLog};
+        registry.getPerfLog()};
     std::shared_ptr<soci::session> session = std::make_shared<soci::session>();
 
     /**
