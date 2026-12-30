@@ -422,6 +422,10 @@ enum TECcodes : TERUnderlyingType {
     tecTRANCHE_IMPAIRED = 230,
     tecINSUFFICIENT_COLLATERAL = 243,
     tecSTALE_PRICE = 244,
+    // AlphaNet registry block for Managed Vault.
+    tecSTALE_MARK = 226,
+    tecDEALING_HALTED = 227,
+    tecROLE_CONFLICT = 228,
 };
 
 //------------------------------------------------------------------------------
