@@ -104,6 +104,7 @@ words:
   - ctest
   - ctid
   - currenttxhash
+  - dalek
   - daria
   - dcmake
   - DDILITHIUM
@@ -146,6 +147,7 @@ words:
   - godexsoft
   - gpgcheck
   - gpgkey
+  - groth
   - Hinnant
   - hotwallet
   - hwaddress

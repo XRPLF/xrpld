@@ -1603,3 +1603,14 @@ TRANSACTION(ttMANIFEST_SET, 253, SetManifest,
     ({
     {sfManifest, SoeRequired},
 }))
+/** This transaction moves the authority of a secp256k1 or an ed25519 key over Owner to the
+    sending account, by a zero-knowledge proof of the seed that the key came from. */
+#if TRANSACTION_INCLUDE
+#   include <xrpl/tx/transactors/account/QuantumRecover.h>
+#endif
+TRANSACTION(ttQUANTUM_RECOVER, 198, QuantumRecover,
+    ({.amendment = featureQuantumSunset}),
+    ({
+    {sfOwner, SoeRequired},
+    {sfZKProof, SoeRequired},
+}))
