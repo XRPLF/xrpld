@@ -5,6 +5,7 @@
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/KeyAlgorithm.h>
 #include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SField.h>
@@ -22,17 +23,15 @@ SetRegularKey::calculateBaseFee(ReadView const& view, STTx const& tx)
     auto const id = tx.getAccountID(sfAccount);
     auto const spk = tx.getSigningPubKey();
 
-    if (publicKeyType(makeSlice(spk)))
+    if (isKeyAllowed(makeSlice(spk), KeyRole::Account, view.rules()) &&
+        calcAccountID(PublicKey(makeSlice(spk))) == id)
     {
-        if (calcAccountID(PublicKey(makeSlice(spk))) == id)
-        {
-            auto const sle = AccountRootEntryR(id, view);
+        auto const sle = AccountRootEntryR(id, view);
 
-            if (sle && !sle->isFlag(lsfPasswordSpent))
-            {
-                // flag is armed and they signed with the right account
-                return XRPAmount{0};
-            }
+        if (sle && !sle->isFlag(lsfPasswordSpent))
+        {
+            // flag is armed and they signed with the right account
+            return XRPAmount{0};
         }
     }
 
