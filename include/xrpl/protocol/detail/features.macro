@@ -177,3 +177,4 @@ XRPL_FEATURE(OnChainManifests,            Supported::No,  VoteBehavior::DefaultN
 XRPL_FEATURE(Quantum,                     Supported::Yes, VoteBehavior::DefaultNo)
 XRPL_FEATURE(QuantumSunset,               Supported::Yes, VoteBehavior::DefaultNo)
 XRPL_FEATURE(PaymentChannelRotate,        Supported::Yes, VoteBehavior::DefaultNo)
+XRPL_FEATURE(PerpetualFutures,            Supported::Yes, VoteBehavior::DefaultNo)
