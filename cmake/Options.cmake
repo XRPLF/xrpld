@@ -60,6 +60,11 @@ set(UNIT_TEST_REFERENCE_FEE
     CACHE STRING
     "Reference fee used by the embedded unit tests"
 )
+set(UNIT_TEST_KEY_TYPE
+    "Secp256k1"
+    CACHE STRING
+    "Key type of the accounts in the embedded unit tests"
+)
 
 get_property(is_multiconfig GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 

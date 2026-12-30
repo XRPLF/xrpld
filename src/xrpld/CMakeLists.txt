@@ -93,6 +93,7 @@ if(tests)
         xrpl.xrpld.legacy_tests
         PRIVATE
             UNIT_TEST_REFERENCE_FEE=${UNIT_TEST_REFERENCE_FEE}
+            UNIT_TEST_KEY_TYPE=${UNIT_TEST_KEY_TYPE}
             $<$<BOOL:${is_ci}>:XRPL_RUNNING_IN_CI>
     )
     if(pch)
