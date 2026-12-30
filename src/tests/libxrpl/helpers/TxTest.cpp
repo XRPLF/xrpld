@@ -196,7 +196,10 @@ TxTest::close()
 
     auto const newLedger = std::make_shared<Ledger>(prevLedger, ledgerCloseTime);
 
-    CanonicalTXSet txSet(prevLedger.header().hash);
+    auto const keyMode = prevLedger.rules().enabled(fixCanonicalAccountSort)
+        ? CanonicalTXSet::AccountKeyMode::Hash
+        : CanonicalTXSet::AccountKeyMode::Xor;
+    CanonicalTXSet txSet(prevLedger.header().hash, keyMode);
     for (auto const& tx : pendingTxs_)
         txSet.insert(tx);
 
