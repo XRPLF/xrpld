@@ -337,6 +337,8 @@ LEDGER_ENTRY(ltPAYCHAN, 0x0078, PayChannel, payment_channel, ({
     {sfDestinationNode,      SoeOptional},
     {sfTransferRate,         SoeOptional},
     {sfIssuerNode,           SoeOptional},
+    {sfPreviousPublicKey,    SoeOptional},
+    {sfPreviousKeyExpiration, SoeOptional},
 }))
 
 /** The ledger object which tracks the AMM.

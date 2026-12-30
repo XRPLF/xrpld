@@ -37,6 +37,8 @@ TEST(PayChannelTests, BuilderSettersRoundTrip)
     auto const destinationNodeValue = canonical_UINT64();
     auto const transferRateValue = canonical_UINT32();
     auto const issuerNodeValue = canonical_UINT64();
+    auto const previousPublicKeyValue = canonical_VL();
+    auto const previousKeyExpirationValue = canonical_UINT32();
 
     PayChannelBuilder builder{
         accountValue,
@@ -58,6 +60,8 @@ TEST(PayChannelTests, BuilderSettersRoundTrip)
     builder.setDestinationNode(destinationNodeValue);
     builder.setTransferRate(transferRateValue);
     builder.setIssuerNode(issuerNodeValue);
+    builder.setPreviousPublicKey(previousPublicKeyValue);
+    builder.setPreviousKeyExpiration(previousKeyExpirationValue);
 
     builder.setLedgerIndex(index);
     builder.setFlags(0x1u);
@@ -186,6 +190,22 @@ TEST(PayChannelTests, BuilderSettersRoundTrip)
         EXPECT_TRUE(entry.hasIssuerNode());
     }
 
+    {
+        auto const& expected = previousPublicKeyValue;
+        auto const actualOpt = entry.getPreviousPublicKey();
+        ASSERT_TRUE(actualOpt.has_value());
+        expectEqualField(expected, *actualOpt, "sfPreviousPublicKey");
+        EXPECT_TRUE(entry.hasPreviousPublicKey());
+    }
+
+    {
+        auto const& expected = previousKeyExpirationValue;
+        auto const actualOpt = entry.getPreviousKeyExpiration();
+        ASSERT_TRUE(actualOpt.has_value());
+        expectEqualField(expected, *actualOpt, "sfPreviousKeyExpiration");
+        EXPECT_TRUE(entry.hasPreviousKeyExpiration());
+    }
+
     EXPECT_TRUE(entry.hasLedgerIndex());
     auto const ledgerIndex = entry.getLedgerIndex();
     ASSERT_TRUE(ledgerIndex.has_value());
@@ -216,6 +236,8 @@ TEST(PayChannelTests, BuilderFromSleRoundTrip)
     auto const destinationNodeValue = canonical_UINT64();
     auto const transferRateValue = canonical_UINT32();
     auto const issuerNodeValue = canonical_UINT64();
+    auto const previousPublicKeyValue = canonical_VL();
+    auto const previousKeyExpirationValue = canonical_UINT32();
 
     auto sle = std::make_shared<SLE>(PayChannel::entryType, index);
 
@@ -236,6 +258,8 @@ TEST(PayChannelTests, BuilderFromSleRoundTrip)
     sle->at(sfDestinationNode) = destinationNodeValue;
     sle->at(sfTransferRate) = transferRateValue;
     sle->at(sfIssuerNode) = issuerNodeValue;
+    sle->at(sfPreviousPublicKey) = previousPublicKeyValue;
+    sle->at(sfPreviousKeyExpiration) = previousKeyExpirationValue;
 
     PayChannelBuilder builderFromSle{sle};
     EXPECT_TRUE(builderFromSle.validate());
@@ -440,6 +464,32 @@ TEST(PayChannelTests, BuilderFromSleRoundTrip)
         expectEqualField(expected, *fromBuilderOpt, "sfIssuerNode");
     }
 
+    {
+        auto const& expected = previousPublicKeyValue;
+
+        auto const fromSleOpt = entryFromSle.getPreviousPublicKey();
+        auto const fromBuilderOpt = entryFromBuilder.getPreviousPublicKey();
+
+        ASSERT_TRUE(fromSleOpt.has_value());
+        ASSERT_TRUE(fromBuilderOpt.has_value());
+
+        expectEqualField(expected, *fromSleOpt, "sfPreviousPublicKey");
+        expectEqualField(expected, *fromBuilderOpt, "sfPreviousPublicKey");
+    }
+
+    {
+        auto const& expected = previousKeyExpirationValue;
+
+        auto const fromSleOpt = entryFromSle.getPreviousKeyExpiration();
+        auto const fromBuilderOpt = entryFromBuilder.getPreviousKeyExpiration();
+
+        ASSERT_TRUE(fromSleOpt.has_value());
+        ASSERT_TRUE(fromBuilderOpt.has_value());
+
+        expectEqualField(expected, *fromSleOpt, "sfPreviousKeyExpiration");
+        expectEqualField(expected, *fromBuilderOpt, "sfPreviousKeyExpiration");
+    }
+
     EXPECT_EQ(entryFromSle.getKey(), index);
     EXPECT_EQ(entryFromBuilder.getKey(), index);
 }
@@ -526,5 +576,9 @@ TEST(PayChannelTests, OptionalFieldsReturnNullopt)
     EXPECT_FALSE(entry.getTransferRate().has_value());
     EXPECT_FALSE(entry.hasIssuerNode());
     EXPECT_FALSE(entry.getIssuerNode().has_value());
+    EXPECT_FALSE(entry.hasPreviousPublicKey());
+    EXPECT_FALSE(entry.getPreviousPublicKey().has_value());
+    EXPECT_FALSE(entry.hasPreviousKeyExpiration());
+    EXPECT_FALSE(entry.getPreviousKeyExpiration().has_value());
 }
 }

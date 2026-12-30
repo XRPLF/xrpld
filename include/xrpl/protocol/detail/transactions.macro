@@ -1614,3 +1614,13 @@ TRANSACTION(ttQUANTUM_RECOVER, 198, QuantumRecover,
     {sfOwner, SoeRequired},
     {sfZKProof, SoeRequired},
 }))
+/** This transaction type replaces the public key of an open payment channel. */
+#if TRANSACTION_INCLUDE
+#   include <xrpl/tx/transactors/payment_channel/PaymentChannelRotate.h>
+#endif
+TRANSACTION(ttPAYCHAN_ROTATE, 199, PaymentChannelRotate,
+    ({.amendment = featurePaymentChannelRotate}),
+    ({
+    {sfChannel, SoeRequired},
+    {sfPublicKey, SoeRequired},
+}))
