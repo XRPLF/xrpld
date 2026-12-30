@@ -4,6 +4,7 @@
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/contract.h>
 #include <xrpl/basics/strHex.h>
+#include <xrpl/beast/net/IPEndpoint.h>
 #include <xrpl/protocol/KeyAlgorithm.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/UintTypes.h>
@@ -18,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -45,7 +47,7 @@ parseBase58(TokenType type, std::string const& s)
 
 namespace detail {
 
-KeyBytes::KeyBytes(Slice const& bytes) : size_(bytes.size())
+KeyBytes::KeyBytes(Slice bytes) : size_(bytes.size())
 {
     if (size_ <= kInlineSize)
     {
@@ -64,7 +66,7 @@ KeyBytes::KeyBytes(Slice const& bytes) : size_(bytes.size())
 
 // Refuse a slice that is not a public key before its bytes are copied.
 static Slice
-checkedPublicKey(Slice const& slice)
+checkedPublicKey(Slice slice)
 {
     if (slice.size() < minPublicKeySize())
     {
@@ -139,7 +141,8 @@ verifyDigest(
     if (algorithm == nullptr || algorithm->operations->verifyDigest == nullptr)
         logicError("verifyDigest: the algorithm of this key cannot verify a digest");
 
-    return algorithm->operations->verifyDigest(publicKey, digest, sig, mustBeFullyCanonical);
+    return algorithm->operations->verifyDigest(
+        publicKey, digest, sig, mustBeFullyCanonical ? FullyCanonical::Yes : FullyCanonical::No);
 }
 
 bool
@@ -160,6 +163,25 @@ calcNodeID(PublicKey const& pk)
     RipeshaHasher h;
     h(pk.data(), pk.size());
     return NodeID::fromRaw(static_cast<RipeshaHasher::ResultType>(h));
+}
+
+std::string
+getFingerprint(
+    beast::ip::Endpoint const& address,
+    std::optional<PublicKey> const& publicKey,
+    std::optional<std::string> const& id)
+{
+    std::stringstream ss;
+    ss << "IP Address: " << address;
+    if (publicKey.has_value())
+    {
+        ss << ", Public Key: " << toBase58(TokenType::NodePublic, *publicKey);
+    }
+    if (id.has_value())
+    {
+        ss << ", Id: " << id.value();
+    }
+    return ss.str();
 }
 
 }  // namespace xrpl

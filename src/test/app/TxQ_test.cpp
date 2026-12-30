@@ -3374,7 +3374,6 @@ public:
         testcase("server info");
 
         auto cfg = makeConfig({{Keys::kMinimumTxnInLedgerStandalone, "3"}});
-        cfg->localLoadFeeUpdatesEnabled = false;
         Env env(*this, std::move(cfg));
         auto const baseFee = env.current()->fees().base.drops();
         EnvSs envs(env);
@@ -4426,7 +4425,6 @@ public:
             {Keys::kMinimumQueueSize, "50"},
         });
 
-        cfg->localLoadFeeUpdatesEnabled = false;
         Env env(*this, std::move(cfg));
         auto const baseFee = env.current()->fees().base.drops();
 

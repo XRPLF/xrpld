@@ -243,7 +243,6 @@ PeerImp::~PeerImp()
     overlay_.deletePeer(id_);
     overlay_.onPeerDeactivate(id_);
     overlay_.peerFinder().onClosed(slot_);
-    overlay_.remove(slot_);
 
     if (inCluster)
     {
@@ -513,6 +512,24 @@ PeerImp::reserveRelayedSendQueueBytes(std::size_t const bytes)
 {
     return reserveSendQueueBytesUnless(
         bytes, [](std::size_t const reserved) { return reserved >= tuning::kDropSendQueueBytes; });
+}
+
+void
+PeerImp::sendEndpoints(std::vector<peer_finder::Endpoint> const& endpoints)
+{
+    protocol::TMEndpoints tm;
+    tm.set_version(2);
+
+    for (auto const& ep : endpoints)
+    {
+        auto& tme2 = *tm.add_endpoints_v2();
+        tme2.set_endpoint(ep.address.toString());
+        tme2.set_hops(ep.hops);
+    }
+
+    // Only send it if not empty
+    if (!tm.endpoints_v2().empty())
+        send(std::make_shared<Message>(tm, protocol::mtENDPOINTS));
 }
 
 void
@@ -2569,16 +2586,16 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMProposeSet> const& m)
 
     auto const sig = makeSlice(set.signature());
 
-    // Preliminary check for the validity of the signature: A DER encoded
-    // signature can't be longer than 72 bytes.
-    if ((std::clamp<std::size_t>(sig.size(), 64, 72) != sig.size()) ||
-        (!isKeyAllowed(
-            makeSlice(set.nodepubkey()),
-            KeyRole::ValidatorSigning,
-            EnabledAlgorithms::alwaysEnabled())))
+    // Preliminary check for the validity of the signature: the key must be a
+    // validator signing key, and the signature can't be longer than the
+    // largest signature of the key's algorithm.
+    auto const* const algorithm = keyAlgorithmFor(
+        makeSlice(set.nodepubkey()), KeyRole::ValidatorSigning, EnabledAlgorithms::alwaysEnabled());
+    if ((algorithm == nullptr) ||
+        (std::clamp<std::size_t>(sig.size(), 64, algorithm->maxSignatureSize) != sig.size()))
     {
         JLOG(pJournal_.warn()) << "Proposal: malformed";
-        fee_.update(resource::kFeeInvalidSignature, " signature can't be longer than 72 bytes");
+        fee_.update(resource::kFeeInvalidSignature, " signature or key is malformed");
         return;
     }
 
