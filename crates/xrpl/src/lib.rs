@@ -4,3 +4,5 @@
 pub use rs_hello_world;
 pub use rs_recover;
 pub use rs_shrincs;
+pub use xrpl_wasm_testkit;
+pub use xrpl_wasm_vm_ffi;

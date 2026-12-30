@@ -1,12 +1,22 @@
 [workspace]
-members = ["hello_world", "recover", "shrincs", "xrpl"]
+members = [
+    "hello_world",
+    "recover",
+    "shrincs",
+    "xrpl",
+    "xrpl-wasm-vm-ffi",
+    "xrpl-wasm-vm",
+    "xrpl-wasm-testkit",
+    "xrpl-host-functions",
+    "xrpl-host-functions-macros",
+]
 # The derivation program and the prover of crates/recover need the RISC Zero
 # toolchain. Each is a workspace of its own, so the xrpld build does not.
 exclude = ["recover/guest", "recover/prover"]
 resolver = "3"
 
 [workspace.dependencies]
-cxx = { version = "1.0.198", features = ["c++20"] }
+cxx = { version = "1.0.199", features = ["c++20"] }
 
 [workspace.package]
 edition = "2024"
@@ -18,4 +28,5 @@ unexpected_cfgs = { level = "warn", check-cfg = [ 'cfg(coverage)', 'cfg(coverage
 opt-level = 3
 overflow-checks = true
 lto = true
+codegen-units = 1
 debug = true

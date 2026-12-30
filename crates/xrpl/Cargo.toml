@@ -14,6 +14,8 @@ crate-type = ["staticlib"]
 rs-hello_world = { path = "../hello_world" }
 rs-recover = { path = "../recover" }
 rs-shrincs = { path = "../shrincs" }
+xrpl-wasm-vm-ffi = { path = "../xrpl-wasm-vm-ffi" }
+xrpl-wasm-testkit = { path = "../xrpl-wasm-testkit" }
 
 [lints]
 workspace = true

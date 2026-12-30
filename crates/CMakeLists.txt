@@ -49,11 +49,15 @@ if(is_msvc)
 endif()
 
 function(add_xrpl_crate name)
-    cmake_parse_arguments(ARG "" "CRATE" "FILES" ${ARGN})
+    cmake_parse_arguments(ARG "" "CRATE;DIRECTORY" "FILES" ${ARGN})
     # corrosion_add_cxxbridge reads the crate's directory from the target named
     # by CRATE, and Corrosion makes no target for an rlib. Crate rs_<dir> is in
-    # crates/<dir>.
-    string(REGEX REPLACE "^rs_" "" directory ${ARG_CRATE})
+    # crates/<dir>, unless DIRECTORY names another directory.
+    if(ARG_DIRECTORY)
+        set(directory ${ARG_DIRECTORY})
+    else()
+        string(REGEX REPLACE "^rs_" "" directory ${ARG_CRATE})
+    endif()
     add_library(${ARG_CRATE} INTERFACE)
     set_target_properties(
         ${ARG_CRATE}
@@ -85,3 +89,40 @@ endfunction()
 add_xrpl_crate(rs_hello_world CRATE rs_hello_world FILES lib.rs)
 add_xrpl_crate(rs_recover CRATE rs_recover FILES lib.rs)
 add_xrpl_crate(rs_shrincs CRATE rs_shrincs FILES lib.rs)
+add_xrpl_crate(
+    xrpl_wasm_vm_ffi
+    CRATE xrpl_wasm_vm_ffi
+    DIRECTORY xrpl-wasm-vm-ffi
+    FILES lib.rs
+)
+
+# The ffi crate's `build.rs` writes the ABI's enums and constants header here.
+# Linking the crate already orders every consumer after the cargo build.
+set(host_functions_bindgen_out_dir
+    "${CMAKE_CURRENT_BINARY_DIR}/cbindgen/include"
+)
+# The cxxbridge target's include dirs reach the imported crate target, which CMake
+# requires to exist at generate time.
+file(MAKE_DIRECTORY ${host_functions_bindgen_out_dir})
+# The ffi crate is an rlib of rs_xrpl, so its `build.rs` runs in the cargo build
+# of rs_xrpl.
+corrosion_set_env_vars(
+    rs_xrpl
+    "HOST_FUNCTIONS_BINDGEN_OUT_DIR=${host_functions_bindgen_out_dir}"
+)
+target_include_directories(
+    xrpl_wasm_vm_ffi_cxxbridge
+    PUBLIC ${host_functions_bindgen_out_dir}
+)
+
+add_xrpl_crate(
+    xrpl_wasm_testkit
+    CRATE xrpl_wasm_testkit
+    DIRECTORY xrpl-wasm-testkit
+    FILES lib.rs
+)
+
+target_include_directories(
+    xrpl_wasm_vm_ffi_cxxbridge
+    PRIVATE ${CMAKE_SOURCE_DIR}/include
+)
