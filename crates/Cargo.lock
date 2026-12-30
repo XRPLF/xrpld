@@ -1413,6 +1413,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rs-migrate"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "cxx",
+ "risc0-zkvm",
+]
+
+[[package]]
 name = "rs-recover"
 version = "0.1.0"
 dependencies = [
@@ -1435,6 +1444,7 @@ name = "rs-xrpl"
 version = "0.1.0"
 dependencies = [
  "rs-hello_world",
+ "rs-migrate",
  "rs-recover",
  "rs-shrincs",
  "xrpl-wasm-testkit",

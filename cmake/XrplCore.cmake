@@ -74,6 +74,7 @@ target_link_libraries(
         NIH::dilithium2_ref
         rs_recover_cxxbridge
         rs_shrincs_cxxbridge
+        rs_migrate_cxxbridge
         xrpl.libpb
         xxHash::xxhash
         $<$<BOOL:${voidstar}>:antithesis-sdk-cpp>

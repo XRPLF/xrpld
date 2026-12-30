@@ -12,6 +12,7 @@ crate-type = ["staticlib"]
 
 [dependencies]
 rs-hello_world = { path = "../hello_world" }
+rs-migrate = { path = "../migrate" }
 rs-recover = { path = "../recover" }
 rs-shrincs = { path = "../shrincs" }
 xrpl-wasm-vm-ffi = { path = "../xrpl-wasm-vm-ffi" }
