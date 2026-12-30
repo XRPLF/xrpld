@@ -1,5 +1,6 @@
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
+#include <test/jtx/SignerUtils.h>
 #include <test/jtx/amount.h>
 #include <test/jtx/balance.h>
 #include <test/jtx/batch.h>
@@ -19,17 +20,20 @@
 #include <xrpld/core/Config.h>
 
 #include <xrpl/basics/Blob.h>
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/strHex.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STArray.h>
 #include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/STTx.h>
@@ -37,6 +41,7 @@
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/protocol/jss.h>
+#include <xrpl/tx/apply.h>
 #include <xrpl/tx/applySteps.h>
 
 #include <algorithm>
@@ -49,6 +54,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace xrpl::test {
 
@@ -81,13 +87,22 @@ class QuantumRecover_test : public beast::unit_test::Suite
         jtx::Account nova{"nova", KeyType::Dilithium};
         // rshhxAoaNhfqzBupwXQZZ4AQ5FCcp9W1hx
         jtx::Account nova65{"nova65", KeyType::MLDSA65};
+        // rLqWMec8mEryt5n8sp2kHkLhQjnzzBRV6z
         jtx::Account kate{"kate", KeyType::Dilithium};
+        // rasxeegsWMwSA8t1Cgodo4ffp8DPpaVrQX: a signer only, and no case funds it. In the order
+        // of the AccountIDs it is after nova and before edMaster, and kate is after edMaster.
+        jtx::Account erin{"erin", KeyType::Dilithium};
     };
+
+    // Whether `fund` gives edMaster an AccountRoot.
+    enum class EdMaster : bool { NoAccount = false, Funded };
 
     // Owner master, Account nova: the proof names master.
     static constexpr char const* kSecp256k1Seed = "seed-proof-secp256k1.bin";
     // Owner bob, Account nova: the proof names edMaster.
     static constexpr char const* kEd25519Seed = "seed-proof-ed25519.bin";
+    // Owner bob, Account nova, the sequence after kProofSeq: the proof names edMaster.
+    static constexpr char const* kEd25519SeedNext = "seed-proof-ed25519-next.bin";
     // Owner edMaster, Account nova65: the proof names edMaster.
     static constexpr char const* kEd25519Secret = "seed-proof-ed25519-secret.bin";
 
@@ -121,10 +136,24 @@ class QuantumRecover_test : public beast::unit_test::Suite
         return jtx::Fee(jtx::drops(env.current()->fees().increment));
     }
 
-    // An Env without QuantumSunset and with each account funded. The amendment retires the key
-    // of the master account, so no case funds an account after it enables the amendment.
+    // The accounts of the SignerList of `owner`, in the order of the ledger entry.
+    static std::vector<AccountID>
+    signerAccounts(jtx::Env const& env, jtx::Account const& owner)
+    {
+        std::vector<AccountID> accounts;
+        if (auto const sle = env.le(keylet::signerList(owner.id())))
+        {
+            for (auto const& entry : sle->getFieldArray(sfSignerEntries))
+                accounts.push_back(entry.at(sfAccount));
+        }
+        return accounts;
+    }
+
+    // An Env without QuantumSunset, with each account funded but erin, and edMaster only for
+    // EdMaster::Funded. The amendment retires the key of the master account, so no case funds
+    // an account from it after it enables the amendment.
     Accounts
-    fund(jtx::Env& env)
+    fund(jtx::Env& env, EdMaster edMaster = EdMaster::Funded)
     {
         using namespace jtx;
         Accounts a;
@@ -134,14 +163,19 @@ class QuantumRecover_test : public beast::unit_test::Suite
         BEAST_EXPECTS(a.bob.human() == "rPMh7Pi9ct699iZUTWaytJUoHcJ7cgyziK", a.bob.human());
         BEAST_EXPECTS(a.nova.human() == "rhyKhUprSx9a4hNyaEkqnH6Si6Bz8rBt67", a.nova.human());
         BEAST_EXPECTS(a.nova65.human() == "rshhxAoaNhfqzBupwXQZZ4AQ5FCcp9W1hx", a.nova65.human());
+        BEAST_EXPECTS(a.kate.human() == "rLqWMec8mEryt5n8sp2kHkLhQjnzzBRV6z", a.kate.human());
+        BEAST_EXPECTS(a.erin.human() == "rasxeegsWMwSA8t1Cgodo4ffp8DPpaVrQX", a.erin.human());
+        if (edMaster == EdMaster::Funded)
+        {
+            env.fund(XRP(10'000), a.edMaster);
+        }
+        else
+        {
+            // Env signs and looks up by AccountID, also for an account that is not in the ledger.
+            env.memoize(a.edMaster);
+        }
         env.fund(
-            XRP(10'000),
-            a.edMaster,
-            a.bob,
-            a.carol,
-            noripple(a.nova),
-            noripple(a.nova65),
-            noripple(a.kate));
+            XRP(10'000), a.bob, a.carol, noripple(a.nova), noripple(a.nova65), noripple(a.kate));
         env.close();
         return a;
     }
@@ -387,6 +421,383 @@ class QuantumRecover_test : public beast::unit_test::Suite
         BEAST_EXPECT(sle->at(~sfRegularKey) == a.kate.id());
     }
 
+    // The seed of a signer with no AccountRoot is the whole control of its SignerEntry: the key
+    // of its AccountID signs for the entry. Account takes that one entry.
+    void
+    testSignerRecovery()
+    {
+        using namespace jtx;
+        testcase("a signer of Owner with no account");
+
+        Env env{*this, testableAmendments()};
+        auto const a = fund(env, EdMaster::NoAccount);
+        // Only the entry of edMaster has a WalletLocator.
+        UInt256 const locator{7};
+        env(signers(a.bob, 2, {{a.edMaster, 1, locator}, {a.kate, 1}, {a.erin, 1}}));
+        env.close();
+        BEAST_EXPECT(
+            signerAccounts(env, a.bob) ==
+            (std::vector<AccountID>{a.erin.id(), a.edMaster.id(), a.kate.id()}));
+
+        enableSunset(env);
+        if (!advanceTo(env, a.nova, kProofSeq))
+            return;
+        env.close();
+
+        auto const signerList = env.le(keylet::signerList(a.bob.id()));
+        auto const owner = env.le(a.bob);
+        if (!BEAST_EXPECT(signerList) || !BEAST_EXPECT(owner))
+            return;
+        BEAST_EXPECT(!env.le(a.edMaster));
+
+        auto const before = env.balance(a.nova);
+        env(recover(a.nova, a.bob, readProof(kEd25519Seed)), recoverFee(env));
+        env.close();
+
+        // The fee is one owner reserve.
+        env.require(Balance(a.nova, before - drops(env.current()->fees().increment)));
+
+        // nova is before erin, and edMaster was after erin: the entry moves to the first place.
+        BEAST_EXPECT(
+            signerAccounts(env, a.bob) ==
+            (std::vector<AccountID>{a.nova.id(), a.erin.id(), a.kate.id()}));
+        auto const signerListAfter = env.le(keylet::signerList(a.bob.id()));
+        if (!BEAST_EXPECT(signerListAfter))
+            return;
+        auto const& entries = signerList->getFieldArray(sfSignerEntries);
+        auto const& entriesAfter = signerListAfter->getFieldArray(sfSignerEntries);
+        if (!BEAST_EXPECTS(entriesAfter.size() == 3, std::to_string(entriesAfter.size())))
+            return;
+        // The entry keeps its weight and its WalletLocator.
+        BEAST_EXPECTS(
+            entriesAfter[0].at(sfSignerWeight) == 1,
+            std::to_string(entriesAfter[0].at(sfSignerWeight)));
+        BEAST_EXPECT(entriesAfter[0].at(~sfWalletLocator) == locator);
+        // Each other entry and each other field of the SignerList stay.
+        BEAST_EXPECT(entriesAfter[1] == entries[0]);
+        BEAST_EXPECT(entriesAfter[2] == entries[2]);
+        BEAST_EXPECTS(
+            signerListAfter->at(sfSignerQuorum) == 2,
+            std::to_string(signerListAfter->at(sfSignerQuorum)));
+        BEAST_EXPECT(signerListAfter->at(sfSignerListID) == signerList->at(sfSignerListID));
+        BEAST_EXPECT(signerListAfter->at(sfOwnerNode) == signerList->at(sfOwnerNode));
+        BEAST_EXPECT(signerListAfter->isFlag(lsfOneOwnerCount));
+
+        // One signer does not control Owner: its AccountRoot does not change.
+        auto const ownerAfter = env.le(a.bob);
+        if (!BEAST_EXPECT(ownerAfter))
+            return;
+        BEAST_EXPECT(*ownerAfter == *owner);
+        BEAST_EXPECT(!ownerAfter->isFieldPresent(sfRegularKey));
+        BEAST_EXPECT(!ownerAfter->isFlag(lsfDisableMaster));
+
+        // The list signs for Owner with two post-quantum signers, and nova alone is below the
+        // quorum.
+        auto const base = env.current()->fees().base;
+        auto const carolBefore = env.balance(a.carol);
+        env(pay(a.bob, a.carol, XRP(1)), Msig(a.nova), Fee(2 * base), Ter(tefBAD_QUORUM));
+        env(pay(a.bob, a.carol, XRP(1)), Msig(a.nova, a.kate), Fee(3 * base));
+        env.close();
+        env.require(Balance(a.carol, carolBefore + XRP(1)));
+
+        // The same proof in a later transaction: its account is no longer a signer.
+        env(recover(a.nova, a.bob, readProof(kEd25519Seed)), recoverFee(env), Ter(tefBAD_AUTH));
+    }
+
+    // A signer with an AccountRoot signs by the keys of that account, so its seed gives no
+    // authority over the entry. Its holder claims the account of the signer.
+    void
+    testFundedSigner()
+    {
+        using namespace jtx;
+        testcase("a signer of Owner with an account");
+
+        Env env{*this, testableAmendments()};
+        auto const a = fund(env);
+        env(signers(a.bob, 2, {{a.edMaster, 1}, {a.kate, 1}, {a.erin, 1}}));
+        env.close();
+
+        enableSunset(env);
+        if (!advanceTo(env, a.nova, kProofSeq) || !advanceTo(env, a.nova65, kProofSeq))
+            return;
+        env.close();
+
+        auto const signerList = env.le(keylet::signerList(a.bob.id()));
+        if (!BEAST_EXPECT(signerList))
+            return;
+
+        env(recover(a.nova, a.bob, readProof(kEd25519Seed)), recoverFee(env), Ter(tefBAD_AUTH));
+        env.close();
+
+        // The recovery of edMaster itself is the case testEd25519SecretAndMLDSA65. The entry of
+        // edMaster then signs with the regular key of edMaster.
+        env(recover(a.nova65, a.edMaster, readProof(kEd25519Secret)), recoverFee(env));
+        env.close();
+
+        auto const signerListAfter = env.le(keylet::signerList(a.bob.id()));
+        if (!BEAST_EXPECT(signerListAfter))
+            return;
+        BEAST_EXPECT(*signerListAfter == *signerList);
+
+        auto const carolBefore = env.balance(a.carol);
+        env(pay(a.bob, a.carol, XRP(1)),
+            Msig(Reg{a.edMaster, a.nova65}, a.kate),
+            Fee(3 * env.current()->fees().base));
+        env.close();
+        env.require(Balance(a.carol, carolBefore + XRP(1)));
+    }
+
+    void
+    testSignerDuplicate()
+    {
+        using namespace jtx;
+        testcase("Account is a signer of Owner");
+
+        Env env{*this, testableAmendments()};
+        auto const a = fund(env, EdMaster::NoAccount);
+        env(signers(a.bob, 2, {{a.edMaster, 1}, {a.nova, 1}, {a.kate, 1}}));
+        env.close();
+
+        enableSunset(env);
+        if (!advanceTo(env, a.nova, kProofSeq))
+            return;
+        env.close();
+
+        auto const signerList = env.le(keylet::signerList(a.bob.id()));
+        if (!BEAST_EXPECT(signerList))
+            return;
+
+        // The proof verifies, so the refusal takes the fee.
+        auto const before = env.balance(a.nova);
+        env(recover(a.nova, a.bob, readProof(kEd25519Seed)), recoverFee(env), Ter(tecDUPLICATE));
+        env.close();
+        env.require(Balance(a.nova, before - drops(env.current()->fees().increment)));
+
+        auto const signerListAfter = env.le(keylet::signerList(a.bob.id()));
+        if (!BEAST_EXPECT(signerListAfter))
+            return;
+        BEAST_EXPECT(*signerListAfter == *signerList);
+    }
+
+    // The proof names edMaster for Owner bob. A SignerList of another account with edMaster in
+    // it gives the authority over that account, and the binding of the proof has Owner.
+    void
+    testSignerOfAnotherOwner()
+    {
+        using namespace jtx;
+        testcase("the SignerList of another Owner");
+
+        Env env{*this, testableAmendments()};
+        auto const a = fund(env, EdMaster::NoAccount);
+        env(signers(a.carol, 1, {{a.edMaster, 1}, {a.kate, 1}}));
+        env.close();
+
+        enableSunset(env);
+        if (!advanceTo(env, a.nova, kProofSeq))
+            return;
+        env.close();
+
+        auto const signerList = env.le(keylet::signerList(a.carol.id()));
+        if (!BEAST_EXPECT(signerList))
+            return;
+        auto const proof = readProof(kEd25519Seed);
+
+        // bob has no SignerList: no authority, and no fee.
+        env(recover(a.nova, a.bob, proof), recoverFee(env), Ter(tefBAD_AUTH));
+
+        // carol has the entry: the authority holds, and the proof does not verify for Owner carol.
+        auto const before = env.balance(a.nova);
+        env(recover(a.nova, a.carol, proof), recoverFee(env), Ter(tecBAD_PROOF));
+        env.close();
+        env.require(Balance(a.nova, before - drops(env.current()->fees().increment)));
+
+        auto const signerListAfter = env.le(keylet::signerList(a.carol.id()));
+        if (!BEAST_EXPECT(signerListAfter))
+            return;
+        BEAST_EXPECT(*signerListAfter == *signerList);
+    }
+
+    // The authority of a signer and the entries of the SignerList are read when the transaction
+    // is applied. A transaction that is applied before it in the same ledger can fund the signer
+    // or put Account in the list.
+    void
+    testSignerChangedInTheSameLedger()
+    {
+        using namespace jtx;
+        testcase("a Payment to the signer or a SignerListSet of Owner earlier in the same ledger");
+
+        Env env{*this, testableAmendments()};
+        auto const a = fund(env, EdMaster::NoAccount);
+        env(signers(a.bob, 2, {{a.edMaster, 1}, {a.kate, 1}, {a.erin, 1}}));
+        env.close();
+
+        enableSunset(env);
+        if (!advanceTo(env, a.nova, kProofSeq))
+            return;
+        env.close();
+
+        auto const signerList = env.le(keylet::signerList(a.bob.id()));
+        if (!BEAST_EXPECT(signerList))
+            return;
+        auto const base = env.current()->fees().base;
+        auto const jt = env.jt(recover(a.nova, a.bob, readProof(kEd25519Seed)), recoverFee(env));
+        if (!BEAST_EXPECT(jt.stx))
+            return;
+
+        // preclaim reads the authority and accepts. A Payment then gives the signer an
+        // AccountRoot in the view, and doApply reads the authority again and refuses.
+        {
+            OpenView overlay(&*env.closed());
+            auto const pf = preflight(env.app(), overlay.rules(), *jt.stx, TapNone, env.journal);
+            BEAST_EXPECTS(isTesSuccess(pf.ter), transToken(pf.ter));
+            auto const pc = preclaim(pf, env.app(), overlay);
+            BEAST_EXPECTS(isTesSuccess(pc.ter), transToken(pc.ter));
+
+            auto const jtPayment = env.jt(pay(a.kate, a.edMaster, XRP(1'000)));
+            if (!BEAST_EXPECT(jtPayment.stx))
+                return;
+            auto const paid = xrpl::apply(env.app(), overlay, *jtPayment.stx, TapNone, env.journal);
+            BEAST_EXPECTS(isTesSuccess(paid.ter), transToken(paid.ter));
+            BEAST_EXPECT(overlay.exists(keylet::account(a.edMaster.id())));
+
+            auto const result = doApply(pc, env.app(), overlay);
+            BEAST_EXPECTS(result.ter == tefBAD_AUTH, transToken(result.ter));
+            BEAST_EXPECT(!result.applied);
+            auto const after = overlay.read(keylet::signerList(a.bob.id()));
+            if (!BEAST_EXPECT(after))
+                return;
+            BEAST_EXPECT(*after == *signerList);
+        }
+
+        // preclaim finds no entry of Account and accepts. A SignerListSet of Owner then puts
+        // Account in the list in the view, and doApply reads the entries again and refuses.
+        {
+            OpenView overlay(&*env.closed());
+            auto const pf = preflight(env.app(), overlay.rules(), *jt.stx, TapNone, env.journal);
+            BEAST_EXPECTS(isTesSuccess(pf.ter), transToken(pf.ter));
+            auto const pc = preclaim(pf, env.app(), overlay);
+            BEAST_EXPECTS(isTesSuccess(pc.ter), transToken(pc.ter));
+
+            // erin has no AccountRoot, and its own key signs for its entry.
+            auto const jtListSet = env.jt(
+                signers(a.bob, 2, {{a.edMaster, 1}, {a.nova, 1}, {a.kate, 1}}),
+                Msig(a.kate, a.erin),
+                Fee(3 * base));
+            if (!BEAST_EXPECT(jtListSet.stx))
+                return;
+            auto const listSet =
+                xrpl::apply(env.app(), overlay, *jtListSet.stx, TapNone, env.journal);
+            BEAST_EXPECTS(isTesSuccess(listSet.ter), transToken(listSet.ter));
+            auto const changed = overlay.read(keylet::signerList(a.bob.id()));
+            if (!BEAST_EXPECT(changed))
+                return;
+
+            auto const result = doApply(pc, env.app(), overlay);
+            BEAST_EXPECTS(result.ter == tecDUPLICATE, transToken(result.ter));
+            BEAST_EXPECT(result.applied);
+            auto const after = overlay.read(keylet::signerList(a.bob.id()));
+            if (!BEAST_EXPECT(after))
+                return;
+            BEAST_EXPECT(*after == *changed);
+        }
+
+        // In the open ledger of the server the Payment is applied first, and the recovery gets
+        // the refusal of the authority.
+        env(pay(a.kate, a.edMaster, XRP(1'000)));
+        env(recover(a.nova, a.bob, readProof(kEd25519Seed)), recoverFee(env), Ter(tefBAD_AUTH));
+        env.close();
+
+        auto const signerListAfter = env.le(keylet::signerList(a.bob.id()));
+        if (!BEAST_EXPECT(signerListAfter))
+            return;
+        BEAST_EXPECT(*signerListAfter == *signerList);
+    }
+
+    // The order of the authorities is fixed: the regular key is before the signer.
+    void
+    testRegularKeyAndSigner()
+    {
+        using namespace jtx;
+        testcase("the regular key of Owner is also a signer of Owner");
+
+        Env env{*this, testableAmendments()};
+        auto const a = fund(env, EdMaster::NoAccount);
+        env(regkey(a.bob, a.edMaster));
+        env(signers(a.bob, 2, {{a.edMaster, 1}, {a.kate, 1}, {a.erin, 1}}));
+        env.close();
+
+        enableSunset(env);
+        if (!advanceTo(env, a.nova, kProofSeq))
+            return;
+        env.close();
+
+        auto const signerList = env.le(keylet::signerList(a.bob.id()));
+        if (!BEAST_EXPECT(signerList))
+            return;
+
+        env(recover(a.nova, a.bob, readProof(kEd25519Seed)), recoverFee(env));
+        env.close();
+
+        auto const sle = env.le(a.bob);
+        if (!BEAST_EXPECT(sle))
+            return;
+        BEAST_EXPECT(sle->at(~sfRegularKey) == a.nova.id());
+        BEAST_EXPECT(!sle->isFlag(lsfDisableMaster));
+
+        // The entry of edMaster stays.
+        auto const signerListAfter = env.le(keylet::signerList(a.bob.id()));
+        if (!BEAST_EXPECT(signerListAfter))
+            return;
+        BEAST_EXPECT(*signerListAfter == *signerList);
+
+        // A second proof of the same seed, for the next sequence of Account: edMaster is no
+        // longer the regular key of Owner, so the signer authority holds and Account takes the
+        // entry.
+        BEAST_EXPECTS(env.seq(a.nova) == kProofSeq + 1, std::to_string(env.seq(a.nova)));
+        env(recover(a.nova, a.bob, readProof(kEd25519SeedNext)), recoverFee(env));
+        env.close();
+        BEAST_EXPECT(
+            signerAccounts(env, a.bob) ==
+            (std::vector<AccountID>{a.nova.id(), a.erin.id(), a.kate.id()}));
+        auto const sleAfter = env.le(a.bob);
+        if (!BEAST_EXPECT(sleAfter))
+            return;
+        BEAST_EXPECT(sleAfter->at(~sfRegularKey) == a.nova.id());
+    }
+
+    // The master key of Owner is disabled, and its regular key is the control of the account.
+    void
+    testRegularKeyRecoveryWithMasterDisabled()
+    {
+        using namespace jtx;
+        testcase("the regular key of Owner, with the master key of Owner disabled");
+
+        Env env{*this, testableAmendments()};
+        // edMaster has an AccountRoot here. The regular key authority does not read it.
+        auto const a = fund(env);
+        env(regkey(a.bob, a.edMaster));
+        env(fset(a.bob, asfDisableMaster), Sig(a.bob));
+        env.close();
+
+        enableSunset(env);
+        if (!advanceTo(env, a.nova, kProofSeq))
+            return;
+
+        env(recover(a.nova, a.bob, readProof(kEd25519Seed)), recoverFee(env));
+        env.close();
+
+        auto const sle = env.le(a.bob);
+        if (!BEAST_EXPECT(sle))
+            return;
+        BEAST_EXPECT(sle->at(~sfRegularKey) == a.nova.id());
+        BEAST_EXPECT(sle->isFlag(lsfDisableMaster));
+
+        auto const before = env.balance(a.carol);
+        env(pay(a.bob, a.carol, XRP(1)), Sig(a.nova));
+        env.close();
+        env.require(Balance(a.carol, before + XRP(1)));
+    }
+
     void
     testRefusals()
     {
@@ -565,6 +976,13 @@ public:
         testTicket();
         testMasterDisabled();
         testAuthorityChangedInTheSameLedger();
+        testSignerRecovery();
+        testFundedSigner();
+        testSignerDuplicate();
+        testSignerOfAnotherOwner();
+        testSignerChangedInTheSameLedger();
+        testRegularKeyAndSigner();
+        testRegularKeyRecoveryWithMasterDisabled();
         testRefusals();
         testNetworkID();
         testDisabled();

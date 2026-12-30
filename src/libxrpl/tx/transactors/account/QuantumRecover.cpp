@@ -15,7 +15,9 @@
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STArray.h>
 #include <xrpl/protocol/STLedgerEntry.h>
+#include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TER.h>
@@ -28,6 +30,7 @@
 
 #include <rs_recover_cxxbridge/lib.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -87,20 +90,37 @@ bindingOf(STTx const& tx, std::uint32_t networkID)
     return sha512Half(message.slice());
 }
 
-// The authority over an account that the holder of a seed has.
-enum class Authority { Master, RegularKey };
+// Whether the SignerList of `owner` has a SignerEntry of `account`. False with no SignerList.
+[[nodiscard]] bool
+isSignerOf(ReadView const& view, AccountID const& owner, AccountID const& account)
+{
+    auto const sleSigners = view.read(keylet::signerList(owner));
+    return sleSigners &&
+        std::ranges::any_of(
+               sleSigners->getFieldArray(sfSignerEntries),
+               [&account](STObject const& entry) { return entry.at(sfAccount) == account; });
+}
 
-// The authority over `owner` that the seed of `proven` gives, by the rule of
-// Transactor::checkSingleSign: the master key while it is not disabled, or the regular key.
+// The authority over an account that the holder of a seed has.
+enum class Authority { Master, RegularKey, Signer };
+
+// The authority over `owner` that the seed of `proven` gives. The first two are by the rule of
+// Transactor::checkSingleSign: the master key while it is not disabled, or the regular key. The
+// third is by the rule of Transactor::checkMultiSign for a signer with no account: a SignerEntry
+// of the SignerList of `owner`, while `proven` has no AccountRoot. The key of the AccountID of
+// such a signer signs for its entry, so its seed is the whole control of the entry. A signer
+// with an AccountRoot signs by the keys of that account, and its seed gives no authority here.
 // tefMASTER_DISABLED for the disabled master key, tefBAD_AUTH for each other account.
 [[nodiscard]] std::expected<Authority, NotTEC>
-authorityOf(SLE const& owner, AccountID const& proven)
+authorityOf(ReadView const& view, SLE const& owner, AccountID const& proven)
 {
     bool const isMaster = owner[sfAccount] == proven;
     if (isMaster && !owner.isFlag(lsfDisableMaster))
         return Authority::Master;
     if (owner[~sfRegularKey] == proven)
         return Authority::RegularKey;
+    if (isSignerOf(view, owner.at(sfAccount), proven) && !view.exists(keylet::account(proven)))
+        return Authority::Signer;
     return std::unexpected(isMaster ? NotTEC{tefMASTER_DISABLED} : NotTEC{tefBAD_AUTH});
 }
 
@@ -173,7 +193,8 @@ QuantumRecover::preclaim(PreclaimContext const& ctx)
 
     // Before the proof is checked: a proof for an account with no authority over Owner changes
     // nothing whether or not it holds, and its result takes no fee.
-    if (auto const authority = authorityOf(*sleOwner, *proven); !authority)
+    auto const authority = authorityOf(ctx.view, *sleOwner, *proven);
+    if (!authority)
     {
         JLOG(ctx.j.debug()) << "QuantumRecover: the proven account has no authority over Owner.";
         return authority.error();
@@ -190,6 +211,14 @@ QuantumRecover::preclaim(PreclaimContext const& ctx)
     {
         JLOG(ctx.j.debug()) << "QuantumRecover: ZKProof does not verify.";
         return tecBAD_PROOF;
+    }
+
+    // After the proof is checked, because this result takes the fee: only the holder of the seed
+    // of the signer gets it. A SignerList has each account one time.
+    if (*authority == Authority::Signer && isSignerOf(ctx.view, ctx.tx[sfOwner], ctx.tx[sfAccount]))
+    {
+        JLOG(ctx.j.debug()) << "QuantumRecover: Account is a signer of Owner.";
+        return tecDUPLICATE;
     }
 
     return tesSUCCESS;
@@ -220,11 +249,57 @@ QuantumRecover::doApply()
 
     // The authority is read from the view that this call changes, not taken from preclaim: a
     // caller that changes Owner between the two phases gets the refusal, not a write.
-    auto const authority = authorityOf(*sleOwner, *proven);
+    auto const authority = authorityOf(view(), *sleOwner, *proven);
     if (!authority)
     {
         JLOG(j_.debug()) << "QuantumRecover: the proven account has no authority over Owner.";
         return authority.error();
+    }
+
+    // One signer does not control Owner: Account takes the SignerEntry of the proven account,
+    // with its weight. The regular key and the master key of Owner do not change.
+    if (*authority == Authority::Signer)
+    {
+        // A SignerListSet of Owner earlier in the same ledger can put Account in the list.
+        if (isSignerOf(view(), ctx_.tx[sfOwner], accountID_))
+        {
+            JLOG(j_.debug()) << "QuantumRecover: Account is a signer of Owner.";
+            return tecDUPLICATE;
+        }
+
+        auto const sleSigners = view().peek(keylet::signerList(ctx_.tx[sfOwner]));
+        if (!sleSigners)
+        {
+            // LCOV_EXCL_START
+            UNREACHABLE("xrpl::QuantumRecover::doApply : SignerList is absent");
+            JLOG(j_.error()) << "QuantumRecover: Owner has no SignerList.";
+            return tecINTERNAL;
+            // LCOV_EXCL_STOP
+        }
+
+        auto& entries = sleSigners->peekFieldArray(sfSignerEntries);
+        auto const entry =
+            std::ranges::find_if(entries, [&signer = *proven](STObject const& candidate) {
+                return candidate.at(sfAccount) == signer;
+            });
+        if (entry == entries.end())
+        {
+            // LCOV_EXCL_START
+            UNREACHABLE("xrpl::QuantumRecover::doApply : SignerEntry is absent");
+            JLOG(j_.error()) << "QuantumRecover: the proven account is not a signer of Owner.";
+            return tecINTERNAL;
+            // LCOV_EXCL_STOP
+        }
+
+        entry->at(sfAccount) = accountID_;
+        // SignerListSet stores the entries in the order of their accounts, and
+        // Transactor::checkMultiSign reads them in that order.
+        entries.sort([](STObject const& lhs, STObject const& rhs) {
+            return lhs.at(sfAccount) < rhs.at(sfAccount);
+        });
+        view().update(sleSigners);
+
+        return tesSUCCESS;
     }
 
     sleOwner->at(sfRegularKey) = accountID_;
@@ -238,7 +313,8 @@ QuantumRecover::doApply()
 void
 QuantumRecover::visitInvariantEntry(bool, SLE::ConstRef, SLE::ConstRef)
 {
-    // The transaction changes two fields of one AccountRoot. No invariant of its own.
+    // The transaction changes two fields of one AccountRoot, or the account of one SignerEntry
+    // of one SignerList. No invariant of its own.
 }
 
 bool
