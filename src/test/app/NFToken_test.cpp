@@ -35,6 +35,7 @@
 #include <xrpl/json/json_value.h>
 #include <xrpl/json/to_string.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/protocol/ApiVersion.h>
 #include <xrpl/protocol/ErrorCodes.h>
 #include <xrpl/protocol/Feature.h>
@@ -461,7 +462,7 @@ class NFTokenBaseUtil_test : public beast::unit_test::Suite
         // here and the end of the test all the effort will be lost.
         env.app().getOpenLedger().modify([&alice](OpenView& view, beast::Journal j) {
             // Get the account root we want to hijack.
-            auto const sle = view.read(keylet::account(alice.id()));
+            auto const sle = AccountRootEntryR(alice.id(), view);
             if (!sle)
                 return false;  // This would be really surprising!
 
@@ -7065,7 +7066,7 @@ class NFTokenBaseUtil_test : public beast::unit_test::Suite
         IOU const gwAUD(gw["AUD"]);
 
         // This test case covers issue...
-        // https://github.com/XRPLF/rippled/issues/4925
+        // https://github.com/XRPLF/xrpld/issues/4925
         //
         // For an NFToken with a transfer fee, the issuer must be able to
         // accept the transfer fee or else a transfer should fail.  If the
@@ -7229,7 +7230,7 @@ class NFTokenBaseUtil_test : public beast::unit_test::Suite
         IOU const isISU(issuer["ISU"]);
 
         // This test case covers issue...
-        // https://github.com/XRPLF/rippled/issues/4941
+        // https://github.com/XRPLF/xrpld/issues/4941
         //
         // If an NFToken has a transfer fee then, when an offer is accepted,
         // a portion of the sale price goes to the issuer.

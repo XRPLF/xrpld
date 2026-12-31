@@ -76,9 +76,7 @@ jobs:
           files: |
             # These paths are unique to `on-pr.yml`.
             .github/scripts/levelization/**
-            .github/scripts/rename/**
             .github/workflows/reusable-check-levelization.yml
-            .github/workflows/reusable-check-rename.yml
             .github/workflows/on-pr.yml
 
             # Keep the paths below in sync with those in `on-trigger.yml`.
@@ -88,6 +86,7 @@ jobs:
             .github/actions/set-compiler-env/**
             .github/actions/setup-conan/**
             .github/actions/setup-nix-env/**
+            .github/scripts/build-analyzer/**
             .github/scripts/strategy-matrix/**
             .github/scripts/verify-instrumentation.sh
             .github/workflows/reusable-build-test-config.yml
@@ -106,6 +105,7 @@ jobs:
             bin/nix/**
             cfg/**
             cmake/**
+            codegen/**
             conan/**
             crates/**
             external/**
@@ -161,13 +161,6 @@ jobs:
     if: ${{ needs.should-run.outputs.go == 'true' }}
     uses: ./.github/workflows/reusable-check-levelization.yml
 
-  # Runs regardless of the changed files, because `docs.sh` also checks
-  # Markdown files. Still skipped when `should-run` is, e.g. for a draft PR.
-  check-rename:
-    needs: should-run
-    if: ${{ needs.should-run.result == 'success' }}
-    uses: ./.github/workflows/reusable-check-rename.yml
-
   clang-tidy:
     needs: should-run
     if: ${{ needs.should-run.outputs.go == 'true' }}
@@ -187,9 +180,11 @@ jobs:
       matrix:
         os: [linux, macos, windows]
     with:
+      build_analyzer: ${{ contains(github.event.pull_request.labels.*.name, 'Build analyzer') }}
       # Enable ccache only for events targeting the XRPLF repository, since
       # other accounts will not have access to our remote cache storage.
-      ccache_enabled: ${{ github.repository_owner == 'XRPLF' }}
+      # "No ccache" builds every config clean, to compare build times.
+      ccache_enabled: ${{ github.repository_owner == 'XRPLF' && !contains(github.event.pull_request.labels.*.name, 'No ccache') }}
       os: ${{ matrix.os }}
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
@@ -217,7 +212,7 @@ jobs:
       - should-run
       - build-test
     # Only run when committing to a PR that targets a release branch.
-    if: ${{ github.repository == 'XRPLF/rippled' && needs.should-run.outputs.go == 'true' && github.event_name == 'pull_request' && startsWith(github.event.pull_request.base.ref, 'release/') }}
+    if: ${{ (github.repository == 'XRPLF/rippled' || github.repository == 'XRPLF/xrpld') && needs.should-run.outputs.go == 'true' && github.event_name == 'pull_request' && startsWith(github.event.pull_request.base.ref, 'release/') }}
     uses: ./.github/workflows/reusable-upload-recipe.yml
     secrets:
       remote_username: ${{ secrets.NEXUS_REMOTE_USERNAME }}
@@ -244,7 +239,6 @@ jobs:
     needs:
       - check-autogen
       - check-levelization
-      - check-rename
       - clang-tidy
       - build-test
       - rust
