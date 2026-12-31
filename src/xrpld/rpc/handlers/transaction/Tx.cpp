@@ -289,7 +289,13 @@ doTxJson(rpc::JsonContext& context)
             return rpcError(RpcInvalidParams);
 
         auto const [lgrSeq, txnIdx, netId] = *ctid;
-        if (netId != context.app.getNetworkIDService().getNetworkID())
+        uint32_t const serverNetId = context.app.getNetworkIDService().getNetworkID();
+        if (!std::in_range<decltype(rpc::CTID::networkID)>(serverNetId))
+        {
+            return rpc::makeError(
+                RpcNotSupported, "CTIDs are not supported on networks with an ID above 65535.");
+        }
+        if (netId != serverNetId)
         {
             std::stringstream out;
             out << "Wrong network. You should submit this request to a node "

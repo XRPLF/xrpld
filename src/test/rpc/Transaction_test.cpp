@@ -784,6 +784,22 @@ class Transaction_test : public beast::unit_test::Suite
                 "running on NetworkID: 21338");
         }
 
+        // CTIDs cannot be used on a network ID above 65535.
+        {
+            Env env{*this, makeNetworkConfig(70000)};
+
+            json::Value jsonTx;
+            jsonTx[jss::binary] = false;
+            jsonTx[jss::ctid] = "C000000100001170";
+            jsonTx[jss::id] = 1;
+            auto const jrr = env.rpc("json", "tx", to_string(jsonTx))[jss::result];
+            BEAST_EXPECT(jrr[jss::error] == "notSupported");
+            BEAST_EXPECT(jrr[jss::error_code] == RpcNotSupported);
+            BEAST_EXPECT(
+                jrr[jss::error_message] ==
+                "CTIDs are not supported on networks with an ID above 65535.");
+        }
+
         // test that a CTID with a ledger range searches the ledger that the
         // CTID names, and not a range made of its ledger sequence and its
         // transaction index.
