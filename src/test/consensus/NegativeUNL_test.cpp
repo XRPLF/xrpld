@@ -1,5 +1,6 @@
 
 #include <test/jtx/Env.h>
+#include <test/jtx/envconfig.h>
 
 #include <xrpld/app/consensus/RCLValidations.h>
 #include <xrpld/app/misc/NegativeUNLVote.h>
@@ -7,6 +8,7 @@
 
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/UnorderedContainers.h>
+#include <xrpl/basics/base64.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/ledger/ApplyView.h>
@@ -25,6 +27,7 @@
 #include <xrpl/protocol/TxFormats.h>
 #include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/tokens.h>
+#include <xrpl/server/Manifest.h>
 #include <xrpl/shamap/SHAMapMissingNode.h>
 #include <xrpl/tx/apply.h>
 
@@ -1872,12 +1875,14 @@ class NegativeUNLVoteFilterValidations_test : public beast::unit_test::Suite
             std::vector<UInt256>{},
             env.app().getNodeFamily());
 
-        auto const createSTVal = [&](std::pair<PublicKey, SecretKey> const& keys) {
+        // A validator signs with the key its manifest names. It is listed, and
+        // put on the negative UNL, under its master key.
+        auto const createSTVal = [&](jtx::ValidatorCredentials const& validator) {
             return std::make_shared<STValidation>(
                 env.app().getTimeKeeper().now(),
-                keys.first,
-                keys.second,
-                calcManifestID(keys.first),
+                validator.signingPublic,
+                validator.signingSecret,
+                calcManifestID(validator.masterPublic),
                 [&](STValidation& v) {
                     v.setFieldH256(sfLedgerHash, l->header().hash);
                     v.setFieldU32(sfLedgerSequence, l->seq());
@@ -1885,28 +1890,41 @@ class NegativeUNLVoteFilterValidations_test : public beast::unit_test::Suite
                 });
         };
 
-        // create keys and validations
+        // create keys, manifests and validations
         std::uint32_t const numNodes = 10;
         std::uint32_t const negUnlSize = 3;
         std::vector<std::string> cfgKeys;
         HashSet<ManifestID> activeValidators;
         HashSet<PublicKey> nUnlKeys;
+        std::optional<PublicKey> local;
         std::vector<std::shared_ptr<STValidation>> vals;
         for (int i = 0; i < numNodes; ++i)
         {
-            auto const keyPair = randomKeyPair(KeyType::Secp256k1);
-            vals.emplace_back(createSTVal(keyPair));
-            cfgKeys.push_back(toBase58(TokenType::NodePublic, keyPair.first));
-            activeValidators.emplace(calcManifestID(keyPair.first));
+            auto const validator = jtx::validatorCredentials(toBase58(randomSeed()));
+
+            auto manifest = deserializeManifest(base64Decode(validator.manifest));
+            if (BEAST_EXPECT(manifest.has_value()); !manifest.has_value())
+                return;
+            BEAST_EXPECT(
+                env.app().getValidatorManifests().applyManifest(
+                    std::move(*manifest), ManifestRateLimitCapPolicy::Uncapped) ==
+                ManifestDisposition::Accepted);
+
+            vals.emplace_back(createSTVal(validator));
+            cfgKeys.push_back(toBase58(TokenType::NodePublic, validator.masterPublic));
+            activeValidators.emplace(calcManifestID(validator.masterPublic));
             if (i < negUnlSize)
             {
-                nUnlKeys.insert(keyPair.first);
+                nUnlKeys.insert(validator.masterPublic);
+            }
+            if (i == 0)
+            {
+                local = validator.signingPublic;
             }
         }
 
         // setup the ValidatorList
         auto& validators = env.app().getValidators();
-        auto& local = *nUnlKeys.begin();
         std::vector<std::string> const cfgPublishers;
         validators.load(local, cfgKeys, cfgPublishers);
         validators.updateTrusted(
