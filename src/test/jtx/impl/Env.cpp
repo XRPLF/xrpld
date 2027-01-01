@@ -20,9 +20,11 @@
 #include <xrpld/app/main/Application.h>
 #include <xrpld/core/Config.h>
 #include <xrpld/rpc/RPCCall.h>
+#include <xrpld/rpc/detail/Pathfinder.h>
 
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/Number.h>
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
 #include <xrpl/basics/contract.h>
 #include <xrpl/basics/safe_cast.h>
@@ -30,6 +32,7 @@
 #include <xrpl/basics/strHex.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/beast/utility/Journal.h>
+#include <xrpl/core/JobQueue.h>
 #include <xrpl/core/NetworkIDService.h>
 #include <xrpl/core/ServiceRegistry.h>
 #include <xrpl/json/to_string.h>
@@ -37,6 +40,7 @@
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Asset.h>
 #include <xrpl/protocol/ErrorCodes.h>
+#include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Issue.h>
 #include <xrpl/protocol/Keylet.h>
@@ -50,9 +54,13 @@
 #include <xrpl/protocol/jss.h>
 #include <xrpl/server/NetworkOPs.h>
 
+#include <boost/asio/post.hpp>
+#include <boost/program_options/variables_map.hpp>
+
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -119,6 +127,31 @@ Env::AppBundle::~AppBundle()
 
     // Remove the debugLogSink before the suite goes out of scope.
     setDebugLogSink(nullptr);
+}
+
+Env::Env(
+    beast::unit_test::Suite& suite,
+    std::unique_ptr<Config> config,
+    FeatureBitset features,
+    std::unique_ptr<Logs> logs,
+    beast::Severity thresh)
+    : test(suite)
+    , bundle_(suite, std::move(config), std::move(logs), thresh)
+    , journal{bundle_.app->getJournal("Env")}
+{
+    memoize(Account::kMaster);
+    Pathfinder::initPathTable();
+    foreachFeature(
+        features, [&appFeats = app().config().features](UInt256 const& f) { appFeats.insert(f); });
+}
+
+bool
+Env::drainServerIo(std::chrono::steady_clock::duration timeout)
+{
+    auto const barrier = std::make_shared<std::promise<void>>();
+    auto const future = barrier->get_future();
+    boost::asio::post(app().getIOContext(), [barrier] { barrier->set_value(); });
+    return future.wait_for(timeout) == std::future_status::ready;
 }
 
 //------------------------------------------------------------------------------
