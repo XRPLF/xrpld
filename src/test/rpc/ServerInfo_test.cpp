@@ -13,6 +13,8 @@
 
 #include <format>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace xrpl::test {
 
@@ -179,10 +181,71 @@ admin = 127.0.0.1
         testInvalidParams(invalidPartition);
     }
     void
+    testCountersParameterTypes()
+    {
+        testcase("server_info and server_state counters parameter types");
+
+        using namespace test::jtx;
+
+        Env env(*this);
+
+        json::Value nonEmptyArray(json::ValueType::Array);
+        nonEmptyArray.append(true);
+        json::Value nonEmptyObject(json::ValueType::Object);
+        nonEmptyObject[jss::counters] = true;
+
+        std::vector<json::Value> const invalidValues{
+            json::Value(),
+            json::Value(1),
+            json::Value(0.0),
+            json::Value(""),
+            json::Value("true"),
+            json::Value(json::ValueType::Array),
+            nonEmptyArray,
+            json::Value(json::ValueType::Object),
+            nonEmptyObject,
+        };
+
+        auto const checkMethod = [&](std::string const& method, json::StaticString const& field) {
+            {
+                auto const result = env.rpc(method)[jss::result];
+                BEAST_EXPECT(result[jss::status] == "success");
+                BEAST_EXPECT(result[field].isObject());
+                BEAST_EXPECT(!result[field].isMember(jss::counters));
+            }
+
+            auto const checkBoolean = [&](bool counters) {
+                json::Value params(json::ValueType::Object);
+                params[jss::counters] = counters;
+                auto const result = env.rpc("json", method, to_string(params))[jss::result];
+                BEAST_EXPECT(result[jss::status] == "success");
+                BEAST_EXPECT(result[field].isObject());
+                BEAST_EXPECT(result[field].isMember(jss::counters) == counters);
+            };
+            checkBoolean(false);
+            checkBoolean(true);
+
+            for (auto const& value : invalidValues)
+            {
+                json::Value params(json::ValueType::Object);
+                params[jss::counters] = value;
+                auto const result = env.rpc("json", method, to_string(params))[jss::result];
+                BEAST_EXPECT(result[jss::status] == "error");
+                BEAST_EXPECT(result[jss::error] == "invalidParams");
+                BEAST_EXPECT(
+                    result[jss::error_message] == "Invalid field 'counters', not boolean.");
+            }
+        };
+
+        checkMethod("server_info", jss::info);
+        checkMethod("server_state", jss::state);
+    }
+    void
     run() override
     {
         testServerInfo();
         testLogLevelParameterTypes();
+        testCountersParameterTypes();
     }
 };
 
