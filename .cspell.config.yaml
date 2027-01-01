@@ -2,7 +2,6 @@ ignorePaths:
   - build/**
   - src/libxrpl/crypto
   - .git-blame-ignore-revs # commit titles cannot be edited
-  - cmake/CodeCoverage.cmake # vendored from https://github.com/bilke/cmake-modules
   - CMakeUserPresets.json
   - Doxyfile
   - docs/**/*.puml
@@ -79,6 +78,7 @@ words:
   - cctools
   - certifi
   - changespq
+  - charconv
   - checkme
   - choco
   - chrono
@@ -174,6 +174,7 @@ words:
   - ifndef
   - ignorelist
   - inequation
+  - iniconfig
   - Injectivity
   - installlogrotate
   - installsystemd
@@ -188,6 +189,7 @@ words:
   - isystem
   - itype
   - jemalloc
+  - jeprof
   - jlog
   - jtnofill
   - keylet
@@ -277,6 +279,7 @@ words:
   - noripple
   - nostdinc
   - notifempty
+  - nowide
   - nudb
   - nullopt
   - nullptr
@@ -302,6 +305,7 @@ words:
   - perminute
   - permissioned
   - pipefail
+  - pluggy
   - pointee
   - populator
   - postun
@@ -323,7 +327,9 @@ words:
   - puboldledger
   - pushd
   - pyenv
+  - pygments
   - pyparsing
+  - pytest
   - qalloc
   - qbsprofile
   - queuable
@@ -409,6 +415,7 @@ words:
   - superpeer
   - superpeers
   - Swatinem
+  - symbolizer
   - sysusers
   - takergets
   - takerpays

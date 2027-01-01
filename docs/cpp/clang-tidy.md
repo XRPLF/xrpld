@@ -15,7 +15,17 @@ The [Nix development shell](../build/nix.md) provides `clang-tidy` at the [teste
 
 ## Running clang-tidy locally
 
-Before running clang-tidy, you must generate the files it depends on (protobuf headers, and, when the project is configured with `-Drust=ON`, the cxxbridge headers from the Rust crates). Configure the project as described in [`BUILD.md`](../../BUILD.md), then build the `tidy_prerequisites` target, which generates all of them:
+Before running clang-tidy, you must generate the files it depends on:
+
+- the protobuf headers;
+- with `-Drust=ON`, the cxxbridge headers from the Rust crates.
+
+To generate them:
+
+1. Configure the project as described in [`BUILD.md`](../../BUILD.md).
+   Use `-Dpch=OFF` unless the build directory has already been built,
+   since clang-tidy needs the precompiled headers that the compile commands refer to.
+2. Build the `tidy_prerequisites` target:
 
 ```bash
 cmake --build build --target tidy_prerequisites
@@ -41,18 +51,19 @@ With this set, the hook will run as part of `git commit` alongside the other pre
 
 ### Manually
 
-Then run clang-tidy on your local changes:
+Then run clang-tidy on the whole project:
 
 ```
-run-clang-tidy -p build -allow-no-checks include src tests
+run-clang-tidy -p build -allow-no-checks
 ```
 
-This will check all source files in the `include`, `src` and `tests` directories using the compile commands from your `build` directory.
+This will check every file in the compile commands of your `build` directory.
+Generated sources in the build directory have their own `.clang-tidy` that turns the checks off.
 Headers are checked on their own, which requires the `verify_headers` CMake option (ON by default).
 If you wish to automatically fix whatever clang-tidy finds _and_ is capable of fixing, add `-fix -format` to the above command:
 
 ```
-run-clang-tidy -p build -quiet -fix -format -allow-no-checks include src tests
+run-clang-tidy -p build -quiet -fix -format -allow-no-checks
 ```
 
 `-format` reformats the fixed code with [`.clang-format`](../../.clang-format); without it the fixes are inserted in LLVM style and the `clang-format` hook rewrites them afterwards.
