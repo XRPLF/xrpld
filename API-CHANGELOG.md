@@ -24,6 +24,10 @@ This version is supported by all `xrpld` versions. For WebSocket and HTTP JSON-R
 
 ## Unreleased
 
+### Breaking changes
+
+- The `[validation_seed]` config section is no longer supported, and a server whose configuration has it does not start. A validator must be configured with a `[validator_token]`, which `validator-keys-tool` creates. ([#9074](https://github.com/XRPLF/xrpld/pull/9074))
+
 ### Behavior changes
 
 - `consensus_info`: A validator is now identified by a 64-character hexadecimal identifier derived from its master public key; the identifier was 40 characters long before. This changes the keys of `peer_positions`, the keys of `votes` in each entry of `disputes`, and the entries of `dead_nodes`. ([#9073](https://github.com/XRPLF/xrpld/pull/9073))
