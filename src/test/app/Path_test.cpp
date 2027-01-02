@@ -2261,7 +2261,7 @@ public:
         env.trust(usd(1000), alice, bob);
         env.close();
         env(pay(gw, alice, usd(100)));
-        env(offer(alice, XRP(100), usd(100)));
+        env(offer(gw, XRP(100), usd(100)));
         env.close();
 
         auto wsc = test::makeWSClient(env.app().config());
@@ -2288,13 +2288,38 @@ public:
                                      std::string_view const token,
                                      ErrorCodeI const code,
                                      std::string_view const message) {
+            if (!BEAST_EXPECT(result.isObject()))
+                return;
             BEAST_EXPECT(result[jss::error] == token);
             BEAST_EXPECT(result[jss::error_code] == code);
             BEAST_EXPECT(result[jss::error_message] == message);
         };
 
+        auto const expectSuccess = [&](json::Value const& result,
+                                       json::Value const& expectedDstAmount) {
+            if (!BEAST_EXPECT(result.isObject()))
+                return false;
+            BEAST_EXPECT(!result.isMember(jss::error));
+            BEAST_EXPECT(result[jss::status] == jss::success);
+            BEAST_EXPECT(result[jss::source_account] == alice.human());
+            BEAST_EXPECT(result[jss::destination_account] == bob.human());
+            BEAST_EXPECT(result[jss::destination_amount] == expectedDstAmount);
+            if (!BEAST_EXPECT(
+                    result.isMember(jss::alternatives) && result[jss::alternatives].isArray()))
+                return false;
+            for (auto const& alt : result[jss::alternatives])
+            {
+                BEAST_EXPECT(alt.isObject());
+                BEAST_EXPECT(alt.isMember(jss::source_amount));
+                BEAST_EXPECT(
+                    alt.isMember(jss::paths_computed) && alt[jss::paths_computed].isArray());
+            }
+            return true;
+        };
+
         json::Value const positiveIou = usd(1).value().getJson(JsonOptions::Values::None);
         json::Value const convertAllIou = usd(-1).value().getJson(JsonOptions::Values::None);
+        json::Value const halfUsd = usd(0.5).value().getJson(JsonOptions::Values::None);
         json::Value const positiveXrp = "1000000";
         json::Value const convertAllXrp = "-1";
         json::Value const validSendMax = "500000";
@@ -2307,7 +2332,8 @@ public:
             // Baseline: positive IOU destination_amount without send_max succeeds.
             {
                 auto const result = sendRequest(useWsPathFind, makeBaseParams(positiveIou));
-                BEAST_EXPECT(!result.isMember(jss::error));
+                if (expectSuccess(result, positiveIou))
+                    BEAST_EXPECT(result[jss::alternatives].size() > 0);
             }
 
             // Positive IOU destination_amount with send_max returns invalidParams.
@@ -2331,7 +2357,15 @@ public:
                 auto params = makeBaseParams(convertAllIou);
                 params[jss::send_max] = validSendMax;
                 auto const result = sendRequest(useWsPathFind, params);
-                BEAST_EXPECT(!result.isMember(jss::error));
+                if (expectSuccess(result, convertAllIou))
+                {
+                    auto const& alts = result[jss::alternatives];
+                    if (BEAST_EXPECT(alts.size() == 1))
+                    {
+                        BEAST_EXPECT(alts[0u][jss::source_amount] == validSendMax);
+                        BEAST_EXPECT(alts[0u][jss::destination_amount] == halfUsd);
+                    }
+                }
             }
 
             // Convert-all (-1) XRP destination_amount with send_max succeeds.
@@ -2339,7 +2373,8 @@ public:
                 auto params = makeBaseParams(convertAllXrp);
                 params[jss::send_max] = validSendMax;
                 auto const result = sendRequest(useWsPathFind, params);
-                BEAST_EXPECT(!result.isMember(jss::error));
+                if (expectSuccess(result, convertAllXrp))
+                    BEAST_EXPECT(result[jss::alternatives].size() == 0);
             }
 
             // Malformed destination_amount still returns dstAmtMalformed even if send_max is set.
