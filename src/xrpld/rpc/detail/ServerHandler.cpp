@@ -490,6 +490,8 @@ ServerHandler::processSession(
                 jr[jss::api_version] = jv[jss::api_version];
 
             is->getConsumer().charge(resource::kFeeMalformedRpc);
+            if (is->getConsumer().warn())
+                jr[jss::warning] = jss::load;
             return jr;
         }
 
@@ -543,8 +545,6 @@ ServerHandler::processSession(
     }
 
     is->getConsumer().charge(loadType);
-    if (is->getConsumer().warn())
-        jr[jss::warning] = jss::load;
 
     // Currently we will simply unwrap errors returned by the RPC
     // API, in the future maybe we can make the responses
@@ -576,6 +576,9 @@ ServerHandler::processSession(
     {
         jr[jss::status] = jss::success;
     }
+
+    if (is->getConsumer().warn())
+        jr[jss::warning] = jss::load;
 
     if (jv.isMember(jss::id))
         jr[jss::id] = jv[jss::id];
