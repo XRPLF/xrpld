@@ -345,7 +345,8 @@ public:
     /**
      * Load configured trusted keys.
      *
-     * @param localSigningKey This node's validation public key
+     * @param localSigningKey This node's validation public key. The node is
+     *     listed under the master key of the manifest that names it.
      *
      * @param configKeys List of trusted keys from config. Each entry
      * consists of a base58 encoded validation public key, optionally followed
@@ -528,9 +529,10 @@ public:
     }
 
     /**
-     * Returns `true` if public key is trusted
+     * Returns `true` if a validator is trusted
      *
-     * @param identity Validation public key
+     * @param identity The validator's master public key, or the signing key
+     *        that its current manifest names
      *
      * @par Thread Safety
      *
@@ -540,9 +542,10 @@ public:
     trusted(PublicKey const& identity) const;
 
     /**
-     * Returns `true` if public key is included on any lists
+     * Returns `true` if a validator is included on any lists
      *
-     * @param identity Validation public key
+     * @param identity The validator's master public key, or the signing key
+     *        that its current manifest names
      *
      * @par Thread Safety
      *
@@ -552,32 +555,36 @@ public:
     listed(PublicKey const& identity) const;
 
     /**
-     * Returns master public key if public key is trusted
+     * Returns the master public key of the trusted validator that signs with
+     * a key
      *
-     * @param identity Validation public key
+     * @param signingKey The key a message was signed with
      *
-     * @return `std::nullopt` if key is not trusted
+     * @return `std::nullopt` if no current manifest names the key as the
+     *         signing key of a trusted validator
      *
      * @par Thread Safety
      *
      * May be called concurrently
      */
     std::optional<PublicKey>
-    getTrustedKey(PublicKey const& identity) const;
+    getTrustedKey(PublicKey const& signingKey) const;
 
     /**
-     * Returns listed master public if public key is included on any lists
+     * Returns the master public key of the listed validator that signs with
+     * a key
      *
-     * @param identity Validation public key
+     * @param signingKey The key a message was signed with
      *
-     * @return `std::nullopt` if key is not listed
+     * @return `std::nullopt` if no current manifest names the key as the
+     *         signing key of a listed validator
      *
      * @par Thread Safety
      *
      * May be called concurrently
      */
     std::optional<PublicKey>
-    getListedKey(PublicKey const& identity) const;
+    getListedKey(PublicKey const& signingKey) const;
 
     /**
      * Returns `true` if public key is a trusted publisher
@@ -764,9 +771,10 @@ private:
     count(SharedLock const&) const;
 
     /**
-     * Returns `true` if public key is trusted
+     * Returns `true` if a validator is trusted
      *
-     * @param identity Validation public key
+     * @param identity The validator's master public key, or the signing key
+     *        that its current manifest names
      *
      * @par Thread Safety
      *
@@ -776,18 +784,20 @@ private:
     trusted(SharedLock const&, PublicKey const& identity) const;
 
     /**
-     * Returns master public key if public key is trusted
+     * Returns the master public key of the trusted validator that signs with
+     * a key
      *
-     * @param identity Validation public key
+     * @param signingKey The key a message was signed with
      *
-     * @return `std::nullopt` if key is not trusted
+     * @return `std::nullopt` if no current manifest names the key as the
+     *         signing key of a trusted validator
      *
      * @par Thread Safety
      *
      * May be called concurrently
      */
     std::optional<PublicKey>
-    getTrustedKey(SharedLock const&, PublicKey const& identity) const;
+    getTrustedKey(SharedLock const&, PublicKey const& signingKey) const;
 
     /**
      * Return the time when the validator list will expire

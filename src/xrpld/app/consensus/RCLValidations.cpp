@@ -205,10 +205,17 @@ handleNewValidation(
 
     auto& validations = app.getValidations();
 
-    // A manifest applied since deserialization can change the ManifestID
-    auto const manifestID = calcManifestID(*masterKey);
-    val->setManifestID(manifestID);
-    auto const outcome = validations.add(manifestID, val);
+    // A signing key belongs to one master key at a time, so the signer still
+    // has the identity it had when the validation was constructed, unless its
+    // key was given up and taken by another master key since then.
+    if (val->getManifestID() != calcManifestID(*masterKey))
+    {
+        JLOG(j.warn()) << "Validation signed with " << toBase58(TokenType::NodePublic, signingKey)
+                       << " dropped: the key changed master key since the validation arrived";
+        return std::nullopt;
+    }
+
+    auto const outcome = validations.add(val->getManifestID(), val);
 
     if (outcome == ValStatus::Current)
     {

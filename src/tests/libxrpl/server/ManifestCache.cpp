@@ -269,7 +269,7 @@ TEST_F(ManifestCacheTiers, probation_displaces_oldest)
     EXPECT_EQ(cache.sequence(), seq);
     EXPECT_EQ(size(), kMax + kProbation);
     EXPECT_FALSE(cached(vs[0].masterPublic));
-    EXPECT_EQ(cache.getMasterKey(vs[0].signing.first), vs[0].signing.first);
+    EXPECT_FALSE(cache.getMasterKey(vs[0].signing.first));
     EXPECT_EQ(tierOf(validated.masterPublic), UntrustedTier::Probation);
 
     // The displaced key is refused until it validates again, then re-enters
@@ -295,7 +295,7 @@ TEST_F(ManifestCacheTiers, probation_update_throttled)
     EXPECT_EQ(cache.sequence(), seq);
     EXPECT_EQ(cache.getSequence(v.masterPublic), 1u);
     EXPECT_EQ(cache.getSigningKey(v.masterPublic), v.signing.first);
-    EXPECT_EQ(cache.getMasterKey(firstSigning), firstSigning);
+    EXPECT_FALSE(cache.getMasterKey(firstSigning));
     EXPECT_EQ(tierOf(v.masterPublic), UntrustedTier::Probation);
 
     // The throttled store does not move the window: still inside it.

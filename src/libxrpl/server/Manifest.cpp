@@ -494,10 +494,10 @@ ManifestCache::getSigningKey(PublicKey const& pk) const
     if (iter != map_.end() && !iter->second.revoked())
         return iter->second.signingKey;
 
-    return pk;
+    return std::nullopt;
 }
 
-PublicKey
+std::optional<PublicKey>
 ManifestCache::getMasterKey(PublicKey const& pk) const
 {
     std::shared_lock const lock{mutex_};
@@ -505,7 +505,7 @@ ManifestCache::getMasterKey(PublicKey const& pk) const
     if (auto const iter = signingToMasterKeys_.find(pk); iter != signingToMasterKeys_.end())
         return iter->second;
 
-    return pk;
+    return std::nullopt;
 }
 
 std::optional<std::uint32_t>

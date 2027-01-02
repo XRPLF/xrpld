@@ -21,24 +21,23 @@ doValidatorInfo(rpc::JsonContext& context)
 
     json::Value ret;
 
-    // assume validationPK is ephemeral key, get master key
-    auto const mk = context.app.getValidatorManifests().getMasterKey(*validationPK);
-    ret[jss::master_key] = toBase58(TokenType::NodePublic, mk);
-
-    // validationPK is master key, this implies that there is no ephemeral
-    // key, no manifest, hence return
-    if (mk == validationPK)
-        return ret;
-
     ret[jss::ephemeral_key] = toBase58(TokenType::NodePublic, *validationPK);
 
-    if (auto const manifest = context.app.getValidatorManifests().getManifest(mk))
+    // validationPK is the ephemeral key. Its manifest is no longer current if
+    // a newer one has replaced or revoked the key since this server started.
+    auto const mk = context.app.getValidatorManifests().getMasterKey(*validationPK);
+    if (!mk)
+        return ret;
+
+    ret[jss::master_key] = toBase58(TokenType::NodePublic, *mk);
+
+    if (auto const manifest = context.app.getValidatorManifests().getManifest(*mk))
         ret[jss::manifest] = base64Encode(*manifest);
 
-    if (auto const seq = context.app.getValidatorManifests().getSequence(mk))
+    if (auto const seq = context.app.getValidatorManifests().getSequence(*mk))
         ret[jss::seq] = *seq;
 
-    if (auto const domain = context.app.getValidatorManifests().getDomain(mk))
+    if (auto const domain = context.app.getValidatorManifests().getDomain(*mk))
         ret[jss::domain] = *domain;
 
     return ret;

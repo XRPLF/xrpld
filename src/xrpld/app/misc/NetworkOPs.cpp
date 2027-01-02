@@ -2779,10 +2779,9 @@ NetworkOPsImp::pubValidation(std::shared_ptr<STValidation> const& val)
         if (auto const hash = (*val)[~sfValidatedHash])
             jvObj[jss::validated_hash] = strHex(*hash);
 
-        auto const masterKey = registry_.get().getValidatorManifests().getMasterKey(signerPublic);
-
-        if (masterKey != signerPublic)
-            jvObj[jss::master_key] = toBase58(TokenType::NodePublic, masterKey);
+        if (auto const masterKey =
+                registry_.get().getValidatorManifests().getMasterKey(signerPublic))
+            jvObj[jss::master_key] = toBase58(TokenType::NodePublic, *masterKey);
 
         // NOTE *seq is a number, but old API versions used string. We replace
         // number with a string using MultiApiJson near end of this function

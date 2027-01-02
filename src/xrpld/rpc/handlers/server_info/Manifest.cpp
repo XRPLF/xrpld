@@ -31,10 +31,9 @@ doManifest(rpc::JsonContext& context)
         return ret;
     }
 
-    // first attempt to use params as ephemeral key,
-    // if this lookup succeeds master key will be returned,
-    // else an unseated optional is returned
-    auto const mk = context.app.getValidatorManifests().getMasterKey(*pk);
+    // First attempt to use params as an ephemeral key. If no manifest names
+    // it as its signing key, treat it as a master key.
+    auto const mk = context.app.getValidatorManifests().getMasterKey(*pk).value_or(*pk);
 
     auto const ek = context.app.getValidatorManifests().getSigningKey(mk);
 

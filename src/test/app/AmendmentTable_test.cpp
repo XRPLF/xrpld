@@ -45,6 +45,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -1261,8 +1262,10 @@ public:
         BEAST_EXPECT(json[jss::validations].asInt() == 1);
         BEAST_EXPECT(json[jss::count].asInt() == 0);
 
-        // A validation received before its manifest is applied and handled after it
-        // carries the master key's ManifestID and counts
+        // A validation that arrives before the manifest that names its signing key
+        // cannot be attributed to the validator. Once the manifest is applied,
+        // the same bytes deserialize to a validation that carries the master
+        // key's ManifestID and counts.
         auto const signingKeys3 = randomKeyPair(KeyType::Secp256k1);
         auto const closed = env.closed();
         auto const blob =
@@ -1278,23 +1281,35 @@ public:
                     stValidation.setFieldU32(sfLedgerSequence, closed->seq());
                 })
                 ->getSerialized();
-        SerialIter sit(makeSlice(blob));
-        auto const received = std::make_shared<STValidation>(
-            sit,
-            [](PublicKey const& pk) { return calcManifestID(pk); },
-            STValidation::DeserializeOptions{
-                .checkSignature = true,
-            });
-        // Without the updated manifest, deserialization uses signingKeys3's ManifestID
-        BEAST_EXPECT(received->getManifestID() == calcManifestID(signingKeys3.first));
+
+        // The lookup a peer's validation goes through
+        auto const deserialize = [&] {
+            SerialIter sit(makeSlice(blob));
+            return STValidation::deserialize(
+                sit, [&env](PublicKey const& pk) -> std::optional<ManifestID> {
+                    if (auto const master = env.app().getValidatorManifests().getMasterKey(pk))
+                        return calcManifestID(*master);
+                    return std::nullopt;
+                });
+        };
+
+        BEAST_EXPECT(!deserialize().has_value());
+
         rotate(signingKeys3, 3);
-        handleNewValidation(env.app(), received, "test", env.journal, BypassAccept::Yes);
-        BEAST_EXPECT(received->isTrusted());
-        // With the manifest from rotate, handleNewValidation updated it to masterKeys's ManifestID
-        BEAST_EXPECT(received->getManifestID() == calcManifestID(masterKeys.first));
-        json = tally(kAfterRace, {received});
-        BEAST_EXPECT(json[jss::validations].asInt() == 1);
-        BEAST_EXPECT(json[jss::count].asInt() == 1);
+        auto parsed = deserialize();
+        BEAST_EXPECT(parsed.has_value());
+
+        if (parsed.has_value())
+        {
+            auto const received = std::make_shared<STValidation>(std::move(*parsed));
+            BEAST_EXPECT(received->isValid());
+            BEAST_EXPECT(received->getManifestID() == calcManifestID(masterKeys.first));
+            handleNewValidation(env.app(), received, "test", env.journal, BypassAccept::Yes);
+            BEAST_EXPECT(received->isTrusted());
+            json = tally(kAfterRace, {received});
+            BEAST_EXPECT(json[jss::validations].asInt() == 1);
+            BEAST_EXPECT(json[jss::count].asInt() == 1);
+        }
     }
 
     void
