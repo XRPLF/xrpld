@@ -24,6 +24,10 @@ This version is supported by all `xrpld` versions. For WebSocket and HTTP JSON-R
 
 ## Unreleased
 
+### Behavior changes
+
+- `consensus_info`: A validator is now identified by a 64-character hexadecimal identifier derived from its master public key; the identifier was 40 characters long before. This changes the keys of `peer_positions`, the keys of `votes` in each entry of `disputes`, and the entries of `dead_nodes`. ([#9073](https://github.com/XRPLF/xrpld/pull/9073))
+
 ### Bugfixes
 
 - `log_level`: The `severity` and `partition` parameters now return `invalidParams` when supplied with non-string values, instead of causing an internal error. ([#7595](https://github.com/XRPLF/xrpld/pull/7595))
