@@ -271,12 +271,13 @@ using RCLValidations = Validations<RCLValidationsAdaptor>;
  * Handle a new validation
  *
  * Also sets the trust status of a validation based on the validating node's
- * public key and this node's current UNL, and sets its ManifestID to the one it
- * is stored under, from the master key a manifest now maps its signer to. A
- * validation this node signed is marked untrusted when a manifest has since
- * revoked or replaced the signing key it was signed with.
+ * public key and this node's current UNL. A validation this node signed is
+ * marked untrusted when a manifest has since revoked or replaced the signing
+ * key it was signed with.
  *
- * A validation whose signer is neither trusted nor listed is not added.
+ * A validation whose signer is neither trusted nor listed is not added. Nor is
+ * one whose signing key a manifest now maps to a master key other than the one
+ * its ManifestID was derived from.
  *
  * @param app Application object containing validations and ledgerMaster
  * @param val The validation to add

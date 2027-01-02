@@ -31,6 +31,9 @@ This version is supported by all `xrpld` versions. For WebSocket and HTTP JSON-R
 ### Behavior changes
 
 - `consensus_info`: A validator is now identified by a 64-character hexadecimal identifier derived from its master public key; the identifier was 40 characters long before. This changes the keys of `peer_positions`, the keys of `votes` in each entry of `disputes`, and the entries of `dead_nodes`. ([#9073](https://github.com/XRPLF/xrpld/pull/9073))
+- `subscribe` (`validations` stream): A validation is no longer published when the server knows no current manifest that names the key it was signed with. ([#9076](https://github.com/XRPLF/xrpld/pull/9076))
+- `manifest`: When the server knows no current manifest for the requested `public_key`, the response no longer has a `details` object. It used to report the requested key as both the `master_key` and the `ephemeral_key`. ([#9076](https://github.com/XRPLF/xrpld/pull/9076))
+- `validator_info`: When a newer manifest has replaced or revoked the server's signing key since it started, the response now has only `ephemeral_key`. It used to report that key as the `master_key`. ([#9076](https://github.com/XRPLF/xrpld/pull/9076))
 
 ### Bugfixes
 
