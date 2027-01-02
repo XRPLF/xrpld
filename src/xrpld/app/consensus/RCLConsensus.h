@@ -87,7 +87,7 @@ class RCLConsensus
 
     public:
         using LedgerT = RCLCxLedger;
-        using ParticipantIDT = NodeID;
+        using ParticipantIDT = ManifestID;
         using TxSetT = RCLTxSet;
         using PeerPositionT = RCLCxPeerPos;
 
@@ -139,7 +139,7 @@ class RCLConsensus
          * @return Whether we enter the round proposing
          */
         bool
-        preStartRound(RCLCxLedger const& prevLedger, HashSet<NodeID> const& nowTrusted);
+        preStartRound(RCLCxLedger const& prevLedger, HashSet<ManifestID> const& nowTrusted);
 
         bool
         haveValidated() const;
@@ -510,8 +510,8 @@ public:
         NetClock::TimePoint const& now,
         RCLCxLedger::ID const& prevLgrId,
         RCLCxLedger const& prevLgr,
-        HashSet<NodeID> const& nowUntrusted,
-        HashSet<NodeID> const& nowTrusted,
+        HashSet<ManifestID> const& nowUntrusted,
+        HashSet<ManifestID> const& nowTrusted,
         std::unique_ptr<std::stringstream> const& clog);
 
     /**

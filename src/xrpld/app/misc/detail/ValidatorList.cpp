@@ -20,6 +20,7 @@
 #include <xrpl/json/json_forwards.h>
 #include <xrpl/json/json_reader.h>
 #include <xrpl/json/json_value.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/STValidation.h>
 #include <xrpl/protocol/UintTypes.h>
@@ -1850,7 +1851,7 @@ ValidatorList::calculateQuorum(
 
 TrustChanges
 ValidatorList::updateTrusted(
-    HashSet<NodeID> const& seenValidators,
+    HashSet<ManifestID> const& seenValidators,
     NetClock::TimePoint closeTime,
     NetworkOPs& ops,
     Overlay& overlay,
@@ -1960,12 +1961,12 @@ ValidatorList::updateTrusted(
         if (good)
             ops.clearUNLBlocked();
 
-        // The next trusted NodeIDs, copied from trustedNodeIDs_ on the first change this round
-        std::shared_ptr<HashSet<NodeID>> nodeIDs;
-        auto const changingNodeIDs = [&] -> HashSet<NodeID>& {
-            if (!nodeIDs)
-                nodeIDs = std::make_shared<HashSet<NodeID>>(*trustedNodeIDs_);
-            return *nodeIDs;
+        // The next trusted ManifestIDs, copied from trustedIDs_ on the first change this round
+        std::shared_ptr<HashSet<ManifestID>> ids;
+        auto const changingIDs = [&] -> HashSet<ManifestID>& {
+            if (!ids)
+                ids = std::make_shared<HashSet<ManifestID>>(*trustedIDs_);
+            return *ids;
         };
 
         auto it = trustedMasterKeys_.cbegin();
@@ -1976,9 +1977,9 @@ ValidatorList::updateTrusted(
                 kit->second < listThreshold_ ||  //
                 validatorManifests_.revoked(*it))
             {
-                auto const nodeID = calcNodeID(*it);
-                trustChanges.removed.insert(nodeID);
-                changingNodeIDs().erase(nodeID);
+                auto const manifestID = calcManifestID(*it);
+                trustChanges.removed.insert(manifestID);
+                changingIDs().erase(manifestID);
                 it = trustedMasterKeys_.erase(it);
             }
             else
@@ -1995,14 +1996,14 @@ ValidatorList::updateTrusted(
             if (val.second >= listThreshold_ && !validatorManifests_.revoked(val.first) &&
                 trustedMasterKeys_.emplace(val.first).second)
             {
-                auto const nodeID = calcNodeID(val.first);
-                trustChanges.added.insert(nodeID);
-                changingNodeIDs().insert(nodeID);
+                auto const manifestID = calcManifestID(val.first);
+                trustChanges.added.insert(manifestID);
+                changingIDs().insert(manifestID);
             }
         }
 
-        if (nodeIDs)
-            trustedNodeIDs_ = std::move(nodeIDs);
+        if (ids)
+            trustedIDs_ = std::move(ids);
 
         JLOG(j_.debug()) << trustedMasterKeys_.size() << " of " << keyListings_.size()
                          << " listed validators eligible for inclusion in the trusted set";
@@ -2015,13 +2016,13 @@ ValidatorList::updateTrusted(
             effectiveUnlSize -= std::ranges::count_if(
                 trustedMasterKeys_,
                 [this](PublicKey const& masterKey) { return negativeUNL_.contains(masterKey); });
-            HashSet<NodeID> negUnlNodeIDs;
+            HashSet<ManifestID> negUnlIDs;
             for (auto const& masterKey : negativeUNL_)
             {
-                negUnlNodeIDs.emplace(calcNodeID(masterKey));
+                negUnlIDs.emplace(calcManifestID(masterKey));
             }
-            seenSize -= std::ranges::count_if(seenValidators, [&negUnlNodeIDs](NodeID const& nid) {
-                return negUnlNodeIDs.contains(nid);
+            seenSize -= std::ranges::count_if(seenValidators, [&negUnlIDs](ManifestID const& id) {
+                return negUnlIDs.contains(id);
             });
         }
         quorum_ = calculateQuorum(unlSize, effectiveUnlSize, seenSize);
@@ -2061,14 +2062,14 @@ ValidatorList::updateTrusted(
 ValidatorList::QuorumKeys
 ValidatorList::getQuorumKeys() const
 {
-    std::shared_ptr<HashSet<NodeID> const> nodeIDs;
+    std::shared_ptr<HashSet<ManifestID> const> ids;
     std::size_t quorum = 0;
     {
         SharedLock const readLock{mutex_};
-        nodeIDs = trustedNodeIDs_;
+        ids = trustedIDs_;
         quorum = quorum_;
     }
-    return {quorum, *nodeIDs};
+    return {quorum, *ids};
 }
 
 HashSet<PublicKey>

@@ -39,7 +39,7 @@ public:
     // configuration while not setting the keys, as per the constructor of
     // the ValidatorKeys class.
     std::optional<Keys> keys;
-    NodeID nodeID;
+    ManifestID manifestID;
     std::string manifest;
     std::uint32_t sequence = 0;
 

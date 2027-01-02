@@ -127,7 +127,7 @@ public:
 
     // Called when the set of trusted validators changes.
     virtual void
-    trustChanged(HashSet<NodeID> const& allTrusted) = 0;
+    trustChanged(HashSet<ManifestID> const& allTrusted) = 0;
 
     // Called by the consensus code when we need to
     // inject pseudo-transactions

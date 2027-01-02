@@ -6,6 +6,7 @@
 #include <xrpl/basics/base64.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/config/Constants.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SecretKey.h>
@@ -42,7 +43,7 @@ ValidatorKeys::ValidatorKeys(Config const& config, beast::Journal j)
             else
             {
                 keys.emplace(m->masterKey, pk, token->validationSecret);
-                nodeID = calcNodeID(m->masterKey);
+                manifestID = calcManifestID(m->masterKey);
                 sequence = m->sequence;
                 manifest = std::move(token->manifest);
             }
@@ -67,7 +68,7 @@ ValidatorKeys::ValidatorKeys(Config const& config, beast::Journal j)
             SecretKey const sk = generateSecretKey(KeyType::Secp256k1, *seed);
             PublicKey const pk = derivePublicKey(KeyType::Secp256k1, sk);
             keys.emplace(pk, pk, sk);
-            nodeID = calcNodeID(pk);
+            manifestID = calcManifestID(pk);
             sequence = 0;
         }
     }

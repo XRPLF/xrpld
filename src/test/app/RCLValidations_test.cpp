@@ -54,7 +54,7 @@ class RCLValidations_test : public beast::unit_test::Suite
             xrpl::NetClock::TimePoint{},
             keys.first,
             keys.second,
-            calcNodeID(keys.first),
+            calcManifestID(keys.first),
             [&](STValidation& v) { v.setFieldU32(sfLedgerSequence, 123456); });
 
         BEAST_EXPECT(v->isTrusted());
@@ -94,7 +94,7 @@ class RCLValidations_test : public beast::unit_test::Suite
             env.app().getTimeKeeper().closeTime(),
             pk,
             sk,
-            calcNodeID(pk),
+            calcManifestID(pk),
             [&](STValidation& stValidation) {
                 stValidation.setFieldU32(sfLedgerSequence, env.closed()->seq());
                 stValidation.setFieldH256(sfLedgerHash, env.closed()->header().hash);
@@ -200,7 +200,7 @@ class RCLValidations_test : public beast::unit_test::Suite
             env->app().getTimeKeeper().closeTime(),
             oldKey.first,
             oldKey.second,
-            calcNodeID(master.first),
+            calcManifestID(master.first),
             [&](STValidation& stValidation) {
                 stValidation.setFieldU32(sfLedgerSequence, env->closed()->seq());
                 stValidation.setFieldH256(sfLedgerHash, env->closed()->header().hash);
@@ -260,7 +260,7 @@ class RCLValidations_test : public beast::unit_test::Suite
                 env.app().getTimeKeeper().closeTime(),
                 signing.first,
                 signing.second,
-                calcNodeID(master.first),
+                calcManifestID(master.first),
                 [&](STValidation& stValidation) {
                     stValidation.setFieldU32(sfLedgerSequence, env.closed()->seq());
                     stValidation.setFieldH256(sfLedgerHash, env.closed()->header().hash);

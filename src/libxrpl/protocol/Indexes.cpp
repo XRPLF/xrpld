@@ -12,6 +12,7 @@
 #include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/MPTIssue.h>
 #include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SeqProxy.h>
 #include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/digest.h>
@@ -118,7 +119,7 @@ enum class LedgerNameSpace : std::uint16_t {
 
     // Reserved for use by On-Ledger Manifest functionality. Each value matches the LedgerEntryType
     // of the corresponding ledger entry.
-    Manifest [[maybe_unused]] = 0x0092,
+    Manifest = 0x0092,
     Unl [[maybe_unused]] = 0x0093,
 
     // No longer used or supported. Left here to reserve the space to avoid accidental reuse.
@@ -599,5 +600,11 @@ permissionedDomain(UInt256 const& domainID) noexcept
 }
 
 }  // namespace keylet
+
+ManifestID
+calcManifestID(PublicKey const& masterKey)
+{
+    return ManifestID::fromVoid(indexHash(LedgerNameSpace::Manifest, masterKey.slice()).data());
+}
 
 }  // namespace xrpl

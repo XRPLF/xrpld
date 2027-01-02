@@ -125,13 +125,13 @@ RCLConsensus::Adaptor::Adaptor(
     , j_(journal)
     , validatorKeys_(validatorKeys)
     , valCookie_(1 + randInt(cryptoPrng(), std::numeric_limits<std::uint64_t>::max() - 1))
-    , nUnlVote_(validatorKeys_.nodeID, j_)
+    , nUnlVote_(validatorKeys_.manifestID, j_)
 {
     XRPL_ASSERT(valCookie_, "xrpl::RCLConsensus::Adaptor::Adaptor : nonzero cookie");
 
     JLOG(j_.info()) << "Consensus engine started (cookie: " + std::to_string(valCookie_) + ")";
 
-    if (validatorKeys_.nodeID != beast::kZero && validatorKeys_.keys)
+    if (validatorKeys_.manifestID != beast::kZero && validatorKeys_.keys)
     {
         JLOG(j_.info()) << "Validator identity: "
                         << toBase58(TokenType::NodePublic, validatorKeys_.keys->masterPublicKey);
@@ -415,7 +415,7 @@ RCLConsensus::Adaptor::onClose(
             setHash,
             closeTime,
             app_.getTimeKeeper().closeTime(),
-            validatorKeys_.nodeID}};
+            validatorKeys_.manifestID}};
 }
 
 void
@@ -849,7 +849,7 @@ RCLConsensus::Adaptor::validate(RCLCxLedger const& ledger, RCLTxSet const& txns,
         lastValidationTime_,
         keys.publicKey,
         keys.secretKey,
-        validatorKeys_.nodeID,
+        validatorKeys_.manifestID,
         [&](STValidation& v) {
             v.setFieldH256(sfLedgerHash, ledger.id());
             v.setFieldH256(sfConsensusHash, txns.id());
@@ -998,7 +998,9 @@ RCLConsensus::peerProposal(NetClock::TimePoint const& now, RCLCxPeerPos const& n
 }
 
 bool
-RCLConsensus::Adaptor::preStartRound(RCLCxLedger const& prevLgr, HashSet<NodeID> const& nowTrusted)
+RCLConsensus::Adaptor::preStartRound(
+    RCLCxLedger const& prevLgr,
+    HashSet<ManifestID> const& nowTrusted)
 {
     // We have a key, we do not want out of sync validations after a restart
     // and are not amendment blocked.
@@ -1109,8 +1111,8 @@ RCLConsensus::startRound(
     NetClock::TimePoint const& now,
     RCLCxLedger::ID const& prevLgrId,
     RCLCxLedger const& prevLgr,
-    HashSet<NodeID> const& nowUntrusted,
-    HashSet<NodeID> const& nowTrusted,
+    HashSet<ManifestID> const& nowUntrusted,
+    HashSet<ManifestID> const& nowTrusted,
     std::unique_ptr<std::stringstream> const& clog)
 {
     std::scoped_lock const _{mutex_};

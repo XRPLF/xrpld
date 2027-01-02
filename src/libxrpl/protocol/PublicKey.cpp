@@ -7,7 +7,6 @@
 #include <xrpl/beast/net/IPEndpoint.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/Protocol.h>
-#include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/detail/secp256k1.h>
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/tokens.h>
@@ -235,16 +234,6 @@ verify(PublicKey const& publicKey, Slice msg, Slice sig) noexcept
         }
     }
     return false;
-}
-
-NodeID
-calcNodeID(PublicKey const& pk)
-{
-    static_assert(NodeID::kBytes == sizeof(RipeshaHasher::ResultType));
-
-    RipeshaHasher h;
-    h(pk.data(), pk.size());
-    return NodeID::fromRaw(static_cast<RipeshaHasher::ResultType>(h));
 }
 
 std::string

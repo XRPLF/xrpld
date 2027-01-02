@@ -9,7 +9,6 @@
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STBlob.h>
-#include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/json_get_or_throw.h>
 #include <xrpl/protocol/tokens.h>
 
@@ -260,12 +259,6 @@ verifyDigest(
  */
 [[nodiscard]] bool
 verify(PublicKey const& publicKey, Slice message, Slice sig) noexcept;
-
-/**
- * Calculate the 160-bit node ID from a node public key.
- */
-NodeID
-calcNodeID(PublicKey const&);
 
 // VFALCO This belongs in AccountID.h but
 //        is here because of header issues

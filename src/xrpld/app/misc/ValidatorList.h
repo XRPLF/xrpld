@@ -120,8 +120,8 @@ struct TrustChanges
 {
     explicit TrustChanges() = default;
 
-    HashSet<NodeID> added;
-    HashSet<NodeID> removed;
+    HashSet<ManifestID> added;
+    HashSet<ManifestID> removed;
 };
 
 /**
@@ -259,9 +259,9 @@ class ValidatorList
     // The current list of trusted master keys
     HashSet<PublicKey> trustedMasterKeys_;
 
-    // The NodeIDs of trustedMasterKeys_, replaced whenever that set changes
-    std::shared_ptr<HashSet<NodeID> const> trustedNodeIDs_ =
-        std::make_shared<HashSet<NodeID> const>();
+    // The IDs of trustedMasterKeys_, replaced whenever that set changes
+    std::shared_ptr<HashSet<ManifestID> const> trustedIDs_ =
+        std::make_shared<HashSet<ManifestID> const>();
 
     // Minimum number of lists on which a trusted validator must appear on
     std::size_t listThreshold_{1};
@@ -490,11 +490,10 @@ public:
      * Reset the trusted nodes based on latest manifests, received validations,
      * and lists.
      *
-     * @param seenValidators Set of NodeIDs of validators that have signed
-     * recently received validations
-     *
+     * @param seenValidators Set of IDs of validators that have signed
+     *                       recently received validations
      * @return TrustChanges instance with newly trusted or untrusted
-     * node identities.
+     *         node identities.
      *
      * @par Thread Safety
      *
@@ -502,7 +501,7 @@ public:
      */
     TrustChanges
     updateTrusted(
-        HashSet<NodeID> const& seenValidators,
+        HashSet<ManifestID> const& seenValidators,
         NetClock::TimePoint closeTime,
         NetworkOPs& ops,
         Overlay& overlay,
@@ -708,14 +707,14 @@ public:
     json::Value
     getJson() const;
 
-    using QuorumKeys = std::pair<std::size_t const, HashSet<NodeID>>;
+    using QuorumKeys = std::pair<std::size_t const, HashSet<ManifestID>>;
     /**
-     * Get the quorum and the NodeIDs of all trusted validators.
+     * Get the quorum and the IDs of all trusted validators.
      *
-     * A NodeID derives from the master key, so a validator keeps it across
+     * A ManifestID derives from the master key, so a validator keeps it across
      * signing key rotations.
      *
-     * @return quorum and NodeIDs.
+     * @return quorum and IDs.
      */
     QuorumKeys
     getQuorumKeys() const;

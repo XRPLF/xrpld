@@ -51,7 +51,8 @@ class STValidation final : public STObject, public CountedObject<STValidation>
      */
     PublicKey const signingPubKey_;
 
-    NodeID nodeID_;  ///< The ID of the validator that issued this validation; setNodeID updates it.
+    ManifestID manifestID_;  ///< The ID of the validator that issued this validation; setManifestID
+                             ///< updates it.
 
     NetClock::TimePoint seenTime_;
 
@@ -72,11 +73,11 @@ public:
      * Construct a STValidation from a peer from serialized data.
      *
      * @param sit Iterator over serialized data
-     * @param lookupNodeID Invocable with signature
-     *                        NodeID(PublicKey const&)
+     * @param lookupManifestID Invocable with signature
+     *                        ManifestID(PublicKey const&)
      *                     used to find the Node ID based on the public key
      *                     that signed the validation. For manifest based
-     *                     validators, this should be the NodeID of the master
+     *                     validators, this should be the ManifestID of the master
      *                     public key.
      * @param options Options controlling deserialization
      *
@@ -86,8 +87,8 @@ public:
      *       malicious peer. Rejecting them also keeps a validation's raw bytes,
      *       and so its suppression key, unique.
      */
-    template <class LookupNodeID>
-    STValidation(SerialIter& sit, LookupNodeID&& lookupNodeID, DeserializeOptions options);
+    template <class LookupManifestID>
+    STValidation(SerialIter& sit, LookupManifestID&& lookupManifestID, DeserializeOptions options);
 
     /**
      * Construct, sign and trust a new STValidation issued by this node.
@@ -95,7 +96,7 @@ public:
      * @param signTime When the validation is signed
      * @param publicKey The current signing public key
      * @param secretKey The current signing secret key
-     * @param nodeID ID corresponding to node's public master key
+     * @param manifestID ID corresponding to node's public master key
      * @param f callback function to "fill" the validation with necessary data
      */
     template <typename F>
@@ -103,7 +104,7 @@ public:
         NetClock::TimePoint signTime,
         PublicKey const& pk,
         SecretKey const& sk,
-        NodeID const& nodeID,
+        ManifestID const& manifestID,
         F&& f);
 
     // Hash of the validated ledger
@@ -123,8 +124,8 @@ public:
     [[nodiscard]] PublicKey const&
     getSignerPublic() const noexcept;
 
-    [[nodiscard]] NodeID const&
-    getNodeID() const noexcept;
+    [[nodiscard]] ManifestID const&
+    getManifestID() const noexcept;
 
     /**
      * Whether this validation carries a good signature.
@@ -155,12 +156,12 @@ public:
     setSeen(NetClock::TimePoint s);
 
     /**
-     * Set the NodeID the validation is stored under once its trust is decided.
+     * Set the ManifestID the validation is stored under once its trust is decided.
      *
-     * @param nodeID NodeID derived from the master public key a manifest maps the signer to
+     * @param manifestID ManifestID derived from the master public key a manifest maps the signer to
      */
     void
-    setNodeID(NodeID const& nodeID);
+    setManifestID(ManifestID const& manifestID);
 
     [[nodiscard]] Blob
     getSerialized() const;
@@ -176,7 +177,7 @@ public:
            << " consensus_hash: " << getConsensusHash()
            << " sign_time: " << to_string(getSignTime())
            << " seen_time: " << to_string(getSeenTime())
-           << " signer_public_key: " << getSignerPublic() << " node_id: " << getNodeID()
+           << " signer_public_key: " << getSignerPublic() << " node_id: " << getManifestID()
            << " is_valid: " << isValid() << " is_full: " << isFull()
            << " is_trusted: " << isTrusted() << " signing_hash: " << getSigningHash()
            << " base58: " << toBase58(TokenType::NodePublic, getSignerPublic());
@@ -207,8 +208,11 @@ private:
     friend class detail::STVar;
 };
 
-template <class LookupNodeID>
-STValidation::STValidation(SerialIter& sit, LookupNodeID&& lookupNodeID, DeserializeOptions options)
+template <class LookupManifestID>
+STValidation::STValidation(
+    SerialIter& sit,
+    LookupManifestID&& lookupManifestID,
+    DeserializeOptions options)
     : STObject(deserializeInCanonicalOrder(sit))
     , signingPubKey_([this] {
         auto const spk = getFieldVL(sfSigningPubKey);
@@ -218,7 +222,7 @@ STValidation::STValidation(SerialIter& sit, LookupNodeID&& lookupNodeID, Deseria
 
         return PublicKey{makeSlice(spk)};
     }())
-    , nodeID_(lookupNodeID(signingPubKey_))
+    , manifestID_(lookupManifestID(signingPubKey_))
 {
     if (options.checkSignature && !isValid())
     {
@@ -227,7 +231,8 @@ STValidation::STValidation(SerialIter& sit, LookupNodeID&& lookupNodeID, Deseria
         Throw<std::runtime_error>("Invalid signature in validation");
     }
 
-    XRPL_ASSERT(nodeID_.isNonZero(), "xrpl::STValidation::STValidation(SerialIter) : nonzero node");
+    XRPL_ASSERT(
+        manifestID_.isNonZero(), "xrpl::STValidation::STValidation(SerialIter) : nonzero node");
 }
 
 /**
@@ -236,7 +241,7 @@ STValidation::STValidation(SerialIter& sit, LookupNodeID&& lookupNodeID, Deseria
  * @param signTime When the validation is signed
  * @param publicKey The current signing public key
  * @param secretKey The current signing secret key
- * @param nodeID ID corresponding to node's public master key
+ * @param manifestID ID corresponding to node's public master key
  * @param f callback function to "fill" the validation with necessary data
  */
 template <typename F>
@@ -244,15 +249,15 @@ STValidation::STValidation(
     NetClock::TimePoint signTime,
     PublicKey const& pk,
     SecretKey const& sk,
-    NodeID const& nodeID,
+    ManifestID const& manifestID,
     F&& f)
     : STObject(validationFormat(), sfValidation)
     , signingPubKey_(pk)
-    , nodeID_(nodeID)
+    , manifestID_(manifestID)
     , seenTime_(signTime)
 {
     XRPL_ASSERT(
-        nodeID_.isNonZero(),
+        manifestID_.isNonZero(),
         "xrpl::STValidation::STValidation(PublicKey, SecretKey) : nonzero "
         "node");
 
@@ -288,10 +293,10 @@ STValidation::getSignerPublic() const noexcept
     return signingPubKey_;
 }
 
-inline NodeID const&
-STValidation::getNodeID() const noexcept
+inline ManifestID const&
+STValidation::getManifestID() const noexcept
 {
-    return nodeID_;
+    return manifestID_;
 }
 
 inline bool
@@ -319,10 +324,10 @@ STValidation::setSeen(NetClock::TimePoint s)
 }
 
 inline void
-STValidation::setNodeID(NodeID const& nodeID)
+STValidation::setManifestID(ManifestID const& manifestID)
 {
-    XRPL_ASSERT(nodeID.isNonZero(), "xrpl::STValidation::setNodeID : nonzero node");
-    nodeID_ = nodeID;
+    XRPL_ASSERT(manifestID.isNonZero(), "xrpl::STValidation::setManifestID : nonzero node");
+    manifestID_ = manifestID;
 }
 
 }  // namespace xrpl

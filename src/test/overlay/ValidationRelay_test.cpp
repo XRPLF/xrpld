@@ -11,8 +11,8 @@
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/core/HashRouter.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
-#include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STValidation.h>
 #include <xrpl/protocol/SecretKey.h>
@@ -47,7 +47,7 @@ class ValidationRelay_test : public beast::unit_test::Suite
             env.app().getTimeKeeper().closeTime(),
             keys.first,
             keys.second,
-            calcNodeID(keys.first),
+            calcManifestID(keys.first),
             [&](STValidation& v) {
                 v.setFieldH256(sfLedgerHash, ledgerHash);
                 v.setFieldU32(sfLedgerSequence, ledgerSeq);

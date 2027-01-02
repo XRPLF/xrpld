@@ -109,7 +109,7 @@ parseSection(Section const& section)
 class TrustedVotes
 {
 private:
-    // Associates each trusted validator's NodeID, which a signing key rotation
+    // Associates each trusted validator's ManifestID, which a signing key rotation
     // does not change, with the last votes we saw from them and an expiration
     // for that record.
     struct UpvotesAndTimeout
@@ -123,7 +123,7 @@ private:
          */
         std::optional<NetClock::TimePoint> timeout;
     };
-    HashMap<NodeID, UpvotesAndTimeout> recordedVotes_;
+    HashMap<ManifestID, UpvotesAndTimeout> recordedVotes_;
 
 public:
     TrustedVotes() = default;
@@ -135,14 +135,14 @@ public:
     //
     // Call with AmendmentTable::mutex_ locked.
     void
-    trustChanged(HashSet<NodeID> const& allTrusted, std::scoped_lock<std::mutex> const& lock)
+    trustChanged(HashSet<ManifestID> const& allTrusted, std::scoped_lock<std::mutex> const& lock)
     {
         decltype(recordedVotes_) newRecordedVotes;
         newRecordedVotes.reserve(allTrusted.size());
 
-        // Make sure every NodeID in allTrusted is represented in
+        // Make sure every ManifestID in allTrusted is represented in
         // recordedVotes_.  Also make sure recordedVotes_ contains
-        // no additional NodeIDs.
+        // no additional ManifestIDs.
         for (auto& trusted : allTrusted)
         {
             if (recordedVotes_.contains(trusted))
@@ -195,7 +195,7 @@ public:
         {
             auto const pkHuman = toBase58(TokenType::NodePublic, val->getSignerPublic());
             // If this validation comes from one of our trusted validators...
-            if (auto const iter = recordedVotes_.find(val->getNodeID());
+            if (auto const iter = recordedVotes_.find(val->getManifestID());
                 iter != recordedVotes_.end())
             {
                 iter->second.timeout = newTimeout;
@@ -502,7 +502,7 @@ public:
         MajorityAmendmentsT const& majority) override;
 
     void
-    trustChanged(HashSet<NodeID> const& allTrusted) override;
+    trustChanged(HashSet<ManifestID> const& allTrusted) override;
 
     std::vector<UInt256>
     doValidation(std::set<UInt256> const& enabledAmendments) const override;
@@ -956,7 +956,7 @@ AmendmentTableImpl::doValidatedLedger(
 }
 
 void
-AmendmentTableImpl::trustChanged(HashSet<NodeID> const& allTrusted)
+AmendmentTableImpl::trustChanged(HashSet<ManifestID> const& allTrusted)
 {
     std::scoped_lock const lock(mutex_);
     previousTrustedVotes_.trustChanged(allTrusted, lock);

@@ -9,6 +9,7 @@
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/ledger/entries/LedgerHashesEntry.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SField.h>
@@ -16,12 +17,14 @@
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TxFormats.h>
 #include <xrpl/protocol/UintTypes.h>
+#include <xrpl/protocol/digest.h>
 #include <xrpl/shamap/SHAMapItem.h>
 #include <xrpl/shamap/SHAMapTreeNode.h>
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -29,7 +32,7 @@
 
 namespace xrpl {
 
-NegativeUNLVote::NegativeUNLVote(NodeID const& myId, beast::Journal j) : myId_(myId), j_(j)
+NegativeUNLVote::NegativeUNLVote(ManifestID const& myId, beast::Journal j) : myId_(myId), j_(j)
 {
 }
 
@@ -46,20 +49,20 @@ NegativeUNLVote::doVoting(
     // -- pick one to disable and one to re-enable if any
     // -- if found candidates, add ttUNL_MODIFY Tx
 
-    // Build NodeID set for internal use.
-    // Build NodeID to PublicKey map for lookup before creating ttUNL_MODIFY Tx.
-    HashSet<NodeID> unlNodeIDs;
-    HashMap<NodeID, PublicKey> nidToKeyMap;
+    // Build ManifestID set for internal use.
+    // Build ManifestID to PublicKey map to look up the keys of the candidates.
+    HashSet<ManifestID> unlIDs;
+    HashMap<ManifestID, PublicKey> idToKeyMap;
     for (auto const& k : unlKeys)
     {
-        auto nid = calcNodeID(k);
-        nidToKeyMap.emplace(nid, k);
-        unlNodeIDs.emplace(nid);
+        auto id = calcManifestID(k);
+        idToKeyMap.emplace(id, k);
+        unlIDs.emplace(id);
     }
 
     // Build a reliability score table of validators
-    if (std::optional<HashMap<NodeID, std::uint32_t>> scoreTable =
-            buildScoreTable(prevLedger, unlNodeIDs, validations))
+    if (std::optional<HashMap<ManifestID, std::uint32_t>> scoreTable =
+            buildScoreTable(prevLedger, unlIDs, validations))
     {
         // build next negUnl
         auto negUnlKeys = prevLedger->negativeUNL();
@@ -70,14 +73,14 @@ NegativeUNLVote::doVoting(
         if (negUnlToReEnable)
             negUnlKeys.erase(*negUnlToReEnable);
 
-        HashSet<NodeID> negUnlNodeIDs;
+        HashSet<ManifestID> negUnlIDs;
         for (auto const& k : negUnlKeys)
         {
-            auto nid = calcNodeID(k);
-            negUnlNodeIDs.emplace(nid);
-            if (!nidToKeyMap.contains(nid))
+            auto id = calcManifestID(k);
+            negUnlIDs.emplace(id);
+            if (!idToKeyMap.contains(id))
             {
-                nidToKeyMap.emplace(nid, k);
+                idToKeyMap.emplace(id, k);
             }
         }
 
@@ -85,23 +88,39 @@ NegativeUNLVote::doVoting(
         purgeNewValidators(seq);
 
         // Process the table and find all candidates to disable or to re-enable
-        auto const candidates = findAllCandidates(unlNodeIDs, negUnlNodeIDs, *scoreTable);
+        auto const candidates = findAllCandidates(unlIDs, negUnlIDs, *scoreTable);
+
+        // The pick is made on master keys, so look up the key of every candidate.
+        auto const keysOf = [&idToKeyMap](std::vector<ManifestID> const& ids) {
+            std::vector<PublicKey> keys;
+            keys.reserve(ids.size());
+            for (auto const& id : ids)
+            {
+                XRPL_ASSERT(
+                    idToKeyMap.contains(id),
+                    "xrpl::NegativeUNLVote::doVoting : found key of candidate");
+                keys.push_back(idToKeyMap.at(id));
+            }
+            return keys;
+        };
 
         // Pick one to disable and one to re-enable if any, add ttUNL_MODIFY Tx
         if (!candidates.toDisableCandidates.empty())
         {
-            auto const n = choose(prevLedger->header().hash, candidates.toDisableCandidates);
-            XRPL_ASSERT(
-                nidToKeyMap.contains(n), "xrpl::NegativeUNLVote::doVoting : found node to disable");
-            addTx(seq, nidToKeyMap.at(n), NegativeUNLModify::ToDisable, initialSet);
+            addTx(
+                seq,
+                choose(prevLedger->header().hash, keysOf(candidates.toDisableCandidates)),
+                NegativeUNLModify::ToDisable,
+                initialSet);
         }
 
         if (!candidates.toReEnableCandidates.empty())
         {
-            auto const n = choose(prevLedger->header().hash, candidates.toReEnableCandidates);
-            XRPL_ASSERT(
-                nidToKeyMap.contains(n), "xrpl::NegativeUNLVote::doVoting : found node to enable");
-            addTx(seq, nidToKeyMap.at(n), NegativeUNLModify::ToReEnable, initialSet);
+            addTx(
+                seq,
+                choose(prevLedger->header().hash, keysOf(candidates.toReEnableCandidates)),
+                NegativeUNLModify::ToReEnable,
+                initialSet);
         }
     }
 }
@@ -137,27 +156,40 @@ NegativeUNLVote::addTx(
     }
 }
 
-NodeID
-NegativeUNLVote::choose(UInt256 const& randomPadData, std::vector<NodeID> const& candidates)
+UInt160
+NegativeUNLVote::rank(PublicKey const& masterKey)
 {
-    XRPL_ASSERT(!candidates.empty(), "xrpl::NegativeUNLVote::choose : non-empty input");
-    static_assert(NodeID::kBytes <= UInt256::kBytes);
-    NodeID const randomPad = NodeID::fromVoid(randomPadData.data());
-    NodeID txNodeID = candidates[0];
-    for (int j = 1; j < candidates.size(); ++j)
-    {
-        if ((candidates[j] ^ randomPad) < (txNodeID ^ randomPad))
-        {
-            txNodeID = candidates[j];
-        }
-    }
-    return txNodeID;
+    static_assert(UInt160::kBytes == sizeof(RipeshaHasher::ResultType));
+
+    RipeshaHasher h;
+    h(masterKey.data(), masterKey.size());
+    return UInt160::fromRaw(static_cast<RipeshaHasher::ResultType>(h));
 }
 
-std::optional<HashMap<NodeID, std::uint32_t>>
+PublicKey
+NegativeUNLVote::choose(UInt256 const& randomPadData, std::vector<PublicKey> const& candidates)
+{
+    XRPL_ASSERT(!candidates.empty(), "xrpl::NegativeUNLVote::choose : non-empty input");
+    static_assert(UInt160::kBytes <= UInt256::kBytes);
+    UInt160 const randomPad = UInt160::fromVoid(randomPadData.data());
+
+    auto chosen = candidates.begin();
+    UInt160 lowest = rank(*chosen) ^ randomPad;
+    for (auto it = std::next(chosen); it != candidates.end(); ++it)
+    {
+        if (UInt160 const distance = rank(*it) ^ randomPad; distance < lowest)
+        {
+            chosen = it;
+            lowest = distance;
+        }
+    }
+    return *chosen;
+}
+
+std::optional<HashMap<ManifestID, std::uint32_t>>
 NegativeUNLVote::buildScoreTable(
     std::shared_ptr<Ledger const> const& prevLedger,
-    HashSet<NodeID> const& unl,
+    HashSet<ManifestID> const& unl,
     RCLValidations& validations)
 {
     // Find agreed validation messages received for
@@ -186,7 +218,7 @@ NegativeUNLVote::buildScoreTable(
     }
 
     // have enough ledger ancestors, build the score table
-    HashMap<NodeID, std::uint32_t> scoreTable;
+    HashMap<ManifestID, std::uint32_t> scoreTable;
     for (auto const& k : unl)
     {
         scoreTable[k] = 0;
@@ -199,8 +231,8 @@ NegativeUNLVote::buildScoreTable(
         for (auto const& v :
              validations.getTrustedForLedger(ledgerAncestors[numAncestors - 1 - i], seq - 2 - i))
         {
-            if (scoreTable.contains(v->getNodeID()))
-                ++scoreTable[v->getNodeID()];
+            if (scoreTable.contains(v->getManifestID()))
+                ++scoreTable[v->getManifestID()];
         }
     }
 
@@ -234,9 +266,9 @@ NegativeUNLVote::buildScoreTable(
 
 NegativeUNLVote::Candidates
 NegativeUNLVote::findAllCandidates(
-    HashSet<NodeID> const& unl,
-    HashSet<NodeID> const& negUnl,
-    HashMap<NodeID, std::uint32_t> const& scoreTable)
+    HashSet<ManifestID> const& unl,
+    HashSet<ManifestID> const& negUnl,
+    HashMap<ManifestID, std::uint32_t> const& scoreTable)
 {
     // Compute if need to find more validators to disable
     auto const canAdd = [&] -> bool {
@@ -307,7 +339,7 @@ NegativeUNLVote::findAllCandidates(
 }
 
 void
-NegativeUNLVote::newValidators(LedgerIndex seq, HashSet<NodeID> const& nowTrusted)
+NegativeUNLVote::newValidators(LedgerIndex seq, HashSet<ManifestID> const& nowTrusted)
 {
     std::scoped_lock const lock(mutex_);
     for (auto const& n : nowTrusted)

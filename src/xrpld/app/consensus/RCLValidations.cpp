@@ -21,6 +21,7 @@
 #include <xrpl/core/PerfLog.h>
 #include <xrpl/ledger/entries/LedgerHashesEntry.h>
 #include <xrpl/protocol/HashPrefix.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/RippleLedgerHash.h>
 #include <xrpl/protocol/SField.h>
@@ -204,10 +205,10 @@ handleNewValidation(
 
     auto& validations = app.getValidations();
 
-    // A manifest applied since deserialization can change the NodeID
-    auto const nodeID = calcNodeID(*masterKey);
-    val->setNodeID(nodeID);
-    auto const outcome = validations.add(nodeID, val);
+    // A manifest applied since deserialization can change the ManifestID
+    auto const manifestID = calcManifestID(*masterKey);
+    val->setManifestID(manifestID);
+    auto const outcome = validations.add(manifestID, val);
 
     if (outcome == ValStatus::Current)
     {

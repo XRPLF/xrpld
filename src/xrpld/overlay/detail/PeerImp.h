@@ -1116,7 +1116,7 @@ private:
      * When the bytes do not parse, it flags their key as bad. It also charges
      * this peer. Copies found later are then charged without a second parse.
      *
-     * The signer's trust status and node id come from the same trusted key
+     * The signer's trust status and ManifestID come from the same trusted key
      * lookup, so they always agree.
      *
      * @param packet The message received

@@ -6,6 +6,7 @@
 #include <xrpl/basics/strHex.h>
 #include <xrpl/beast/utility/rngfill.h>
 #include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SecretKey.h>
@@ -86,7 +87,7 @@ struct MasterPassphraseCase
     KeyType type;
     std::string_view nodePublic;
     std::string_view nodePrivate;
-    std::string_view nodeID;
+    std::string_view manifestID;
     std::string_view accountID;
     std::string_view accountPublic;
     std::string_view accountSecret;
@@ -98,7 +99,7 @@ constexpr auto kMasterPassphraseCases = std::to_array<MasterPassphraseCase>({
         .type = KeyType::Secp256k1,
         .nodePublic = "n94a1u4jAz288pZLtw6yFWVbi89YamiC6JBXPVUj5zmExe5fTVg9",
         .nodePrivate = "pnen77YEeUd4fFKG7iycBWcwKpTaeFRkW2WFostaATy1DSupwXe",
-        .nodeID = "7E59C17D50F5959C7B158FEC95C8F815BF653DC8",
+        .manifestID = "C47CC6F535F91CDFBC73F9DB2FA7A4E5924D04F5AA89609EE89CD0D97BBAFF21",
         .accountID = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
         .accountPublic = "aBQG8RQAzjs1eTKFEAQXr2gS4utcDiEC9wmi7pfUPTi27VCahwgw",
         .accountSecret = "p9JfM6HHi64m6mvB6v5k7G2b1cXzGmYiCNJf6GHPKvFTWdeRVjh",
@@ -107,7 +108,7 @@ constexpr auto kMasterPassphraseCases = std::to_array<MasterPassphraseCase>({
         .type = KeyType::Ed25519,
         .nodePublic = "nHUeeJCSY2dM71oxM8Cgjouf5ekTuev2mwDpc374aLMxzDLXNmjf",
         .nodePrivate = "paKv46LztLqK3GaKz1rG2nQGN6M4JLyRtxFBYFTw4wAVHtGys36",
-        .nodeID = "AA066C988C712815CC37AF71472B7CBBBD4E2A0A",
+        .manifestID = "478FCE1C9E4208ED21207D710DCB445748445D84B530756788F3909498A5D908",
         .accountID = "rGWrZyQqhTp9Xu7G5Pkayo7bXjH4k4QYpf",
         .accountPublic = "aKGheSBjmCsKJVuLNKRAKpZXT6wpk2FCuEZAXJupXgdAxX5THCqR",
         .accountSecret = "pwDQjwEhbUBmPuEjFpEG75bFhv2obkCB7NxQsfFxM7xGHBMVPu9",
@@ -238,7 +239,7 @@ TEST_P(SeedMasterPassphraseTest, node_keypair_generation_and_signing)
 
     EXPECT_EQ(toBase58(TokenType::NodePublic, publicKey), test.nodePublic);
     EXPECT_EQ(toBase58(TokenType::NodePrivate, secretKey), test.nodePrivate);
-    EXPECT_EQ(to_string(calcNodeID(publicKey)), test.nodeID);
+    EXPECT_EQ(to_string(calcManifestID(publicKey)), test.manifestID);
 
     auto const otherPublicKey =
         derivePublicKey(test.type, generateSecretKey(test.type, generateSeed("otherpassphrase")));

@@ -27,7 +27,7 @@ class RCLCxPeerPos
 {
 public:
     //< The type of the proposed position
-    using Proposal = ConsensusProposal<NodeID, UInt256, UInt256>;
+    using Proposal = ConsensusProposal<ManifestID, UInt256, UInt256>;
 
     /**
      * Constructor
