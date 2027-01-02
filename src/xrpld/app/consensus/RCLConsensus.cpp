@@ -1002,11 +1002,10 @@ RCLConsensus::peerProposal(NetClock::TimePoint const& now, RCLCxPeerPos const& n
 {
     if (adaptor_.isOwnProposal(newProposal))
     {
-        // Could indicate a operator misconfiguration where two nodes are configured
-        // with the same validator manifest configured, so this isn't fatal; it does
-        // not necessarily indicate peer misbehavior. We log this and avoid relaying
-        // the proposal. The byzantine behavior detector in handleNewValidation will
-        // notify other peers.
+        // Could indicate an operator misconfiguration where two nodes are configured
+        // with the same validator token, so this isn't fatal; it does not necessarily
+        // indicate peer misbehavior. We log this and avoid relaying the proposal. The
+        // byzantine behavior detector in handleNewValidation will notify other peers.
         //
         // Another, innocuous explanation is unusual message routing and delays,
         // causing this node to receive its own messages back.
