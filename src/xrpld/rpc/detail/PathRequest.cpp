@@ -50,6 +50,16 @@
 
 namespace xrpl {
 
+namespace {
+
+json::Value
+sendMaxRequiresConvertAllError()
+{
+    return rpc::makeParamError("Cannot specify 'send_max' unless 'destination_amount' is -1.");
+}
+
+}  // namespace
+
 PathRequest::PathRequest(
     Application& app,
     std::shared_ptr<InfoSub> const& subscriber,
@@ -206,11 +216,19 @@ PathRequest::isValid(std::shared_ptr<AssetCache> const& crCache)
     if (!raSrcAccount_ || !raDstAccount_)
         return false;
 
-    if (!convertAll_ && (saSendMax_ || saDstAmount_ <= beast::kZero))
+    if (!convertAll_)
     {
-        // If send max specified, dst amt must be -1.
-        jvStatus_ = rpcError(RpcDstAmtMalformed);
-        return false;
+        if (saSendMax_)
+        {
+            jvStatus_ = sendMaxRequiresConvertAllError();
+            return false;
+        }
+
+        if (saDstAmount_ <= beast::kZero)
+        {
+            jvStatus_ = rpcError(RpcDstAmtMalformed);
+            return false;
+        }
     }
 
     auto const& lrLedger = crCache->getLedger();
@@ -349,10 +367,9 @@ PathRequest::parseJson(json::Value const& jvParams)
 
     if (jvParams.isMember(jss::send_max))
     {
-        // Send_max requires destination amount to be -1.
         if (!convertAll_)
         {
-            jvStatus_ = rpcError(RpcDstAmtMalformed);
+            jvStatus_ = sendMaxRequiresConvertAllError();
             return PFR_PJ_INVALID;
         }
 

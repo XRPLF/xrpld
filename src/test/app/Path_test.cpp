@@ -3,6 +3,7 @@
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
 #include <test/jtx/TestHelpers.h>
+#include <test/jtx/WSClient.h>
 #include <test/jtx/amount.h>
 #include <test/jtx/balance.h>
 #include <test/jtx/domain.h>
@@ -31,6 +32,7 @@
 #include <xrpl/core/JobQueue.h>
 #include <xrpl/json/json_reader.h>
 #include <xrpl/json/json_value.h>
+#include <xrpl/json/to_string.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/ApiVersion.h>
 #include <xrpl/protocol/ErrorCodes.h>
@@ -2243,10 +2245,172 @@ public:
     }
 
     void
+    testSendMaxValidation()
+    {
+        testcase("path_find and ripple_path_find send_max validation");
+        using namespace jtx;
+
+        Env env = pathTestEnv();
+        auto const gw = Account("gateway");
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const usd = gw["USD"];
+
+        env.fund(XRP(10000), alice, bob, gw);
+        env.close();
+        env.trust(usd(1000), alice, bob);
+        env.close();
+        env(pay(gw, alice, usd(100)));
+        env(offer(gw, XRP(100), usd(100)));
+        env.close();
+
+        auto wsc = test::makeWSClient(env.app().config());
+
+        auto const sendRequest = [&](bool const useWsPathFind, json::Value const& baseParams) {
+            if (useWsPathFind)
+            {
+                json::Value req = baseParams;
+                req[jss::subcommand] = "create";
+                return wsc->invoke("path_find", req)[jss::result];
+            }
+            return env.rpc("json", "ripple_path_find", to_string(baseParams))[jss::result];
+        };
+
+        auto const makeBaseParams = [&](json::Value const& dstAmount) {
+            json::Value params = json::ValueType::Object;
+            params[jss::source_account] = alice.human();
+            params[jss::destination_account] = bob.human();
+            params[jss::destination_amount] = dstAmount;
+            return params;
+        };
+
+        auto const expectError = [&](json::Value const& result,
+                                     std::string_view const token,
+                                     ErrorCodeI const code,
+                                     std::string_view const message) {
+            if (!BEAST_EXPECT(result.isObject()))
+                return;
+            BEAST_EXPECT(result[jss::error] == token);
+            BEAST_EXPECT(result[jss::error_code] == code);
+            BEAST_EXPECT(result[jss::error_message] == message);
+        };
+
+        auto const expectSuccess = [&](json::Value const& result,
+                                       json::Value const& expectedDstAmount) {
+            if (!BEAST_EXPECT(result.isObject()))
+                return false;
+            BEAST_EXPECT(!result.isMember(jss::error));
+            BEAST_EXPECT(result[jss::status] == jss::success);
+            BEAST_EXPECT(result[jss::source_account] == alice.human());
+            BEAST_EXPECT(result[jss::destination_account] == bob.human());
+            BEAST_EXPECT(result[jss::destination_amount] == expectedDstAmount);
+            if (!BEAST_EXPECT(
+                    result.isMember(jss::alternatives) && result[jss::alternatives].isArray()))
+                return false;
+            for (auto const& alt : result[jss::alternatives])
+            {
+                BEAST_EXPECT(alt.isObject());
+                BEAST_EXPECT(alt.isMember(jss::source_amount));
+                BEAST_EXPECT(
+                    alt.isMember(jss::paths_computed) && alt[jss::paths_computed].isArray());
+            }
+            return true;
+        };
+
+        json::Value const positiveIou = usd(1).value().getJson(JsonOptions::Values::None);
+        json::Value const convertAllIou = usd(-1).value().getJson(JsonOptions::Values::None);
+        json::Value const halfUsd = usd(0.5).value().getJson(JsonOptions::Values::None);
+        json::Value const positiveXrp = "1000000";
+        json::Value const convertAllXrp = "-1";
+        json::Value const validSendMax = "500000";
+
+        static constexpr std::string_view kSendMaxErrorMsg =
+            "Cannot specify 'send_max' unless 'destination_amount' is -1.";
+
+        for (bool const useWsPathFind : {true, false})
+        {
+            // Baseline: positive IOU destination_amount without send_max succeeds.
+            {
+                auto const result = sendRequest(useWsPathFind, makeBaseParams(positiveIou));
+                if (expectSuccess(result, positiveIou))
+                    BEAST_EXPECT(result[jss::alternatives].size() > 0);
+            }
+
+            // Positive IOU destination_amount with send_max returns invalidParams.
+            {
+                auto params = makeBaseParams(positiveIou);
+                params[jss::send_max] = validSendMax;
+                auto const result = sendRequest(useWsPathFind, params);
+                expectError(result, "invalidParams", RpcInvalidParams, kSendMaxErrorMsg);
+            }
+
+            // Positive XRP destination_amount with send_max returns invalidParams.
+            {
+                auto params = makeBaseParams(positiveXrp);
+                params[jss::send_max] = validSendMax;
+                auto const result = sendRequest(useWsPathFind, params);
+                expectError(result, "invalidParams", RpcInvalidParams, kSendMaxErrorMsg);
+            }
+
+            // Convert-all (-1) IOU destination_amount with send_max succeeds.
+            {
+                auto params = makeBaseParams(convertAllIou);
+                params[jss::send_max] = validSendMax;
+                auto const result = sendRequest(useWsPathFind, params);
+                if (expectSuccess(result, convertAllIou))
+                {
+                    auto const& alts = result[jss::alternatives];
+                    if (BEAST_EXPECT(alts.size() == 1))
+                    {
+                        BEAST_EXPECT(alts[0u][jss::source_amount] == validSendMax);
+                        BEAST_EXPECT(alts[0u][jss::destination_amount] == halfUsd);
+                    }
+                }
+            }
+
+            // Convert-all (-1) XRP destination_amount with send_max succeeds.
+            {
+                auto params = makeBaseParams(convertAllXrp);
+                params[jss::send_max] = validSendMax;
+                auto const result = sendRequest(useWsPathFind, params);
+                if (expectSuccess(result, convertAllXrp))
+                    BEAST_EXPECT(result[jss::alternatives].size() == 0);
+            }
+
+            // Malformed destination_amount still returns dstAmtMalformed even if send_max is set.
+            for (json::Value const& badDst :
+                 {json::Value("0"), json::Value("-2"), json::Value("abc")})
+            {
+                auto params = makeBaseParams(badDst);
+                params[jss::send_max] = validSendMax;
+                auto const result = sendRequest(useWsPathFind, params);
+                expectError(
+                    result,
+                    "dstAmtMalformed",
+                    RpcDstAmtMalformed,
+                    "Destination amount/currency/issuer is malformed.");
+            }
+
+            // Malformed send_max with convert-all destination_amount still returns
+            // sendMaxMalformed.
+            for (json::Value const& badSendMax :
+                 {json::Value("0"), json::Value("-2"), json::Value("abc")})
+            {
+                auto params = makeBaseParams(convertAllIou);
+                params[jss::send_max] = badSendMax;
+                auto const result = sendRequest(useWsPathFind, params);
+                expectError(
+                    result, "sendMaxMalformed", RpcSendmaxMalformed, "SendMax amount malformed.");
+            }
+        }
+    }
+
+    void
     run() override
     {
         sourceCurrenciesLimit();
         sourceCurrencyIssuerSelection();
+        testSendMaxValidation();
         noDirectPathNoIntermediaryNoAlternatives();
         directPathNoIntermediary();
         paymentAutoPathFind();
