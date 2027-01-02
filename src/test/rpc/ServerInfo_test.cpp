@@ -214,16 +214,15 @@ admin = 127.0.0.1
                 BEAST_EXPECT(!result[field].isMember(jss::counters));
             }
 
-            auto const checkBoolean = [&](bool counters) {
+            for (bool const counters : {false, true})
+            {
                 json::Value params(json::ValueType::Object);
                 params[jss::counters] = counters;
                 auto const result = env.rpc("json", method, to_string(params))[jss::result];
                 BEAST_EXPECT(result[jss::status] == "success");
                 BEAST_EXPECT(result[field].isObject());
                 BEAST_EXPECT(result[field].isMember(jss::counters) == counters);
-            };
-            checkBoolean(false);
-            checkBoolean(true);
+            }
 
             for (auto const& value : invalidValues)
             {

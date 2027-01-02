@@ -1,8 +1,8 @@
 #include <xrpld/rpc/Context.h>
 #include <xrpld/rpc/Role.h>
+#include <xrpld/rpc/detail/RPCHelpers.h>
 
 #include <xrpl/json/json_value.h>
-#include <xrpl/protocol/ErrorCodes.h>
 #include <xrpl/protocol/jss.h>
 #include <xrpl/server/NetworkOPs.h>
 
@@ -11,17 +11,13 @@ namespace xrpl {
 json::Value
 doServerState(rpc::JsonContext& context)
 {
-    bool counters = false;
-    if (context.params.isMember(jss::counters))
-    {
-        if (!context.params[jss::counters].isBool())
-            return rpc::expectedFieldError(jss::counters, "boolean");
-        counters = context.params[jss::counters].asBool();
-    }
+    auto const counters = rpc::readOptionalBoolField(context.params, jss::counters);
+    if (!counters)
+        return counters.error();
 
     json::Value ret(json::ValueType::Object);
 
-    ret[jss::state] = context.netOps.getServerInfo(false, context.role == Role::ADMIN, counters);
+    ret[jss::state] = context.netOps.getServerInfo(false, context.role == Role::ADMIN, *counters);
 
     return ret;
 }

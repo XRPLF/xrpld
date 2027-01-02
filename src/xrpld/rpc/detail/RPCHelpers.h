@@ -27,6 +27,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -207,6 +208,17 @@ clampLimit(unsigned int limit, tuning::LimitRange const& range, Role const& role
  */
 std::optional<json::Value>
 readLimitField(unsigned int& limit, tuning::LimitRange const& range, JsonContext const& context);
+
+/**
+ * @brief Reads an optional boolean field from RPC parameters.
+ *
+ * @param params The JSON object containing RPC parameters.
+ * @param field The name of the boolean field to read.
+ * @return The boolean value (or false when the field is absent), or an
+ *         expectedFieldError JSON response if the field is not a boolean.
+ */
+[[nodiscard]] std::expected<bool, json::Value>
+readOptionalBoolField(json::Value const& params, json::StaticString field);
 
 /**
  * @brief Extracts a Seed from RPC parameters.

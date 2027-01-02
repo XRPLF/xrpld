@@ -42,6 +42,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <format>
 #include <functional>
 #include <optional>
@@ -264,6 +265,18 @@ readLimitField(unsigned int& limit, tuning::LimitRange const& range, JsonContext
 
     limit = clampLimit(limit, range, context.role);
     return std::nullopt;
+}
+
+std::expected<bool, json::Value>
+readOptionalBoolField(json::Value const& params, json::StaticString field)
+{
+    if (!params.isMember(field))
+        return false;
+
+    if (!params[field].isBool())
+        return std::unexpected(rpc::expectedFieldError(field, "boolean"));
+
+    return params[field].asBool();
 }
 
 std::optional<Seed>
