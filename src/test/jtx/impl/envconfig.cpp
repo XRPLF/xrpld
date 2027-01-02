@@ -4,14 +4,29 @@
 
 #include <xrpld/core/Config.h>
 
+#include <xrpl/basics/base64.h>
+#include <xrpl/basics/contract.h>
+#include <xrpl/basics/strHex.h>
 #include <xrpl/config/Constants.h>
+#include <xrpl/json/json_value.h>
+#include <xrpl/json/to_string.h>
+#include <xrpl/protocol/HashPrefix.h>
+#include <xrpl/protocol/KeyType.h>
+#include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STInteger.h>  // IWYU pragma: keep
+#include <xrpl/protocol/STObject.h>
+#include <xrpl/protocol/SecretKey.h>
+#include <xrpl/protocol/Seed.h>
+#include <xrpl/protocol/Serializer.h>
+#include <xrpl/protocol/Sign.h>
 
 #include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
-#include <vector>
+#include <utility>
 
 namespace xrpl::test {
 
@@ -119,12 +134,52 @@ singleThreadIo(std::unique_ptr<Config> cfg)
 
 constexpr auto kDefaultSeed = "shUwVw52ofnCUX5m7kPTKzJdr4HEH";
 
+ValidatorCredentials
+validatorCredentials(std::string const& seed)
+{
+    auto const parsed = parseBase58<Seed>(seed.empty() ? kDefaultSeed : seed);
+    if (!parsed)
+        Throw<std::runtime_error>("Invalid seed for a test validator");
+
+    auto const masterSecret = generateSecretKey(KeyType::Secp256k1, *parsed);
+    auto const masterPublic = derivePublicKey(KeyType::Secp256k1, masterSecret);
+
+    // A manifest cannot name the master key as the signing key, so the signing
+    // key comes from a second seed that is derived from the first one.
+    auto const signingSecret = generateSecretKey(
+        KeyType::Secp256k1, generateSeed("test validator signing key " + toBase58(*parsed)));
+    auto const signingPublic = derivePublicKey(KeyType::Secp256k1, signingSecret);
+
+    STObject st(sfGeneric);
+    st[sfSequence] = 1;
+    st[sfPublicKey] = masterPublic;
+    st[sfSigningPubKey] = signingPublic;
+    sign(st, HashPrefix::Manifest, KeyType::Secp256k1, signingSecret);
+    sign(st, HashPrefix::Manifest, KeyType::Secp256k1, masterSecret, sfMasterSignature);
+
+    Serializer s;
+    st.add(s);
+    auto manifest = base64Encode(std::string(static_cast<char const*>(s.data()), s.size()));
+
+    json::Value token{json::ValueType::Object};
+    token["manifest"] = manifest;
+    token["validation_secret_key"] = strHex(signingSecret);
+
+    return ValidatorCredentials{
+        .masterPublic = masterPublic,
+        .masterSecret = masterSecret,
+        .signingPublic = signingPublic,
+        .signingSecret = signingSecret,
+        .manifest = std::move(manifest),
+        .token = base64Encode(to_string(token)),
+    };
+}
+
 std::unique_ptr<Config>
 validator(std::unique_ptr<Config> cfg, std::string const& seed)
 {
-    // If the config has valid validation keys then we run as a validator.
-    cfg->section(Sections::kValidationSeed)
-        .append(std::vector<std::string>{seed.empty() ? kDefaultSeed : seed});
+    // If the config has a valid validator token then we run as a validator.
+    cfg->section(Sections::kValidatorToken).append(validatorCredentials(seed).token);
     return cfg;
 }
 
@@ -219,7 +274,7 @@ makeConfig(
         }
 
         // In order for the vote to occur, we must run as a validator
-        p->section(Sections::kValidationSeed).legacy("shUwVw52ofnCUX5m7kPTKzJdr4HEH");
+        p->section(Sections::kValidatorToken).append(validatorCredentials().token);
     }
     return p;
 }

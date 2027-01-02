@@ -78,23 +78,24 @@ class RCLValidations_test : public beast::unit_test::Suite
 
         // A validator whose own key is not in [validators] still trusts its
         // own key, so its validations stay trusted in handleNewValidation.
-        auto const seed = randomSeed();
-        auto cfg = validator(envconfig(), toBase58(seed));
+        auto const seed = toBase58(randomSeed());
+        auto const credentials = validatorCredentials(seed);
+        auto cfg = validator(envconfig(), seed);
         cfg->section(Sections::kValidators)
             .append(toBase58(TokenType::NodePublic, randomKeyPair(KeyType::Secp256k1).first));
         Env env{*this, std::move(cfg)};
         env.close();
 
-        auto const sk = generateSecretKey(KeyType::Secp256k1, seed);
-        auto const pk = derivePublicKey(KeyType::Secp256k1, sk);
+        auto const& sk = credentials.signingSecret;
+        auto const& pk = credentials.signingPublic;
         BEAST_EXPECT(env.app().getValidationPublicKey() == pk);
-        BEAST_EXPECT(env.app().getValidators().getTrustedKey(pk) == pk);
+        BEAST_EXPECT(env.app().getValidators().getTrustedKey(pk) == credentials.masterPublic);
 
         auto const validation = std::make_shared<STValidation>(
             env.app().getTimeKeeper().closeTime(),
             pk,
             sk,
-            calcManifestID(pk),
+            calcManifestID(credentials.masterPublic),
             [&](STValidation& stValidation) {
                 stValidation.setFieldU32(sfLedgerSequence, env.closed()->seq());
                 stValidation.setFieldH256(sfLedgerHash, env.closed()->header().hash);

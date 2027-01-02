@@ -1342,8 +1342,8 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
 
         // It is possible to have a valid ValidatorKeys object without
         // setting the signingKey or masterKey. This occurs if the
-        // configuration file does not have either
-        // Sections::kValidatorToken or Sections::kValidationSeed section.
+        // configuration file does not have a Sections::kValidatorToken
+        // section.
 
         // masterKey for the configuration-file specified validator keys
         std::optional<PublicKey> localSigningKey;

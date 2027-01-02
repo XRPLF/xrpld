@@ -37,12 +37,9 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Fees.h>
 #include <xrpl/protocol/Indexes.h>
-#include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STValidation.h>
-#include <xrpl/protocol/SecretKey.h>
-#include <xrpl/protocol/Seed.h>
 #include <xrpl/protocol/SeqProxy.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/UintTypes.h>
@@ -441,18 +438,11 @@ public:
             return cfg;
         };
         Env env{*this, singleThreadIo(voteDifferentLimits(envconfig(validator, ""))), features};
-        auto& cfg = env.app().config();
-        if (!BEAST_EXPECT(cfg.section(Sections::kValidationSeed).empty()))
-            return;
-        auto const parsedseed =
-            parseBase58<Seed>(cfg.section(Sections::kValidationSeed).values()[0]);
-        if (BEAST_EXPECT(parsedseed); not parsedseed.has_value())
+        auto const signingKey = env.app().getValidationPublicKey();
+        if (BEAST_EXPECT(signingKey); not signingKey.has_value())
             return;
 
-        std::string const valPublicKey = toBase58(
-            TokenType::NodePublic,
-            derivePublicKey(
-                KeyType::Secp256k1, generateSecretKey(KeyType::Secp256k1, *parsedseed)));
+        std::string const valPublicKey = toBase58(TokenType::NodePublic, *signingKey);
 
         auto wsc = makeWSClient(env.app().config());
         json::Value stream;

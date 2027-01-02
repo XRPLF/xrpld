@@ -708,10 +708,11 @@ Config::loadFromString(std::string const& fileContents)
         }
     }
 
-    if (exists(Sections::kValidationSeed) && exists(Sections::kValidatorToken))
+    if (exists(Sections::kValidationSeed))
     {
         Throw<std::runtime_error>(std::format(
-            "Cannot have both [{}] and [{}] config sections",
+            "The [{}] config section is no longer supported. Use validator-keys-tool to create a "
+            "[{}]",
             Sections::kValidationSeed,
             Sections::kValidatorToken));
     }
@@ -765,7 +766,7 @@ Config::loadFromString(std::string const& fileContents)
 
     // By default, validators don't have pathfinding enabled, unless it is
     // explicitly requested by the server's admin.
-    if (exists(Sections::kValidationSeed) || exists(Sections::kValidatorToken))
+    if (exists(Sections::kValidatorToken))
         pathSearchMax = 0;
 
     if (getSingleSection(secConfig, Sections::kPathSearchOld, strTemp, j_))

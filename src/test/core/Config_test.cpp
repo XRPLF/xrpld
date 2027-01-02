@@ -584,22 +584,31 @@ port_wss_admin
             "Y1VEphMncwaTIxZXEzTVl5d0xWSlpuRk9yN0Mwa3cyQWlUelNDakl6ZGl0UTg9In0"
             "=";
 
-        {
-            Config c;
-            static constexpr char const* kConfigTemplate = R"xrpldConfig(
+        auto const expectedError =
+            "The [validation_seed] config section is no longer supported. Use "
+            "validator-keys-tool to create a [validator_token]";
+
+        // A [validation_seed] section is rejected, with or without a token.
+        for (auto const* configTemplate : {
+                 R"xrpldConfig(
 [validation_seed]
-{}
+{0}
+)xrpldConfig",
+                 R"xrpldConfig(
+[validation_seed]
+{0}
 
 [validator_token]
-{}
-)xrpldConfig";
+{1}
+)xrpldConfig",
+             })
+        {
+            Config c;
             std::string error;
-            auto const expectedError =
-                "Cannot have both [validation_seed] "
-                "and [validator_token] config sections";
             try
             {
-                c.loadFromString(std::format(kConfigTemplate, validationSeed, token));
+                c.loadFromString(
+                    std::vformat(configTemplate, std::make_format_args(validationSeed, token)));
             }
             catch (std::runtime_error const& e)
             {

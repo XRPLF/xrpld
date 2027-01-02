@@ -2,6 +2,9 @@
 
 #include <xrpld/core/Config.h>
 
+#include <xrpl/protocol/PublicKey.h>
+#include <xrpl/protocol/SecretKey.h>
+
 #include <atomic>
 #include <cstdint>
 #include <map>
@@ -97,10 +100,46 @@ std::unique_ptr<Config> secureGatewayLocalnet(std::unique_ptr<Config>);
 std::unique_ptr<Config> singleThreadIo(std::unique_ptr<Config>);
 
 /**
+ * @brief the keys, manifest and token of a test validator
+ */
+struct ValidatorCredentials
+{
+    PublicKey masterPublic;
+    SecretKey masterSecret;
+    PublicKey signingPublic;
+    SecretKey signingSecret;
+    /**
+     * The base64 encoding of the manifest that names the signing key.
+     */
+    std::string manifest;
+    /**
+     * The value of the [validator_token] config section.
+     */
+    std::string token;
+};
+
+/**
+ * @brief derive the credentials of a test validator from a seed
+ *
+ * The same seed always gives the same credentials. The master key is the
+ * secp256k1 key of the seed.
+ *
+ * @param seed base58 seed string. A fixed default value will be used if this
+ *             string is empty
+ *
+ * @return the credentials
+ * @throws std::runtime_error if the seed is not a valid base58 seed
+ */
+ValidatorCredentials
+validatorCredentials(std::string const& seed = {});
+
+/**
  * @brief adjust configuration with params needed to be a validator
  *
  * this is intended for use with envconfig, as in
  * envconfig(validator, myseed)
+ *
+ * The validator is configured with the token of validatorCredentials(seed).
  *
  * @param cfg config instance to be modified
  * @param seed seed string for use in secret key generation. A fixed default
