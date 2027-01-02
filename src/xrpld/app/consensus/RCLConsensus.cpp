@@ -1077,7 +1077,7 @@ RCLConsensus::Adaptor::getValidLedgerIndex() const
     return ledgerMaster_.getValidLedgerIndex();
 }
 
-std::pair<std::size_t, HashSet<RCLConsensus::Adaptor::NodeIDT>>
+std::pair<std::size_t, HashSet<RCLConsensus::Adaptor::ParticipantIDT>>
 RCLConsensus::Adaptor::getQuorumKeys() const
 {
     return app_.getValidators().getQuorumKeys();
@@ -1086,7 +1086,7 @@ RCLConsensus::Adaptor::getQuorumKeys() const
 std::size_t
 RCLConsensus::Adaptor::getLaggards(
     LedgerT::Seq const seq,
-    HashSet<RCLConsensus::Adaptor::NodeIDT>& trustedNodes) const
+    HashSet<RCLConsensus::Adaptor::ParticipantIDT>& trustedNodes) const
 {
     return app_.getValidations().laggards(seq, trustedNodes);
 }

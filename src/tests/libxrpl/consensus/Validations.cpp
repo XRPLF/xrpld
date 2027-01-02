@@ -58,13 +58,13 @@ toNetClock(ClockType const& c)
 class Node
 {
     ClockType const& c_;
-    PeerID nodeID_;
+    PeerID participantID_;
     bool trusted_ = true;
     std::size_t signIdx_{1};
     std::optional<std::uint32_t> loadFee_;
 
 public:
-    Node(PeerID nodeID, ClockType const& c) : c_(c), nodeID_(nodeID)
+    Node(PeerID participantID, ClockType const& c) : c_(c), participantID_(participantID)
     {
     }
 
@@ -87,9 +87,9 @@ public:
     }
 
     [[nodiscard]] PeerID
-    nodeID() const
+    participantID() const
     {
-        return nodeID_;
+        return participantID_;
     }
 
     void
@@ -101,13 +101,13 @@ public:
     [[nodiscard]] PeerKey
     currKey() const
     {
-        return std::make_pair(nodeID_, signIdx_);
+        return std::make_pair(participantID_, signIdx_);
     }
 
     [[nodiscard]] PeerKey
     masterKey() const
     {
-        return std::make_pair(nodeID_, 0);
+        return std::make_pair(participantID_, 0);
     }
     [[nodiscard]] NetClock::TimePoint
     now() const
@@ -126,7 +126,14 @@ public:
         bool full) const
     {
         Validation v{
-            id, seq, now() + signOffset, now() + seenOffset, currKey(), nodeID_, full, loadFee_};
+            id,
+            seq,
+            now() + signOffset,
+            now() + seenOffset,
+            currKey(),
+            participantID_,
+            full,
+            loadFee_};
         if (trusted_)
             v.setTrusted();
         return v;
@@ -214,7 +221,7 @@ public:
     [[nodiscard]] ValStatus
     add(Validation const& v)
     {
-        return tv_.add(v.nodeID(), v);
+        return tv_.add(v.participantID(), v);
     }
 
     [[nodiscard]] TestValidations&
@@ -397,7 +404,7 @@ TEST(ValidationsTest, on_stale)
 
     std::vector<Trigger> const triggers = {
         [&](TestValidations& vals) { vals.currentTrusted(); },
-        [&](TestValidations& vals) { vals.getCurrentNodeIDs(); },
+        [&](TestValidations& vals) { vals.getCurrentParticipantIDs(); },
         [&](TestValidations& vals) { vals.getPreferred(kGenesisLedger); },
         [&](TestValidations& vals) { vals.getNodesAfter(ledgerA, ledgerA.id()); },
     };
@@ -526,8 +533,8 @@ TEST(ValidationsTest, get_current_public_keys)
         EXPECT_TRUE(ValStatus::Current == harness.add(node.validate(ledgerA)));
 
     {
-        HashSet<PeerID> const expectedKeys = {a.nodeID(), b.nodeID()};
-        EXPECT_TRUE(harness.vals().getCurrentNodeIDs() == expectedKeys);
+        HashSet<PeerID> const expectedKeys = {a.participantID(), b.participantID()};
+        EXPECT_TRUE(harness.vals().getCurrentParticipantIDs() == expectedKeys);
     }
 
     harness.clock().advance(3s);
@@ -540,13 +547,13 @@ TEST(ValidationsTest, get_current_public_keys)
         EXPECT_TRUE(ValStatus::Current == harness.add(node.partial(ledgerAC)));
 
     {
-        HashSet<PeerID> const expectedKeys = {a.nodeID(), b.nodeID()};
-        EXPECT_TRUE(harness.vals().getCurrentNodeIDs() == expectedKeys);
+        HashSet<PeerID> const expectedKeys = {a.participantID(), b.participantID()};
+        EXPECT_TRUE(harness.vals().getCurrentParticipantIDs() == expectedKeys);
     }
 
     // Pass enough time for them to go stale
     harness.clock().advance(harness.parms().validationCurrentLocal);
-    EXPECT_TRUE(harness.vals().getCurrentNodeIDs().empty());
+    EXPECT_TRUE(harness.vals().getCurrentParticipantIDs().empty());
 }
 
 TEST(ValidationsTest, laggards_after_key_rotation)
@@ -570,11 +577,15 @@ TEST(ValidationsTest, laggards_after_key_rotation)
     EXPECT_TRUE(ValStatus::Current == harness.add(current.validate(ledgerAB)));
     EXPECT_TRUE(ValStatus::Current == harness.add(untrusted.validate(ledgerA)));
 
-    HashSet<PeerID> trusted = {rotated.nodeID(), current.nodeID(), silent.nodeID()};
+    HashSet<PeerID> trusted = {
+        rotated.participantID(),
+        current.participantID(),
+        silent.participantID(),
+    };
     EXPECT_TRUE(harness.vals().laggards(ledgerAB.seq(), trusted) == 1);
 
     // Nodes heard from leave the set; the silent node stays as offline
-    EXPECT_TRUE(trusted == HashSet<PeerID>{silent.nodeID()});
+    EXPECT_TRUE(trusted == HashSet<PeerID>{silent.participantID()});
 }
 
 TEST(ValidationsTest, trusted_by_ledger_functions)
@@ -753,7 +764,7 @@ TEST(ValidationsTest, flush)
     {
         auto const val = node.validate(ledgerA);
         EXPECT_TRUE(ValStatus::Current == harness.add(val));
-        expected.emplace(node.nodeID(), val);
+        expected.emplace(node.participantID(), val);
     }
 
     // Send in a new validation for a, saving the new one into the expected
@@ -761,7 +772,7 @@ TEST(ValidationsTest, flush)
     harness.clock().advance(1s);
     auto const newVal = trustedNode1.validate(ledgerAB);
     EXPECT_TRUE(ValStatus::Current == harness.add(newVal));
-    expected.find(trustedNode1.nodeID())->second = newVal;
+    expected.find(trustedNode1.participantID())->second = newVal;
 }
 
 TEST(ValidationsTest, get_preferred_ledger)
@@ -988,7 +999,7 @@ TEST(ValidationsTest, trust_changed)
         Ledger::Seq const testSeq =
             trustedVals.empty() ? kGenesisLedger.seq() : trustedVals[0].seq();
         EXPECT_TRUE(vals.currentTrusted() == trustedVals);
-        EXPECT_TRUE(vals.getCurrentNodeIDs() == listed);
+        EXPECT_TRUE(vals.getCurrentParticipantIDs() == listed);
         EXPECT_TRUE(vals.getNodesAfter(kGenesisLedger, kGenesisLedger.id()) == trustedVals.size());
         if (trustedVals.empty())
         {
@@ -1011,12 +1022,12 @@ TEST(ValidationsTest, trust_changed)
         Validation const v = a.validate(ledgerAB);
         EXPECT_TRUE(ValStatus::Current == harness.add(v));
 
-        HashSet<PeerID> const listed({a.nodeID()});
+        HashSet<PeerID> const listed({a.participantID()});
         std::vector<Validation> trustedVals({v});
         checker(harness.vals(), listed, trustedVals);
 
         trustedVals.clear();
-        harness.vals().trustChanged({}, {a.nodeID()});
+        harness.vals().trustChanged({}, {a.participantID()});
         checker(harness.vals(), listed, trustedVals);
     }
 
@@ -1030,12 +1041,12 @@ TEST(ValidationsTest, trust_changed)
         Validation const v = a.validate(ledgerAB);
         EXPECT_TRUE(ValStatus::Current == harness.add(v));
 
-        HashSet<PeerID> const listed({a.nodeID()});
+        HashSet<PeerID> const listed({a.participantID()});
         std::vector<Validation> trustedVals;
         checker(harness.vals(), listed, trustedVals);
 
         trustedVals.push_back(v);
-        harness.vals().trustChanged({a.nodeID()}, {});
+        harness.vals().trustChanged({a.participantID()}, {});
         checker(harness.vals(), listed, trustedVals);
     }
 
@@ -1047,7 +1058,7 @@ TEST(ValidationsTest, trust_changed)
         Validation const v = a.validate(Ledger::ID{2}, Ledger::Seq{2}, 0s, 0s, true);
         EXPECT_TRUE(ValStatus::Current == harness.add(v));
 
-        HashSet<PeerID> const listed({a.nodeID()});
+        HashSet<PeerID> const listed({a.participantID()});
         std::vector<Validation> trustedVals({v});
         auto& vals = harness.vals();
         EXPECT_TRUE(vals.currentTrusted() == trustedVals);
@@ -1057,7 +1068,7 @@ TEST(ValidationsTest, trust_changed)
         EXPECT_TRUE(vals.getNodesAfter(kGenesisLedger, kGenesisLedger.id()) == 0);
 
         trustedVals.clear();
-        harness.vals().trustChanged({}, {a.nodeID()});
+        harness.vals().trustChanged({}, {a.participantID()});
         // make acquiring ledger available
         h["ab"];
         EXPECT_TRUE(vals.currentTrusted() == trustedVals);

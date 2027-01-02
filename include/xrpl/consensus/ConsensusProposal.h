@@ -32,17 +32,15 @@ namespace xrpl {
  *
  * Refer to @ref Consensus for requirements of the template arguments.
  *
- * @tparam NodeId Type used to uniquely identify nodes/peers
+ * @tparam ParticipantID Type used to uniquely identify nodes/peers
  * @tparam LedgerId Type used to uniquely identify ledgers
  * @tparam Position Type used to represent the position taken on transactions
  *                  under consideration during this round of consensus
  */
-template <class NodeId, class LedgerId, class Position>
+template <class ParticipantID, class LedgerId, class Position>
 class ConsensusProposal
 {
 public:
-    using NodeID = NodeId;
-
     //< Sequence value when a peer initially joins consensus
     static std::uint32_t const kSeqJoin = 0;
 
@@ -57,7 +55,7 @@ public:
      * @param position The position taken on transactions in this round.
      * @param closeTime Position of when this ledger closed.
      * @param now Time when the proposal was taken.
-     * @param nodeID ID of node/peer taking this position.
+     * @param participantID ID of node/peer taking this position.
      */
     ConsensusProposal(
         LedgerId const& prevLedger,
@@ -65,23 +63,23 @@ public:
         Position const& position,
         NetClock::TimePoint closeTime,
         NetClock::TimePoint now,
-        NodeId const& nodeID)
+        ParticipantID const& participantID)
         : previousLedger_(prevLedger)
         , position_(position)
         , closeTime_(closeTime)
         , time_(now)
         , proposeSeq_(seq)
-        , nodeID_(nodeID)
+        , participantID_(participantID)
     {
     }
 
     /**
      * Identifying which peer took this position.
      */
-    NodeId const&
-    nodeID() const
+    ParticipantID const&
+    participantID() const
     {
-        return nodeID_;
+        return participantID_;
     }
 
     /**
@@ -206,7 +204,7 @@ public:
         ss << "proposal: previous_ledger: " << previousLedger_ << " proposal_seq: " << proposeSeq_
            << " position: " << position_ << " close_time: " << to_string(closeTime_)
            << " now: " << to_string(time_) << " is_bow_out:" << isBowOut()
-           << " node_id: " << nodeID_;
+           << " node_id: " << participantID_;
         return ss.str();
     }
 
@@ -278,7 +276,7 @@ private:
     /**
      * The identifier of the node taking this position
      */
-    NodeId nodeID_;
+    ParticipantID participantID_;
 
     /**
      * The signing hash for this proposal
@@ -286,13 +284,13 @@ private:
     mutable std::optional<UInt256> signingHash_;
 };
 
-template <class NodeId, class LedgerId, class Position>
+template <class ParticipantID, class LedgerId, class Position>
 bool
 operator==(
-    ConsensusProposal<NodeId, LedgerId, Position> const& a,
-    ConsensusProposal<NodeId, LedgerId, Position> const& b)
+    ConsensusProposal<ParticipantID, LedgerId, Position> const& a,
+    ConsensusProposal<ParticipantID, LedgerId, Position> const& b)
 {
-    return a.nodeID() == b.nodeID() && a.proposeSeq() == b.proposeSeq() &&
+    return a.participantID() == b.participantID() && a.proposeSeq() == b.proposeSeq() &&
         a.prevLedger() == b.prevLedger() && a.position() == b.position() &&
         a.closeTime() == b.closeTime() && a.seenTime() == b.seenTime();
 }

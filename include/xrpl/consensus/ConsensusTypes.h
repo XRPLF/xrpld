@@ -289,11 +289,11 @@ struct ConsensusResult
 {
     using LedgerT = Traits::LedgerT;
     using TxSetT = Traits::TxSetT;
-    using NodeIDT = Traits::NodeIDT;
+    using ParticipantIDT = Traits::ParticipantIDT;
 
     using TxT = TxSetT::Tx;
-    using ProposalT = ConsensusProposal<NodeIDT, typename LedgerT::ID, typename TxSetT::ID>;
-    using DisputeT = DisputedTx<TxT, NodeIDT>;
+    using ProposalT = ConsensusProposal<ParticipantIDT, typename LedgerT::ID, typename TxSetT::ID>;
+    using DisputeT = DisputedTx<TxT, ParticipantIDT>;
 
     ConsensusResult(TxSetT&& s, ProposalT&& p) : txns{std::move(s)}, position{std::move(p)}
     {

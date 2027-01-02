@@ -36,7 +36,7 @@ class Validation
     NetClock::TimePoint signTime_;
     NetClock::TimePoint seenTime_;
     PeerKey key_;
-    PeerID nodeID_{0};
+    PeerID participantID_{0};
     bool trusted_ = false;
     bool full_ = false;
     std::optional<std::uint32_t> loadFee_;
@@ -44,7 +44,7 @@ class Validation
 
 public:
     using NodeKey = PeerKey;
-    using NodeID = PeerID;
+    using ParticipantID = PeerID;
 
     Validation(
         Ledger::ID id,
@@ -52,7 +52,7 @@ public:
         NetClock::TimePoint sign,
         NetClock::TimePoint seen,
         PeerKey key,
-        PeerID nodeID,
+        PeerID participantID,
         bool full,
         std::optional<std::uint32_t> loadFee = std::nullopt,
         std::uint64_t cookie = 0)
@@ -61,7 +61,7 @@ public:
         , signTime_{sign}
         , seenTime_{seen}
         , key_{std::move(key)}
-        , nodeID_{nodeID}
+        , participantID_{participantID}
         , full_{full}
         , loadFee_{loadFee}
         , cookie_{cookie}
@@ -99,9 +99,9 @@ public:
     }
 
     [[nodiscard]] PeerID const&
-    nodeID() const
+    participantID() const
     {
-        return nodeID_;
+        return participantID_;
     }
 
     [[nodiscard]] bool
@@ -141,7 +141,8 @@ public:
     asTie() const
     {
         // trusted is a status set by the receiver, so it is not part of the tie
-        return std::tie(ledgerID_, seq_, signTime_, seenTime_, key_, nodeID_, loadFee_, full_);
+        return std::tie(
+            ledgerID_, seq_, signTime_, seenTime_, key_, participantID_, loadFee_, full_);
     }
     bool
     operator==(Validation const& o) const

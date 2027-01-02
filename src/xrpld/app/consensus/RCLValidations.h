@@ -38,7 +38,7 @@ class RCLValidation
 
 public:
     using NodeKey = xrpl::PublicKey;
-    using NodeID = xrpl::NodeID;
+    using ParticipantID = xrpl::NodeID;
 
     /**
      * Constructor
@@ -98,7 +98,7 @@ public:
      * NodeID of validator that published the validation
      */
     [[nodiscard]] NodeID
-    nodeID() const
+    participantID() const
     {
         return val_->getNodeID();
     }

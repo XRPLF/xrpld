@@ -492,12 +492,12 @@ generic `ConsensusProposal`.
 ```{.cpp}
 // Represents our proposed position or a peer's proposed position
 // and is provided with the generic code
-template <class NodeID_t, class LedgerID_t, class Position_t> class ConsensusProposal;
+template <class ParticipantID_t, class LedgerID_t, class Position_t> class ConsensusProposal;
 
 struct PeerPosition
 {
   ConsensusProposal<
-      NodeID_t,
+      ParticipantID_t,
       typename Ledger::ID,
       typename TxSet::ID> const &
   proposal() const;
@@ -516,7 +516,7 @@ interact with the concrete implementing class.
 
 ```{.cpp}
 // Represents a transaction under dispute this round
-template <class Tx_t, class NodeID_t> class DisputedTx;
+template <class Tx_t, class ParticipantID_t> class DisputedTx;
 
 // Represents how the node participates in Consensus this round
 enum class ConsensusMode { proposing, observing, wrongLedger, switchedLedger};
@@ -598,7 +598,7 @@ struct Adaptor
     using Ledger_t = Ledger;
     using TxSet_t = TxSet;
     using PeerProposal_t = PeerProposal;
-    using NodeID_t = ...; // Integer-like std::uint32_t to uniquely identify a node
+    using ParticipantID_t = ...; // Integer-like std::uint32_t to uniquely identify a node
 
 
     // Attempt to acquire a specific ledger from the network.
