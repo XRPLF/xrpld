@@ -26,6 +26,7 @@ This version is supported by all `xrpld` versions. For WebSocket and HTTP JSON-R
 
 ### Bugfixes
 
+- WebSocket: Error responses now include `"warning": "load"` when a non-admin client approaches its rate limit, matching success responses and HTTP JSON-RPC. Previously, the load warning was overwritten on RPC error responses and omitted on `missingCommand` and `invalid_API_version` errors. ([#9083](https://github.com/XRPLF/xrpld/pull/9083))
 - `log_level`: The `severity` and `partition` parameters now return `invalidParams` when supplied with non-string values, instead of causing an internal error. ([#7595](https://github.com/XRPLF/xrpld/pull/7595))
 - `simulate`: A request is now charged the heavy RPC resource cost instead of the medium one, because it runs the transaction engine. Clients that call `simulate` at a high rate may receive a load warning or be disconnected sooner. ([#6841](https://github.com/XRPLF/xrpld/pull/6841))
 - `sign`, `submit`, and `simulate`: When fee autofill cannot calculate a fee for the transaction, it uses the open ledger's base fee instead of the server's configured reference fee. The `fee_mult_max` and `fee_div_max` limit uses the same value. ([#8725](https://github.com/XRPLF/xrpld/pull/8725))
