@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 
 namespace xrpl {
 
@@ -25,7 +26,7 @@ makeNetworkOPs(
     bool startValid,
     JobQueue& jobQueue,
     LedgerMaster& ledgerMaster,
-    ValidatorKeys const& validatorKeys,
+    std::optional<ValidatorKeys> const& validatorKeys,
     boost::asio::io_context& ioSvc,
     beast::Journal journal,
     beast::insight::Collector::Ptr const& collector);

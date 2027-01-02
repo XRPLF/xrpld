@@ -1189,26 +1189,27 @@ bool
 ManifestCache::load(
     DatabaseCon& dbCon,
     std::string const& dbTable,
-    std::string const& configManifest,
+    Manifest const* configManifest,
     std::vector<std::string> const& configRevocation)
 {
     load(dbCon, dbTable);
 
-    if (!configManifest.empty())
+    if (configManifest != nullptr)
     {
-        auto mo = deserializeManifest(base64Decode(configManifest));
-        if (!mo)
-        {
-            JLOG(j_.error()) << "Malformed validator_token in config";
-            return false;
-        }
-
-        if (mo->revoked())
+        if (configManifest->revoked())
         {
             JLOG(j_.warn()) << "Configured manifest revokes public key";
         }
 
-        if (applyManifest(std::move(*mo), ManifestRateLimitCapPolicy::Uncapped) ==
+        // A manifest cannot be copied, and the caller keeps its own.
+        Manifest copy{
+            configManifest->serialized,
+            configManifest->masterKey,
+            configManifest->signingKey,
+            configManifest->sequence,
+            configManifest->domain};
+
+        if (applyManifest(std::move(copy), ManifestRateLimitCapPolicy::Uncapped) ==
             ManifestDisposition::Invalid)
         {
             JLOG(j_.error()) << "Manifest in config was rejected";

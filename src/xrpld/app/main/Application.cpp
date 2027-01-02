@@ -230,7 +230,7 @@ public:
     CachedSLEs cachedSLEs_;
     std::unique_ptr<NetworkIDService> networkIDService_;
     std::optional<std::pair<PublicKey, SecretKey>> nodeIdentity_;
-    ValidatorKeys const validatorKeys_;
+    std::optional<ValidatorKeys> const validatorKeys_;
 
     std::unique_ptr<resource::Manager> resourceManager_;
 
@@ -376,7 +376,7 @@ public:
               stopwatch(),
               logs_->journal("CachedSLEs"))
         , networkIDService_(std::make_unique<NetworkIDServiceImpl>(config_->networkId))
-        , validatorKeys_(*config_, journal_)
+        , validatorKeys_(loadValidatorKeys(*config_))
         , resourceManager_(
               resource::makeManager(collectorManager_->collector(), logs_->journal("Resource")))
         , nodeStore_(shaMapStore_->makeNodeStore(
@@ -572,10 +572,10 @@ public:
     std::optional<PublicKey const>
     getValidationPublicKey() const override
     {
-        if (!validatorKeys_.keys)
+        if (!validatorKeys_)
             return {};
 
-        return validatorKeys_.keys->publicKey;
+        return validatorKeys_->signingKey();
     }
 
     NetworkOPs&
@@ -1229,7 +1229,7 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
         return false;
     }
 
-    if (validatorKeys_.keys)
+    if (validatorKeys_)
         setMaxDisallowedLedger();
 
     // Configure the amendments the server supports
@@ -1325,13 +1325,10 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
     }
 
     {
-        if (validatorKeys_.configInvalid())
-            return false;
-
         if (!validatorManifests_->load(
                 getWalletDB(),
                 "ValidatorManifests",
-                validatorKeys_.manifest,
+                validatorKeys_ ? &validatorKeys_->manifest() : nullptr,
                 config().section(Sections::kValidatorKeyRevocation).values()))
         {
             JLOG(journal_.fatal()) << "Invalid configured validator manifest.";
@@ -1340,15 +1337,10 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
 
         publisherManifests_->load(getWalletDB(), "PublisherManifests");
 
-        // It is possible to have a valid ValidatorKeys object without
-        // setting the signingKey or masterKey. This occurs if the
-        // configuration file does not have a Sections::kValidatorToken
-        // section.
-
-        // masterKey for the configuration-file specified validator keys
+        // The signing key of the configured validator keys, if any
         std::optional<PublicKey> localSigningKey;
-        if (validatorKeys_.keys)
-            localSigningKey = validatorKeys_.keys->publicKey;
+        if (validatorKeys_)
+            localSigningKey = validatorKeys_->signingKey();
 
         // Setup trusted validators
         if (!validators_->load(

@@ -303,23 +303,24 @@ public:
                 ManifestCache loaded;
                 std::vector<std::string> const emptyRevocation;
 
-                std::string const badManifest = "bad manifest";
-                BEAST_EXPECT(
-                    !loaded.load(*dbCon, "ValidatorManifests", badManifest, emptyRevocation));
-
                 auto const sk = randomSecretKey();
-                auto const pk = derivePublicKey(KeyType::Ed25519, sk);
                 auto const kp = randomKeyPair(KeyType::Secp256k1);
 
-                std::string const cfgManifest = makeManifestString(pk, sk, kp.first, kp.second, 0);
+                auto const badManifest =
+                    makeManifest(sk, KeyType::Ed25519, kp.second, KeyType::Secp256k1, 0, true);
+                BEAST_EXPECT(
+                    !loaded.load(*dbCon, "ValidatorManifests", &badManifest, emptyRevocation));
+
+                auto const cfgManifest =
+                    makeManifest(sk, KeyType::Ed25519, kp.second, KeyType::Secp256k1, 0);
 
                 BEAST_EXPECT(
-                    loaded.load(*dbCon, "ValidatorManifests", cfgManifest, emptyRevocation));
+                    loaded.load(*dbCon, "ValidatorManifests", &cfgManifest, emptyRevocation));
             }
             {
                 // load config revocation
                 ManifestCache loaded;
-                std::string const emptyManifest;
+                Manifest const* const emptyManifest = nullptr;
 
                 std::vector<std::string> const badRevocation = {"bad revocation"};
                 BEAST_EXPECT(
